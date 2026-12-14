@@ -1,0 +1,11 @@
+/* 内容区右侧给悬浮轨让位 */
+.content{padding-right:56px}
+@media (max-width:1440px){
+  .content{padding-right:52px}
+}
+.screen-stage + .rail-home,
+.screen-stage ~ .rail-home,
+.screen-stage ~ .spec-toggle{ /* 大屏不需要让位 */ }
+
+/* 表格内的窄输入框不被折行 */
+.table td .mini,.table td input[type="number"]{white-space:nowrap}

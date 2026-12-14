@@ -1,0 +1,194 @@
+"""Production Jira gateway. Both endpoints take a flat JSON object via POST."""
+
+import json
+import os
+import re
+from http.client import HTTPException
+from pathlib import Path
+from threading import Lock
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
+
+from .jira_client import JiraError, NoRedirect
+from .runtime_log import event
+
+CONFIG_ENV = "OPS_JIRA_CREATE_CONFIG"
+_last_config = None
+_config_lock = Lock()
+
+DEFAULT_PROJECT_KEY = "YWFW"
+SUPPORT_CATEGORIES = (
+    "应急支持",
+    "批次支持及处置",
+    "脚本开发",
+    "监控&配置优化",
+    "监控告警分析",
+    "特殊技术用户授权操作",
+)
+
+
+def gateway_enabled():
+    return bool(os.environ.get(CONFIG_ENV))
+
+
+def _config():
+    try:
+        config = json.loads(Path(os.environ[CONFIG_ENV]).read_text(encoding="utf-8"))
+    except (OSError, KeyError, ValueError):
+        raise JiraError("请检查生产 Jira 接口配置文件", reason="configuration") from None
+    if not isinstance(config, dict):
+        raise JiraError("生产 Jira 接口配置须为 JSON 对象", reason="configuration")
+    return config
+
+
+def create_url_configured():
+    global _last_config
+    if not gateway_enabled():
+        return False
+    try:
+        url = _config().get("url")
+        ready = isinstance(url, str) and bool(url.strip())
+    except JiraError:
+        ready = False
+    with _config_lock:
+        if _last_config != ready:
+            event("web", "jira.create_config", "INFO" if ready else "WARNING", configured=ready)
+            _last_config = ready
+    return ready
+
+
+def _post(url, body, request_id=None):
+    try:
+        parsed = urlsplit(url)
+        if (
+            not isinstance(url, str)
+            or parsed.scheme not in ("http", "https")
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.fragment
+            or parsed.port == 0
+        ):
+            raise ValueError
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if request_id:
+            headers["X-Request-ID"] = request_id
+        request = Request(
+            url,
+            method="POST",
+            headers=headers,
+            data=json.dumps(body, ensure_ascii=False).encode(),
+        )
+    except (AttributeError, TypeError, ValueError):
+        raise JiraError("请配置生产 Jira 接口的完整 URL", reason="configuration") from None
+
+    unknown = (
+        f"建单结果待核实，请按请求编号 {request_id} 核对生产接口日志"
+        if request_id
+        else "生产 Jira 查询结果无效"
+    )
+    opener = build_opener(ProxyHandler({}), NoRedirect())
+    try:
+        with opener.open(request, timeout=10) as response:
+            raw = response.read(2 * 1024 * 1024 + 1)
+            if len(raw) > 2 * 1024 * 1024:
+                raise JiraError(unknown, bool(request_id), reason="response_size")
+        result = json.loads(raw)
+    except HTTPError as exc:
+        exc.close()
+        message = f"生产 Jira 接口返回 HTTP {exc.code}"
+        if not request_id or exc.code in (400, 401, 403, 404, 405, 415, 422):
+            raise JiraError(message, reason=f"http_{exc.code}") from None
+        raise JiraError(f"{message}。{unknown}", True, reason=f"http_{exc.code}") from None
+    except (OSError, URLError, HTTPException):
+        raise JiraError(unknown, bool(request_id), reason="transport") from None
+    except ValueError:
+        raise JiraError(unknown, bool(request_id), reason="invalid_json") from None
+
+    if not isinstance(result, dict) or type(result.get("retCode")) is not int:
+        raise JiraError(unknown, bool(request_id), reason="response_schema")
+    if result["retCode"] != 200:
+        # Only the success code is documented for this gateway.
+        raise JiraError(
+            f"生产 Jira 返回业务码 {result['retCode']}。{unknown}", bool(request_id),
+            reason=f"business_{result['retCode']}",
+        )
+    if not isinstance(result.get("retData"), dict):
+        raise JiraError(unknown, bool(request_id), reason="response_schema")
+    return result["retData"]
+
+
+def create_issue(job, *, request_id=None):
+    if request_id is None:
+        request_id = job.todo.link_label.hex
+    if job.verify_only:
+        raise JiraError(
+            f"建单结果待核实，请按请求编号 {request_id} 核对生产接口日志", True
+        )
+
+    config = _config()
+    payload = job.payload
+    project = payload["project_key"]
+    accounts = config.get("assigneeAccounts", {})
+    if not isinstance(accounts, dict):
+        raise JiraError("请检查生产 Jira 账号映射")
+    owner = accounts.get(payload["jira_assignee"], payload["jira_assignee"])
+    reporter = accounts.get(payload["reporter"], payload["reporter"])
+    if not all(isinstance(v, str) and v.strip() for v in (owner, reporter)):
+        raise JiraError("请检查生产 Jira 账号映射")
+
+    data = _post(
+        config.get("url"),
+        {
+            "project_key": project,
+            "issue_type": "运维支持-" + payload["category"],
+            "summary": payload["title"],
+            "description": payload["description"],
+            "original_estimate": payload["original_estimate"],
+            "start_date": payload["start_date"],
+            "end_date": payload["end_date"],
+            "assignee": owner,
+            "reporter": reporter,
+        },
+        request_id,
+    )
+    key = data.get("key")
+    if (
+        not isinstance(key, str)
+        or len(key) > 100
+        or not re.fullmatch(re.escape(project) + r"-[0-9]+", key)
+    ):
+        raise JiraError(
+            f"生产 Jira 返回的工单号无效，请按请求编号 {request_id} 核对", True
+        )
+    return key
+
+
+def issue_status(key):
+    data = _post(_config().get("query_url"), {"issue_key": key})
+    if data.get("key", key) != key:
+        raise JiraError("生产 Jira 查询返回的工单号不符", reason="key_mismatch")
+    try:
+        fields = data["fields"]
+        status = fields["status"]["name"]
+        assignee = fields["assignee"]
+        account = "" if assignee is None else assignee["name"]
+        name = "" if assignee is None else assignee["displayName"]
+        if not (
+            isinstance(status, str)
+            and 0 < len(status.strip())
+            and len(status) <= 100
+            and isinstance(account, str)
+            and len(account) <= 150
+            and isinstance(name, str)
+            and len(name) <= 255
+        ):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise JiraError("生产 Jira 查询缺少有效状态或经办人字段", reason="response_schema") from None
+    return {
+        "jira_status": status,
+        "jira_assignee_account": account,
+        "jira_assignee_name": name,
+    }

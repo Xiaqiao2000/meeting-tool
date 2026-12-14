@@ -1,0 +1,2883 @@
+<script setup lang="ts">
+import ConfirmedDateTime from '@/components/ConfirmedDateTime.vue'
+import { confirmLinkedCompletion } from '@/stores/jiraCompletion'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { RouterLink, useRoute } from 'vue-router'
+import AppDrawer from '@/components/AppDrawer.vue'
+import AppModal from '@/components/AppModal.vue'
+import MeetingEventList from './MeetingEventList.vue'
+import CompactPagination from '@/components/CompactPagination.vue'
+import JiraSyncModal from '@/components/JiraSyncModal.vue'
+import ProgressBar from '@/components/ProgressBar.vue'
+import { api, ApiError } from '@/api/client'
+import type {
+  Meeting,
+  MeetingProject,
+  MeetingReport,
+  MeetingReviewItem,
+  Milestone,
+  Todo,
+  TodoPriority,
+  TodoStatus
+} from '@/api/types'
+import { useClientPagination, useKeyedPagination } from '@/composables/useClientPagination'
+import { buildMeetingPath, buildProjectDetailLocation } from '@/router/navigation'
+import { useAppStore } from '@/stores/app'
+import {
+  calcRate,
+  priorityLabel,
+  priorityTagClass,
+  shortDate,
+  syncStateMeta,
+  todoStatusMeta
+} from '@/utils/format'
+import {
+  canRetryJiraTodo,
+  formatJiraActionLabel
+} from '@/utils/jiraActions'
+
+const props = defineProps<{
+  meeting: Meeting
+  currentProjectId: number | null
+  broadcastingProjectId?: number | null
+}>()
+
+const emit = defineEmits<{
+  (e: 'select-project', projectId: number): void
+  (e: 'present-project', projectId: number): void
+  (e: 'meeting-updated', updated: Meeting): void
+  (e: 'refresh-meeting'): void
+}>()
+
+const store = useAppStore()
+
+const isEnded = computed(() => props.meeting.status === 'ended')
+const projects = computed<MeetingProject[]>(() => props.meeting.projects || [])
+
+const currentProject = computed<MeetingProject | null>(() => {
+  if (!projects.value.length) return null
+  return (
+    projects.value.find((p) => p.id === props.currentProjectId) ||
+    projects.value[0] ||
+    null
+  )
+})
+
+const currentIndex = computed(() => {
+  if (!currentProject.value) return -1
+  return projects.value.findIndex((p) => p.id === currentProject.value?.id)
+})
+
+// Left project sidebar search & pagination (auto-locates current project's page)
+const savedSearch = useRoute().query.q
+const projectSearch = ref(typeof savedSearch === 'string' ? savedSearch : '')
+const filteredAgendaProjects = computed(() => {
+  const q = projectSearch.value.trim().toLowerCase()
+  return projects.value
+    .map((project, agendaIndex) => ({ project, agendaIndex }))
+    .filter(({ project }) => {
+      if (!q) return true
+      const hay = `${project.name} ${store.groupName(project.group_id)} ${store.personName(project.reporter)} ${project.reporter}`.toLowerCase()
+      return hay.includes(q)
+    })
+})
+const projectPager = useClientPagination(filteredAgendaProjects, 10)
+
+watch(projectSearch, () => {
+  projectPager.resetPage()
+})
+
+watch(
+  [() => currentProject.value?.id, filteredAgendaProjects],
+  ([pid]) => {
+    if (!pid) return
+    const idx = filteredAgendaProjects.value.findIndex((entry) => entry.project.id === pid)
+    if (idx >= 0) {
+      projectPager.goToIndex(idx)
+    }
+  },
+  { immediate: true }
+)
+
+function selectSidebarProject(projectId: number) {
+  emit('select-project', projectId)
+}
+
+const currentUserId = computed(() => store.state.user?.id || '')
+
+const canEditReport = computed(() =>
+  store.canEditMeetingReport(props.meeting, currentProject.value)
+)
+
+const canManageMs = computed(() => !isEnded.value && store.canManageProject(currentProject.value))
+const canCreateMs = computed(() => store.canCreateMilestone(currentProject.value, props.meeting))
+
+const isLiveHostTempMode = computed(
+  () =>
+    !store.isDedicatedAdmin.value &&
+    !store.involvesProject(currentProject.value) &&
+    store.isLiveHostOfMeeting(props.meeting, currentProject.value?.id)
+)
+
+const canControlBroadcast = computed(
+  () =>
+    store.canControlMeeting(props.meeting) &&
+    (props.meeting.status === 'locked' || props.meeting.status === 'live')
+)
+
+const isCurrentProjectPresenting = computed(() =>
+  Boolean(currentProject.value && props.meeting.current_project_id === currentProject.value.id)
+)
+
+const currentProjectDetailLocation = computed(() => {
+  if (!currentProject.value) return '/projects'
+  return buildProjectDetailLocation(currentProject.value.id, {
+    from: buildMeetingPath(props.meeting.id, {
+      view: 'reporter',
+      p: currentProject.value.id,
+      list: { q: projectSearch.value }
+    }),
+    mid: props.meeting.id
+  })
+})
+
+function eventDetailLocation(eventId: number) {
+  const location = currentProjectDetailLocation.value
+  if (typeof location === 'string') return location
+  return { ...location, query: { ...location.query, tab: 'events', event: String(eventId) } }
+}
+
+function canInlineCreateJira(todo: Todo): boolean {
+  return !isEnded.value && store.canCreateTodoJira(todo, currentProject.value, props.meeting)
+}
+
+function canRetryJira(todo: Todo): boolean {
+  return canRetryJiraTodo(
+    todo,
+    store.canManageTodoJira(todo, currentProject.value),
+    isEnded.value
+  )
+}
+
+function jiraCheckboxTitle(todo: Todo): string {
+  if (canInlineCreateJira(todo)) return '勾选用于批量转 Jira'
+  if (todo.jira_key || todo.sync_state !== 'unlinked') return '已关联或正在同步 Jira，无需勾选'
+  return '当前账号没有该待办的建单权限'
+}
+
+const canCreateTodo = computed(
+  () => !isEnded.value && store.canCreateTodoInProject(currentProject.value, props.meeting)
+)
+
+const canAssignOthersOnCreate = computed(() =>
+  store.canAssignOthersOnTodoCreate(currentProject.value, props.meeting)
+)
+
+function canEditTodo(todo: Todo): boolean {
+  return !isEnded.value && store.canEditTodoInProject(todo, currentProject.value, props.meeting)
+}
+
+function canDeleteTodo(todo: Todo): boolean {
+  return !isEnded.value && store.canDeleteTodoInProject(todo, currentProject.value, props.meeting)
+}
+
+function canCompleteTodo(todo: Todo): boolean {
+  return !isEnded.value && store.canCompleteTodoInProject(todo, currentProject.value, props.meeting)
+}
+
+const activeProjectFollowers = computed(() => {
+  const list = currentProject.value?.followers || []
+  if (!store.state.people.length) return list
+  return list.filter((uid) => {
+    const p = store.personOf(uid)
+    return Boolean(p && p.active && p.role !== 'pending')
+  })
+})
+
+const selectableProjectFollowers = computed(() =>
+  store.filterSelectableMemberIds(activeProjectFollowers.value)
+)
+
+const milestoneFollowerOptions = computed(() => {
+  const cur = editingMs.value?.assignee
+  return Array.from(new Set([...selectableProjectFollowers.value, ...(cur ? [cur] : [])]))
+})
+
+const todoFollowerOptions = computed(() => {
+  const cur = editingTodo.value?.assignee
+  return Array.from(new Set([...selectableProjectFollowers.value, ...(cur ? [cur] : [])]))
+})
+
+const projectRate = computed(() => {
+  const st = currentProject.value?.stats
+  if (!st) return null
+  return calcRate(st.done, st.total)
+})
+
+// Navigation (local view switch only — never broadcasts)
+function goPrev() {
+  if (currentIndex.value <= 0) return
+  const prev = projects.value[currentIndex.value - 1]
+  if (prev) emit('select-project', prev.id)
+}
+
+function goNext() {
+  if (currentIndex.value < 0 || currentIndex.value >= projects.value.length - 1) return
+  const next = projects.value[currentIndex.value + 1]
+  if (next) emit('select-project', next.id)
+}
+
+function onSelectDropdown(event: Event) {
+  const el = event.target as HTMLSelectElement
+  const pid = Number(el.value)
+  if (currentProject.value) {
+    // Keep DOM select synced to currentProject until parent confirms switch
+    el.value = String(currentProject.value.id)
+  }
+  if (pid && pid !== currentProject.value?.id) {
+    emit('select-project', pid)
+  }
+}
+
+// Report & conclusion state (with report_version optimistic locking)
+const reportForm = reactive({
+  progress: '',
+  risk: '',
+  conclusion: ''
+})
+const reportBaseVersion = ref(0)
+const reportBaseConclusion = ref('')
+const reportBasePeriod = ref('')
+const reportBaseMeetingId = ref(props.meeting.id)
+const reportBaseProjectId = ref<number | null>(null)
+const reportBaseProjectName = ref('')
+const meetingBaseVersion = ref(props.meeting.version)
+const reportDirty = ref(false)
+const savingReport = ref(false)
+const lastSubmittedFlag = ref(false)
+const conflictServerReport = ref<MeetingReport | null>(null)
+const conflictMeetingVersion = ref(0)
+const conflictMessage = ref('')
+const loadingConflict = ref(false)
+
+interface PreservedReportDraft {
+  projectName: string
+  reason: string
+  progress: string
+  risk: string
+  conclusion: string
+}
+const preservedDraft = ref<PreservedReportDraft | null>(null)
+
+function savePreservedDraft(projectName: string, reason: string) {
+  preservedDraft.value = {
+    projectName: projectName || '原项目',
+    reason,
+    progress: reportForm.progress,
+    risk: reportForm.risk,
+    conclusion: reportForm.conclusion
+  }
+}
+
+function dismissPreservedDraft() {
+  preservedDraft.value = null
+}
+
+function preserveDraftBeforeMeetingUpdate(nextMeeting: Meeting) {
+  if (!reportDirty.value || !canEditReport.value) return
+  if (nextMeeting.id !== props.meeting.id) return
+  const basePid = reportBaseProjectId.value ?? currentProject.value?.id ?? null
+  const baseName =
+    reportBaseProjectName.value ||
+    currentProject.value?.name ||
+    (basePid ? `项目 #${basePid}` : '原项目')
+  if (nextMeeting.status === 'ended' && props.meeting.status !== 'ended') {
+    savePreservedDraft(
+      baseName,
+      '会议已被外部结束并冻结快照，以下为您的未保存草稿，可复制保存'
+    )
+    store.toast('会议已结束，您的未保存草稿已保留在备份区供复制', 'info', 4200)
+    return
+  }
+  if (basePid !== null && !(nextMeeting.projects || []).some((p) => p.id === basePid)) {
+    savePreservedDraft(
+      baseName,
+      '原项目已被移出本场议程，以下为您的未保存草稿，可复制保存'
+    )
+    store.toast('当前汇报项目已被移出议程，您的未保存草稿已保留在备份区供复制', 'info', 4200)
+  }
+}
+
+function meetingPeriodKey(m: Meeting): string {
+  return `${m.kind}|${m.start_date}|${m.end_date}`
+}
+
+function syncReportFormFromProject(proj: MeetingProject | null) {
+  reportForm.progress = proj?.report?.progress || ''
+  reportForm.risk = proj?.report?.risk || ''
+  reportForm.conclusion = proj?.report?.conclusion || ''
+  reportBaseVersion.value = proj?.report?.version ?? 0
+  reportBaseConclusion.value = proj?.report?.conclusion || ''
+  reportBasePeriod.value = meetingPeriodKey(props.meeting)
+  reportBaseMeetingId.value = props.meeting.id
+  reportBaseProjectId.value = proj?.id ?? null
+  reportBaseProjectName.value = proj?.name || ''
+  meetingBaseVersion.value = props.meeting.version
+  reportDirty.value = false
+  conflictServerReport.value = null
+  conflictMeetingVersion.value = 0
+  conflictMessage.value = ''
+}
+
+function clearDraftState() {
+  syncReportFormFromProject(currentProject.value)
+}
+
+function closeAllWriteModals() {
+  jiraModalOpen.value = false
+  jiraModalTodos.value = []
+  msModalOpen.value = false
+  editingMs.value = null
+  msTargetProjectId.value = null
+  deletingMs.value = null
+  todoDrawerOpen.value = false
+  editingTodo.value = null
+  todoTargetProjectId.value = null
+  blockingTodo.value = null
+  deletingTodo.value = null
+}
+
+const refreshTimers = new Set<ReturnType<typeof setTimeout>>()
+let isUnmounted = false
+
+function clearScheduledRefreshes() {
+  for (const timer of refreshTimers) {
+    clearTimeout(timer)
+  }
+  refreshTimers.clear()
+}
+
+function scheduleRefresh(fn: () => void, ms: number) {
+  if (isUnmounted) return
+  const expectedMeetingId = props.meeting.id
+  const timer = setTimeout(() => {
+    refreshTimers.delete(timer)
+    if (isUnmounted || props.meeting.id !== expectedMeetingId) return
+    fn()
+  }, ms)
+  refreshTimers.add(timer)
+}
+
+watch(
+  () => props.meeting.id,
+  () => {
+    clearScheduledRefreshes()
+    closeAllWriteModals()
+    preservedDraft.value = null
+    clearDraftState()
+  }
+)
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  ++msReqSeq
+  clearScheduledRefreshes()
+})
+
+// Extra milestones fetched so empty / newly created milestones are always visible when !isEnded
+const extraMilestones = ref<Milestone[]>([])
+let msReqSeq = 0
+const collapsedMs = reactive<Record<number, boolean>>({})
+const selectedTodoIds = ref<number[]>([])
+const msTodoPager = useKeyedPagination(10)
+
+async function loadExtraMilestones(projectId: number) {
+  const seq = ++msReqSeq
+  if (isEnded.value || currentProject.value?.group_kind === 'events') {
+    extraMilestones.value = []
+    return
+  }
+  try {
+    const list = await api.listMilestones(projectId)
+    if (
+      isUnmounted ||
+      seq !== msReqSeq ||
+      isEnded.value ||
+      currentProject.value?.id !== projectId
+    ) {
+      return
+    }
+    extraMilestones.value = Array.isArray(list) ? list : []
+  } catch {
+    // ignore
+  }
+}
+
+watch(
+  () => currentProject.value?.id,
+  (pid, oldPid) => {
+    if (oldPid !== undefined) {
+      closeAllWriteModals()
+    }
+    syncReportFormFromProject(currentProject.value)
+    selectedTodoIds.value = []
+    if (pid) {
+      loadExtraMilestones(pid)
+    } else {
+      ++msReqSeq
+      extraMilestones.value = []
+    }
+  },
+  { immediate: true }
+)
+
+watch(
+  () => props.meeting,
+  () => {
+    const proj = currentProject.value
+    if (!proj) return
+    if (!reportDirty.value) {
+      syncReportFormFromProject(proj)
+    } else if (
+      !isEnded.value &&
+      !conflictServerReport.value &&
+      props.meeting.id === reportBaseMeetingId.value &&
+      proj.id === reportBaseProjectId.value &&
+      (proj.report?.version ?? 0) === reportBaseVersion.value &&
+      (proj.report?.conclusion || '') === reportBaseConclusion.value &&
+      meetingPeriodKey(props.meeting) === reportBasePeriod.value
+    ) {
+      meetingBaseVersion.value = props.meeting.version
+    }
+    if (!isEnded.value && proj.group_kind !== 'events') {
+      void loadExtraMilestones(proj.id)
+    }
+  }
+)
+
+async function saveReport(submitted: boolean) {
+  const proj = currentProject.value
+  if (!proj || !canEditReport.value || savingReport.value) return
+  lastSubmittedFlag.value = submitted
+  savingReport.value = true
+  try {
+    const updated = await api.submitReport(props.meeting.id, {
+      project_id: proj.id,
+      progress: reportForm.progress,
+      risk: reportForm.risk,
+      conclusion: reportForm.conclusion,
+      submitted,
+      version: meetingBaseVersion.value,
+      report_version: reportBaseVersion.value
+    })
+    const updatedProj = (updated.projects || []).find((p) => p.id === proj.id)
+    reportBaseVersion.value = updatedProj?.report?.version ?? reportBaseVersion.value + 1
+    reportBaseConclusion.value = updatedProj?.report?.conclusion ?? reportForm.conclusion
+    reportBasePeriod.value = meetingPeriodKey(updated)
+    reportBaseMeetingId.value = updated.id
+    reportBaseProjectId.value = proj.id
+    meetingBaseVersion.value = updated.version
+    reportDirty.value = false
+    conflictServerReport.value = null
+    conflictMessage.value = ''
+    emit('meeting-updated', updated)
+    store.emitLiveSync('meeting', {
+      meetingId: props.meeting.id,
+      projectId: proj.id
+    })
+    store.toast(submitted ? '本期汇报已提交（状态：已就绪）' : '汇报草稿已保存', 'success')
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 409) {
+      // Preserve draft strictly — never clear or overwrite reportForm
+      reportDirty.value = true
+      conflictMessage.value =
+        err.message || '其他人已更新了本项目的本期汇报，您的未保存草稿已完整保留'
+      loadingConflict.value = true
+      try {
+        const latest = await api.getMeeting(props.meeting.id)
+        const latestProj = (latest.projects || []).find((p) => p.id === proj.id)
+        if (latest.status === 'ended') {
+          savePreservedDraft(
+            proj.name,
+            '会议已结束并冻结快照，以下为您的未保存草稿，可复制保存'
+          )
+          syncReportFormFromProject(latestProj ?? null)
+          emit('meeting-updated', latest)
+          store.toast('会议已结束，已加载结会快照，您的未保存草稿已保留在备份区供复制', 'info', 4200)
+          return
+        }
+        if (!latestProj) {
+          savePreservedDraft(
+            proj.name,
+            '原项目已被移出本场议程，以下为您的未保存草稿，可复制保存'
+          )
+          reportDirty.value = false
+          conflictServerReport.value = null
+          conflictMessage.value = ''
+          emit('meeting-updated', latest)
+          store.toast('原项目已被移出本场议程，您的未保存草稿已保留在备份区供复制', 'info', 4200)
+          return
+        }
+        conflictMeetingVersion.value = latest.version
+        conflictServerReport.value = latestProj.report ?? {
+          progress: '',
+          risk: '',
+          conclusion: '',
+          submitted: false,
+          version: reportBaseVersion.value
+        }
+        emit('meeting-updated', latest)
+      } catch (loadError) {
+        conflictServerReport.value = null
+        store.notifyError(loadError, '读取最新汇报失败，草稿已保留，请稍后重试保存')
+      } finally {
+        loadingConflict.value = false
+      }
+      store.toast('汇报版本已更新，草稿已保留，请先核对最新版', 'error', 4200)
+      return
+    }
+    store.notifyError(err, '保存汇报失败')
+  } finally {
+    savingReport.value = false
+  }
+}
+
+async function resubmitDraftOnLatest() {
+  if (!conflictServerReport.value || savingReport.value) return
+  meetingBaseVersion.value = conflictMeetingVersion.value
+  reportBaseVersion.value = conflictServerReport.value.version ?? reportBaseVersion.value
+  reportBaseConclusion.value = conflictServerReport.value.conclusion || ''
+  reportBasePeriod.value = meetingPeriodKey(props.meeting)
+  conflictServerReport.value = null
+  conflictMessage.value = ''
+  await saveReport(lastSubmittedFlag.value)
+}
+
+function discardDraftAndLoadLatest() {
+  if (!conflictServerReport.value) return
+  meetingBaseVersion.value = conflictMeetingVersion.value
+  reportForm.progress = conflictServerReport.value.progress || ''
+  reportForm.risk = conflictServerReport.value.risk || ''
+  reportForm.conclusion = conflictServerReport.value.conclusion || ''
+  reportBaseVersion.value = conflictServerReport.value.version ?? 0
+  reportBaseConclusion.value = conflictServerReport.value.conclusion || ''
+  reportBasePeriod.value = meetingPeriodKey(props.meeting)
+  reportBaseMeetingId.value = props.meeting.id
+  reportBaseProjectId.value = currentProject.value?.id ?? null
+  reportDirty.value = false
+  conflictServerReport.value = null
+  conflictMessage.value = ''
+  store.toast('已放弃草稿并加载最新版汇报', 'info')
+}
+
+// Todo scope filter ("全部待办" / "仅看我的待办")
+const todoScope = ref<'all' | 'mine'>('all')
+const allProjectTodos = computed(() => currentProject.value?.todos || [])
+const myProjectTodosCount = computed(
+  () => allProjectTodos.value.filter((t) => t.assignee === currentUserId.value).length
+)
+const visibleProjectTodos = computed(() =>
+  todoScope.value === 'mine'
+    ? allProjectTodos.value.filter((t) => t.assignee === currentUserId.value)
+    : allProjectTodos.value
+)
+
+// Merged milestones & todos grouping
+interface MilestoneGroup {
+  milestone: Milestone
+  todos: Todo[]
+  doneCount: number
+  overdueCount: number
+}
+
+const allMilestoneGroups = computed<MilestoneGroup[]>(() => {
+  const proj = currentProject.value
+  if (!proj) return []
+
+  const msMap = new Map<number, Milestone>()
+  for (const ms of proj.milestones || []) {
+    msMap.set(ms.id, ms)
+  }
+  if (!isEnded.value) {
+    for (const ms of extraMilestones.value) {
+      const existing = msMap.get(ms.id)
+      // Prefer latest version from extraMilestones while keeping stats if present
+      msMap.set(ms.id, existing ? { ...existing, ...ms } : ms)
+    }
+  }
+
+  const ordered = Array.from(msMap.values()).sort(
+    (a, b) => a.order - b.order || a.id - b.id
+  )
+  const todosByMs = new Map<number, Todo[]>()
+  for (const t of proj.todos || []) {
+    const bucket = todosByMs.get(t.milestone_id) || []
+    bucket.push(t)
+    todosByMs.set(t.milestone_id, bucket)
+  }
+
+  const groups: MilestoneGroup[] = ordered.map((ms) => {
+    const list = todosByMs.get(ms.id) || []
+    todosByMs.delete(ms.id)
+    return {
+      milestone: ms,
+      todos: list,
+      doneCount: list.filter((t) => t.status === 'done').length,
+      overdueCount: list.filter((t) => t.status !== 'done' && t.overdue).length
+    }
+  })
+
+  // Fallback group for any orphan todos in snapshot
+  for (const [msId, list] of todosByMs.entries()) {
+    groups.push({
+      milestone: {
+        id: msId,
+        project_id: proj.id,
+        title: `里程碑 #${msId}`,
+        description: '',
+        assignee: null,
+        order: 9999,
+        start_date: null,
+        end_date: null,
+        version: 1
+      },
+      todos: list,
+      doneCount: list.filter((t) => t.status === 'done').length,
+      overdueCount: list.filter((t) => t.status !== 'done' && t.overdue).length
+    })
+  }
+
+  return groups
+})
+
+const milestoneGroups = computed<MilestoneGroup[]>(() => {
+  if (todoScope.value === 'all') return allMilestoneGroups.value
+  const uid = currentUserId.value
+  const filtered: MilestoneGroup[] = []
+  for (const grp of allMilestoneGroups.value) {
+    const mine = grp.todos.filter((t) => t.assignee === uid)
+    if (mine.length > 0) {
+      filtered.push({
+        milestone: grp.milestone,
+        todos: mine,
+        doneCount: mine.filter((t) => t.status === 'done').length,
+        overdueCount: mine.filter((t) => t.status !== 'done' && t.overdue).length
+      })
+    }
+  }
+  return filtered
+})
+
+const milestonePager = useClientPagination(milestoneGroups, 6)
+
+watch(todoScope, () => {
+  milestonePager.resetPage()
+  msTodoPager.reset()
+})
+
+watch(
+  () => currentProject.value?.id,
+  () => {
+    milestonePager.resetPage()
+    msTodoPager.reset()
+  }
+)
+
+// Previous meeting carryover review (上期遗留回顾) with pagination
+const hasPreviousMeeting = computed(() => Boolean(props.meeting.review?.meeting_id))
+const allReviewItems = computed<MeetingReviewItem[]>(() => props.meeting.review?.items || [])
+const reviewScope = ref<'project' | 'all'>('project')
+const reviewFilter = ref<'all' | 'open' | 'overdue' | 'done'>('all')
+const reviewExpanded = ref(true)
+
+const currentProjectReviewItems = computed(() => {
+  const pid = currentProject.value?.id
+  if (!pid) return []
+  return allReviewItems.value.filter((it) => it.project_id === pid)
+})
+
+const scopedReviewItems = computed(() =>
+  reviewScope.value === 'project' ? currentProjectReviewItems.value : allReviewItems.value
+)
+
+const filteredReviewItems = computed(() => {
+  const items = scopedReviewItems.value
+  if (reviewFilter.value === 'done') return items.filter((it) => it.current_status === 'done')
+  if (reviewFilter.value === 'open') return items.filter((it) => it.current_status !== 'done')
+  if (reviewFilter.value === 'overdue') {
+    return items.filter(
+      (it) => it.current_status !== 'done' && it.current_status !== 'deleted' && it.overdue
+    )
+  }
+  return items
+})
+
+const reviewPager = useClientPagination(filteredReviewItems, 8)
+
+watch([reviewScope, reviewFilter, () => currentProject.value?.id], () => {
+  reviewPager.resetPage()
+})
+
+watch(
+  () => currentProject.value?.id,
+  () => {
+    reviewScope.value = currentProjectReviewItems.value.length > 0 ? 'project' : 'all'
+  },
+  { immediate: true }
+)
+
+function reviewProjectName(pid: number): string {
+  const found = projects.value.find((p) => p.id === pid)
+  return found ? found.name : `项目 #${pid}`
+}
+
+function reviewStatusBadge(item: MeetingReviewItem): { cls: string; label: string } {
+  if (item.current_status === 'done') return { cls: 'tag-success', label: '现已完成' }
+  if (item.current_status === 'deleted') return { cls: 'tag-default', label: '已删除' }
+  if (item.overdue) return { cls: 'tag-error', label: '仍逾期' }
+  if (item.current_status === 'doing') return { cls: 'tag-processing', label: '进行中' }
+  return { cls: 'tag-warning', label: '仍未开始' }
+}
+
+function toggleMsCollapse(msId: number) {
+  collapsedMs[msId] = !collapsedMs[msId]
+}
+
+async function afterTodoOrMsMutation() {
+  const proj = currentProject.value
+  if (proj && !isEnded.value) {
+    await loadExtraMilestones(proj.id)
+  }
+  emit('refresh-meeting')
+  if (proj) {
+    store.emitLiveSync('todo', {
+      meetingId: props.meeting.id,
+      projectId: proj.id
+    })
+  }
+}
+
+const selectableJiraTodos = computed(() => visibleProjectTodos.value.filter(canInlineCreateJira))
+const selectedTodos = computed(() => {
+  const set = new Set(selectedTodoIds.value)
+  return allProjectTodos.value.filter((t) => set.has(t.id))
+})
+const selectedJiraTodos = computed(() => selectedTodos.value.filter(canInlineCreateJira))
+const selectedJiraButtonLabel = computed(() =>
+  formatJiraActionLabel(selectedJiraTodos.value.length)
+)
+const allTodosSelected = computed(
+  () =>
+    selectableJiraTodos.value.length > 0 &&
+    selectableJiraTodos.value.every((t) => selectedTodoIds.value.includes(t.id))
+)
+
+watch(selectableJiraTodos, (list) => {
+  if (!selectedTodoIds.value.length) return
+  const validIds = new Set(list.map((t) => t.id))
+  const next = selectedTodoIds.value.filter((id) => validIds.has(id))
+  if (next.length !== selectedTodoIds.value.length) {
+    selectedTodoIds.value = next
+  }
+})
+
+watch(isEnded, (ended) => {
+  if (ended) {
+    if (reportDirty.value && !preservedDraft.value) {
+      savePreservedDraft(
+        reportBaseProjectName.value || currentProject.value?.name || '原项目',
+        '会议已被外部结束并冻结快照，以下为您的未保存草稿，可复制保存'
+      )
+    }
+    ++msReqSeq
+    extraMilestones.value = []
+    selectedTodoIds.value = []
+    closeAllWriteModals()
+    clearDraftState()
+  }
+})
+
+function toggleSelectAllTodos(checked: boolean) {
+  if (checked && !isEnded.value) {
+    selectedTodoIds.value = selectableJiraTodos.value.map((t) => t.id)
+  } else {
+    selectedTodoIds.value = []
+  }
+}
+
+function toggleSelectTodo(todo: Todo) {
+  if (!canInlineCreateJira(todo)) return
+  const idx = selectedTodoIds.value.indexOf(todo.id)
+  if (idx >= 0) selectedTodoIds.value.splice(idx, 1)
+  else selectedTodoIds.value.push(todo.id)
+}
+
+const jiraModalOpen = ref(false)
+const jiraModalTodos = ref<Todo[]>([])
+const retryingTodoId = ref<number | null>(null)
+
+function openSingleJira(todo: Todo) {
+  if (!canInlineCreateJira(todo) || retryingTodoId.value === todo.id || jiraModalOpen.value) {
+    return
+  }
+  jiraModalTodos.value = [todo]
+  jiraModalOpen.value = true
+}
+
+function openSelectedJira() {
+  if (isEnded.value || jiraModalOpen.value) return
+  if (selectedJiraTodos.value.length === 0) {
+    store.toast('所选待办均已关联 Jira 或无建单权限', 'info')
+    return
+  }
+  jiraModalTodos.value = selectedJiraTodos.value.slice()
+  jiraModalOpen.value = true
+}
+
+function closeJiraModal() {
+  jiraModalOpen.value = false
+}
+
+async function handleRetrySingleJira(todo: Todo) {
+  if (!canRetryJira(todo) || retryingTodoId.value === todo.id) return
+  const targetMeetingId = props.meeting.id
+  retryingTodoId.value = todo.id
+  try {
+    const res = await api.retryJira([todo.id])
+    const item = res?.[0]
+    if (item && item.state === 'failed' && item.error) {
+      store.toast(item.error, 'error')
+    } else {
+      store.toast('已提交 Jira 重试请求', 'info')
+    }
+    if (isUnmounted || props.meeting.id !== targetMeetingId) return
+    await afterTodoOrMsMutation()
+    scheduleRefresh(() => {
+      emit('refresh-meeting')
+    }, 1500)
+  } catch (err) {
+    store.notifyError(err, 'Jira 重试失败')
+  } finally {
+    retryingTodoId.value = null
+  }
+}
+
+// Milestone Add/Edit/Delete Modal
+const msModalOpen = ref(false)
+const editingMs = ref<Milestone | null>(null)
+const msTargetProjectId = ref<number | null>(null)
+const savingMs = ref(false)
+const msForm = reactive({
+  title: '',
+  assignee: '',
+  start_date: '',
+  end_date: '',
+  order: 0,
+  description: '',
+  error: ''
+})
+
+function openAddMilestone() {
+  if (!canCreateMs.value || !currentProject.value) return
+  editingMs.value = null
+  msTargetProjectId.value = currentProject.value.id
+  msForm.title = ''
+  msForm.assignee = ''
+  msForm.start_date = ''
+  msForm.end_date = ''
+  msForm.order = allMilestoneGroups.value.length + 1
+  msForm.description = ''
+  msForm.error = ''
+  msModalOpen.value = true
+}
+
+function openEditMilestone(ms: Milestone) {
+  if (!canManageMs.value) return
+  editingMs.value = ms
+  msTargetProjectId.value = ms.project_id
+  msForm.title = ms.title
+  msForm.assignee = ms.assignee || ''
+  msForm.start_date = ms.start_date || ''
+  msForm.end_date = ms.end_date || ''
+  msForm.order = ms.order ?? 0
+  msForm.description = ms.description || ''
+  msForm.error = ''
+  msModalOpen.value = true
+}
+
+async function submitMilestone() {
+  if (savingMs.value || isEnded.value) return
+  const targetPid = editingMs.value ? editingMs.value.project_id : msTargetProjectId.value
+  const proj = targetPid ? projects.value.find((p) => p.id === targetPid) || null : null
+  if (!proj || proj.id !== currentProject.value?.id) {
+    msModalOpen.value = false
+    editingMs.value = null
+    msTargetProjectId.value = null
+    store.toast('当前汇报项目已变更，请重新打开里程碑表单', 'info')
+    return
+  }
+  if (editingMs.value ? !canManageMs.value : !canCreateMs.value) {
+    msModalOpen.value = false
+    editingMs.value = null
+    msTargetProjectId.value = null
+    store.toast('当前会议状态或权限已变更，无法保存里程碑', 'error')
+    return
+  }
+  const title = msForm.title.trim()
+  if (!title) {
+    msForm.error = '请填写里程碑标题（不超过 30 字）'
+    return
+  }
+  if (msForm.start_date && msForm.end_date && msForm.start_date > msForm.end_date) {
+    msForm.error = '开始日期不能晚于结束日期'
+    return
+  }
+  msForm.error = ''
+  savingMs.value = true
+  try {
+    if (editingMs.value) {
+      await api.updateMilestone(editingMs.value.id, {
+        version: editingMs.value.version,
+        meeting_id: props.meeting.id,
+        title,
+        assignee: msForm.assignee || null,
+        start_date: msForm.start_date || null,
+        end_date: msForm.end_date || null,
+        order: Math.max(0, Number(msForm.order) || 0),
+        description: msForm.description.trim()
+      })
+      store.toast('里程碑已更新', 'success')
+    } else {
+      await api.createMilestone({
+        project_id: proj.id,
+        meeting_id: props.meeting.id,
+        title,
+        assignee: msForm.assignee || null,
+        start_date: msForm.start_date || null,
+        end_date: msForm.end_date || null,
+        order: Math.max(0, Number(msForm.order) || 0),
+        description: msForm.description.trim()
+      })
+      store.toast('已新增里程碑并同步至项目', 'success')
+    }
+    msModalOpen.value = false
+    editingMs.value = null
+    msTargetProjectId.value = null
+    await afterTodoOrMsMutation()
+  } catch (err) {
+    store.notifyError(err, '保存里程碑失败')
+  } finally {
+    savingMs.value = false
+  }
+}
+
+const deletingMs = ref<Milestone | null>(null)
+const deletingMsBusy = ref(false)
+
+function promptDeleteMilestone(group: MilestoneGroup) {
+  if (!canManageMs.value) return
+  const fullGroup = allMilestoneGroups.value.find((g) => g.milestone.id === group.milestone.id)
+  if ((fullGroup ? fullGroup.todos.length : group.todos.length) > 0) {
+    store.toast('该里程碑下仍有待办，请先转移或删除待办后再删除里程碑', 'error')
+    return
+  }
+  deletingMs.value = group.milestone
+}
+
+async function confirmDeleteMilestone() {
+  if (!deletingMs.value || deletingMsBusy.value) return
+  if (isEnded.value || !canManageMs.value) {
+    deletingMs.value = null
+    store.toast('当前会议状态或权限已变更，无法删除里程碑', 'error')
+    return
+  }
+  deletingMsBusy.value = true
+  try {
+    await api.deleteMilestone(deletingMs.value.id, deletingMs.value.version, props.meeting.id)
+    store.toast('里程碑已删除', 'success')
+    deletingMs.value = null
+    await afterTodoOrMsMutation()
+  } catch (err) {
+    store.notifyError(err, '删除里程碑失败')
+  } finally {
+    deletingMsBusy.value = false
+  }
+}
+
+// Todo Add/Edit Drawer
+const todoDrawerOpen = ref(false)
+const editingTodo = ref<Todo | null>(null)
+const todoTargetProjectId = ref<number | null>(null)
+const savingTodo = ref(false)
+const savingTodoAndJira = ref(false)
+
+const todoForm = reactive({
+  title: '',
+  milestone_id: 0,
+  assignee: '',
+  priority: 'medium' as TodoPriority,
+  status: 'open' as TodoStatus,
+  start_date: '',
+  end_date: '',
+  description: '',
+  block_reason: '',
+  error: ''
+})
+
+function openAddTodo(presetMsId?: number) {
+  const proj = currentProject.value
+  if (!proj || !canCreateTodo.value) return
+  if (allMilestoneGroups.value.length === 0) {
+    if (canCreateMs.value) {
+      store.toast('该项目暂无里程碑，请先新建一个里程碑', 'info')
+      openAddMilestone()
+    } else {
+      store.toast('该项目暂无里程碑，请联系项目汇报人或系统管理员/参与 SRE 先创建里程碑', 'error')
+    }
+    return
+  }
+  editingTodo.value = null
+  todoTargetProjectId.value = proj.id
+  todoForm.title = ''
+  todoForm.milestone_id = presetMsId || allMilestoneGroups.value[0]?.milestone.id || 0
+  const followers = selectableProjectFollowers.value
+  if (!canAssignOthersOnCreate.value) {
+    todoForm.assignee = currentUserId.value
+  } else {
+    todoForm.assignee = followers.includes(currentUserId.value)
+      ? currentUserId.value
+      : followers[0] || ''
+  }
+  todoForm.priority = 'medium'
+  todoForm.status = 'open'
+  todoForm.start_date = ''
+  todoForm.end_date = ''
+  todoForm.description = ''
+  todoForm.block_reason = ''
+  todoForm.error = ''
+  todoDrawerOpen.value = true
+}
+
+function openEditTodo(todo: Todo) {
+  if (!canEditTodo(todo)) return
+  editingTodo.value = todo
+  todoTargetProjectId.value = todo.project_id
+  todoForm.title = todo.title
+  todoForm.milestone_id = todo.milestone_id
+  todoForm.assignee = todo.assignee
+  todoForm.priority = todo.priority
+  todoForm.status = todo.status
+  todoForm.start_date = todo.start_date || ''
+  todoForm.end_date = todo.end_date || ''
+  todoForm.description = todo.description || ''
+  todoForm.block_reason = todo.block_reason || ''
+  todoForm.error = ''
+  todoDrawerOpen.value = true
+}
+
+const effectiveDrawerAssignee = computed(() =>
+  !editingTodo.value && !canAssignOthersOnCreate.value ? currentUserId.value : todoForm.assignee
+)
+
+const canSaveAndOpenJiraInDrawer = computed(() => {
+  if (isEnded.value || !currentProject.value) return false
+  const assignee = effectiveDrawerAssignee.value
+  if (!assignee) return false
+  return store.canCreateTodoJira({ ...editingTodo.value, assignee }, currentProject.value, props.meeting)
+})
+
+const canChangeTodoDoneInDrawer = computed(() => {
+  if (!editingTodo.value) return false
+  return (
+    store.canCompleteTodoInProject(editingTodo.value, currentProject.value, props.meeting) &&
+    todoForm.assignee === editingTodo.value.assignee
+  )
+})
+
+async function submitTodoForm(andOpenJira = false) {
+  if (savingTodo.value || isEnded.value) return
+  const targetPid = editingTodo.value ? editingTodo.value.project_id : todoTargetProjectId.value
+  const proj = targetPid ? projects.value.find((p) => p.id === targetPid) || null : null
+  if (!proj || proj.id !== currentProject.value?.id) {
+    todoDrawerOpen.value = false
+    editingTodo.value = null
+    todoTargetProjectId.value = null
+    store.toast('当前汇报项目已变更，请重新打开待办表单', 'info')
+    return
+  }
+  if (editingTodo.value ? !canEditTodo(editingTodo.value) : !canCreateTodo.value) {
+    todoDrawerOpen.value = false
+    editingTodo.value = null
+    todoTargetProjectId.value = null
+    store.toast('当前会议状态或权限已变更，无法保存待办', 'error')
+    return
+  }
+  const title = todoForm.title.trim()
+  if (!title) {
+    todoForm.error = '请填写待办标题（不超过 60 字）'
+    return
+  }
+  if (!todoForm.milestone_id) {
+    todoForm.error = '请选择所属里程碑'
+    return
+  }
+  const effectiveAssignee = effectiveDrawerAssignee.value
+  if (!effectiveAssignee || !(proj.followers || []).includes(effectiveAssignee)) {
+    todoForm.error = '跟进人必须从本项目跟进人中选择'
+    return
+  }
+  if (todoForm.start_date && todoForm.end_date && todoForm.start_date > todoForm.end_date) {
+    todoForm.error = '开始日期不能晚于截止日期'
+    return
+  }
+  todoForm.error = ''
+  savingTodo.value = true
+  savingTodoAndJira.value = andOpenJira
+
+  try {
+    let saved: Todo | null = null
+    if (editingTodo.value) {
+      let nextStatus = todoForm.status
+      // Respect backend rule: done->doing is forbidden (must revert to open), and only authorized completer (without reassigning) can change to/from done
+      if (editingTodo.value.status === 'done' && nextStatus === 'doing') {
+        nextStatus = 'open'
+      }
+      if (
+        !canChangeTodoDoneInDrawer.value &&
+        (editingTodo.value.status === 'done' || nextStatus === 'done')
+      ) {
+        nextStatus = editingTodo.value.status
+      }
+
+      if (!(await confirmLinkedCompletion(editingTodo.value, nextStatus, currentProject.value))) return
+      saved = await api.updateTodo(editingTodo.value.id, {
+        version: editingTodo.value.version,
+        milestone_id: Number(todoForm.milestone_id),
+        title,
+        assignee: effectiveAssignee,
+        priority: todoForm.priority,
+        status: nextStatus,
+        start_date: todoForm.start_date || null,
+        end_date: todoForm.end_date || null,
+        description: todoForm.description.trim(),
+        block_reason: todoForm.block_reason.trim(),
+        meeting_id: props.meeting.id
+      })
+      store.toast('待办已更新并同步至项目', 'success')
+    } else {
+      const createStatus: TodoStatus = todoForm.status === 'doing' ? 'doing' : 'open'
+      saved = await api.createTodo({
+        milestone_id: Number(todoForm.milestone_id),
+        title,
+        assignee: effectiveAssignee,
+        priority: todoForm.priority,
+        status: createStatus,
+        start_date: todoForm.start_date || null,
+        end_date: todoForm.end_date || null,
+        description: todoForm.description.trim(),
+        block_reason: todoForm.block_reason.trim(),
+        meeting_id: props.meeting.id
+      })
+      store.toast('已新增待办，项目详情页立即可见', 'success')
+    }
+
+    todoDrawerOpen.value = false
+    editingTodo.value = null
+    todoTargetProjectId.value = null
+    await afterTodoOrMsMutation()
+    if (andOpenJira && saved && canInlineCreateJira(saved)) {
+      openSingleJira(saved)
+    }
+  } catch (err) {
+    store.notifyError(err, '保存待办失败')
+  } finally {
+    savingTodo.value = false
+    savingTodoAndJira.value = false
+  }
+}
+
+// Inline complete / unblock / block / delete
+const busyTodoId = ref<number | null>(null)
+
+async function toggleCompleteTodo(todo: Todo) {
+  if (!canCompleteTodo(todo) || busyTodoId.value === todo.id) return
+  const nextStatus: TodoStatus = todo.status === 'done' ? 'open' : 'done'
+  if (!(await confirmLinkedCompletion(todo, nextStatus, currentProject.value))) return
+  busyTodoId.value = todo.id
+  try {
+    await api.updateTodo(todo.id, {
+      version: todo.version,
+      status: nextStatus,
+      meeting_id: props.meeting.id
+    })
+    store.toast(nextStatus === 'done' ? '已完成待办并同步至项目' : '已取消完成', 'success')
+    await afterTodoOrMsMutation()
+  } catch (err) {
+    store.notifyError(err, '切换完成状态失败')
+  } finally {
+    busyTodoId.value = null
+  }
+}
+
+const blockingTodo = ref<Todo | null>(null)
+const blockReasonInput = ref('')
+const blockError = ref('')
+const savingBlock = ref(false)
+
+async function handleBlockClick(todo: Todo) {
+  if (!canEditTodo(todo)) return
+  if (todo.block_reason) {
+    // Unblock directly
+    busyTodoId.value = todo.id
+    try {
+      await api.updateTodo(todo.id, {
+        version: todo.version,
+        block_reason: '',
+        meeting_id: props.meeting.id
+      })
+      store.toast('已解除阻塞', 'success')
+      await afterTodoOrMsMutation()
+    } catch (err) {
+      store.notifyError(err, '解除阻塞失败')
+    } finally {
+      busyTodoId.value = null
+    }
+  } else {
+    blockingTodo.value = todo
+    blockReasonInput.value = ''
+    blockError.value = ''
+  }
+}
+
+async function confirmBlockTodo() {
+  if (!blockingTodo.value || savingBlock.value) return
+  if (isEnded.value || !canEditTodo(blockingTodo.value)) {
+    blockingTodo.value = null
+    store.toast('当前会议状态或权限已变更，无法标记阻塞', 'error')
+    return
+  }
+  const reason = blockReasonInput.value.trim()
+  if (!reason) {
+    blockError.value = '请填写阻塞原因'
+    return
+  }
+  blockError.value = ''
+  savingBlock.value = true
+  try {
+    await api.updateTodo(blockingTodo.value.id, {
+      version: blockingTodo.value.version,
+      block_reason: reason,
+      meeting_id: props.meeting.id
+    })
+    store.toast('已标记阻塞并同步至项目', 'success')
+    blockingTodo.value = null
+    await afterTodoOrMsMutation()
+  } catch (err) {
+    store.notifyError(err, '标记阻塞失败')
+  } finally {
+    savingBlock.value = false
+  }
+}
+
+const deletingTodo = ref<Todo | null>(null)
+const deletingTodoBusy = ref(false)
+
+async function confirmDeleteTodo() {
+  if (!deletingTodo.value || deletingTodoBusy.value) return
+  if (isEnded.value || !canDeleteTodo(deletingTodo.value)) {
+    deletingTodo.value = null
+    store.toast('当前会议状态或权限已变更，无法删除待办', 'error')
+    return
+  }
+  const targetMeetingId = props.meeting.id
+  deletingTodoBusy.value = true
+  try {
+    const res = await api.deleteTodo(
+      deletingTodo.value.id,
+      deletingTodo.value.version,
+      targetMeetingId
+    )
+    selectedTodoIds.value = selectedTodoIds.value.filter((id) => id !== deletingTodo.value?.id)
+    if (res && typeof res === 'object') {
+      store.toast('已提交删除请求，正在排队同步删除 Jira 任务', 'info')
+      if (!isUnmounted && props.meeting.id === targetMeetingId) {
+        scheduleRefresh(() => emit('refresh-meeting'), 1500)
+        scheduleRefresh(() => emit('refresh-meeting'), 3200)
+      }
+    } else {
+      store.toast('待办已删除', 'success')
+    }
+    deletingTodo.value = null
+    if (!isUnmounted && props.meeting.id === targetMeetingId) {
+      await afterTodoOrMsMutation()
+    }
+  } catch (err) {
+    store.notifyError(err, '删除待办失败')
+  } finally {
+    deletingTodoBusy.value = false
+  }
+}
+defineExpose({
+  hasUnsavedDraft: () => reportDirty.value && canEditReport.value,
+  clearDraftState,
+  preserveDraftBeforeMeetingUpdate
+})
+</script>
+
+<template>
+  <div>
+    <!-- 项目移出议程 / 外部结会草稿备份横幅（供人工复制保存） -->
+    <div v-if="preservedDraft" class="preserved-draft-banner mb-4" role="alert">
+      <div class="flex items-center justify-between gap-2 mb-2" style="flex-wrap: wrap">
+        <div class="t-sm">
+          <b>草稿已自动备份（{{ preservedDraft.projectName }}）：</b>
+          <span>{{ preservedDraft.reason }}</span>
+        </div>
+        <button type="button" class="btn btn-sm" @click="dismissPreservedDraft">
+          关闭草稿备份
+        </button>
+      </div>
+      <div class="conflict-server-preview">
+        <div class="conflict-preview-item">
+          <span class="t-xs t-3">未保存 · 本期进展：</span>
+          <span class="t-xs t-1" style="white-space: pre-wrap">{{ preservedDraft.progress || '（空）' }}</span>
+        </div>
+        <div class="conflict-preview-item">
+          <span class="t-xs t-3">未保存 · 风险与需协调：</span>
+          <span class="t-xs t-1" style="white-space: pre-wrap">{{ preservedDraft.risk || '（空）' }}</span>
+        </div>
+        <div class="conflict-preview-item">
+          <span class="t-xs t-3">未保存 · 本项目会议结论：</span>
+          <span class="t-xs t-1" style="white-space: pre-wrap">{{ preservedDraft.conclusion || '（空）' }}</span>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="!currentProject" class="panel empty">
+      <div class="ico">◈</div>
+      <p>本场会议议程暂无项目，请先在「内容预览」视角加入项目</p>
+    </div>
+
+    <template v-else>
+      <div class="reporter-layout">
+        <!-- 左侧议程项目列表（分页 + 切换项目自动定位页码） -->
+        <aside class="reporter-sidebar panel">
+          <div class="sidebar-hd">
+            <h3 class="t-h3">议程项目（{{ projects.length }}）</h3>
+            <span class="t-xs t-3">翻页保留草稿</span>
+          </div>
+
+          <input
+            v-model="projectSearch"
+            type="search"
+            class="input sidebar-search"
+            placeholder="搜索项目 / 汇报人…"
+          />
+
+          <div v-if="filteredAgendaProjects.length === 0" class="t-xs t-3" style="padding: 12px 4px">
+            未找到匹配的议程项目
+          </div>
+
+          <div v-else class="sidebar-list">
+            <button
+              v-for="entry in projectPager.items.value"
+              :key="entry.project.id"
+              type="button"
+              class="sidebar-item"
+              :class="{ active: entry.project.id === currentProject.id }"
+              @click="selectSidebarProject(entry.project.id)"
+            >
+              <div class="sidebar-item-top">
+                <span class="t-num t-xs t-3">{{ entry.agendaIndex + 1 }}.</span>
+                <span class="sidebar-item-name ellipsis" :title="entry.project.name">
+                  {{ entry.project.name }}
+                </span>
+              </div>
+              <div class="sidebar-item-meta">
+                <span class="t-xs t-3 ellipsis">{{ store.personName(entry.project.reporter) }}</span>
+                <div class="flex items-center gap-1">
+                  <span
+                    v-if="
+                      meeting.current_project_id === entry.project.id &&
+                      (meeting.status === 'live' || meeting.status === 'locked')
+                    "
+                    class="tag tag-processing sidebar-mini-tag"
+                  >
+                    投屏中
+                  </span>
+                  <span
+                    v-if="(entry.project.stats?.overdue ?? 0) > 0"
+                    class="tag tag-error sidebar-mini-tag"
+                  >
+                    逾{{ entry.project.stats.overdue }}
+                  </span>
+                  <span
+                    class="tag sidebar-mini-tag"
+                    :class="entry.project.report?.submitted ? 'tag-success' : 'tag-default'"
+                  >
+                    {{ entry.project.report?.submitted ? '已就绪' : '未提交' }}
+                  </span>
+                </div>
+              </div>
+            </button>
+          </div>
+
+          <CompactPagination
+            v-model:page="projectPager.page.value"
+            :page-size="projectPager.pageSize.value"
+            :total="projectPager.total.value"
+            unit="项"
+            compact
+          />
+        </aside>
+
+        <div class="reporter-main">
+          <!-- 进行中主持人临时协作提示条 -->
+          <div v-if="isLiveHostTempMode" class="live-host-banner">
+            <template v-if="currentProject.group_kind === 'events'">会中可编辑本项目汇报，进入事件详情后可为已有整改待办代建 Jira。</template>
+            <template v-else>会中可编辑汇报、新增里程碑、新建或转交待办，也可为项目成员代建 Jira。</template>
+          </div>
+
+          <!-- 顶部汇报项目切换条 -->
+          <div class="reporter-nav">
+            <div class="reporter-nav-row">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :disabled="currentIndex <= 0"
+                @click="goPrev"
+              >
+                ‹ 上一项
+              </button>
+
+              <div class="flex items-center gap-2" style="flex-wrap: wrap; min-width: 0">
+                <span class="t-sm t-3 t-num">第 {{ currentIndex + 1 }}/{{ projects.length }} 项 ·</span>
+                <select
+                  class="select reporter-proj-select"
+                  :value="currentProject.id"
+                  aria-label="切换汇报项目"
+                  @change="onSelectDropdown($event)"
+                >
+                  <option v-for="(p, idx) in projects" :key="p.id" :value="p.id">
+                    {{ idx + 1 }}. {{ p.name }}（{{ store.personName(p.reporter) }}）
+                  </option>
+                </select>
+              </div>
+
+              <div class="flex items-center gap-2" style="margin-left: auto">
+                <template v-if="canControlBroadcast">
+                  <button
+                    v-if="isCurrentProjectPresenting"
+                    type="button"
+                    class="btn btn-sm btn-presented"
+                    disabled
+                  >
+                    当前已投屏
+                  </button>
+                  <button
+                    v-else
+                    type="button"
+                    class="btn btn-sm btn-primary"
+                    :disabled="broadcastingProjectId === currentProject.id"
+                    @click="emit('present-project', currentProject.id)"
+                  >
+                    {{ broadcastingProjectId === currentProject.id ? '投屏中…' : '投屏此项目' }}
+                  </button>
+                </template>
+
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="currentIndex >= projects.length - 1"
+                  @click="goNext"
+                >
+                  下一项 ›
+                </button>
+              </div>
+            </div>
+            <div v-if="canControlBroadcast" class="broadcast-hint">
+              切换项目仅本地查看，点击「投屏此项目」才同步全场大屏
+            </div>
+          </div>
+
+      <!-- 项目概览信息条 -->
+      <div class="pinfo-bar">
+        <div class="pinfo-item">
+          <span class="lbl">汇报人</span>
+          <b>{{ store.personName(currentProject.reporter) }}</b>
+        </div>
+        <div class="pinfo-item">
+          <span class="lbl">项目跟进人</span>
+          <b>
+            {{
+              (currentProject.followers || []).length
+                ? currentProject.followers.map((u) => store.personName(u)).join('、')
+                : '—'
+            }}
+          </b>
+        </div>
+        <div class="pinfo-item">
+          <span class="lbl">计划周期</span>
+          <b class="t-num t-sm">
+            {{
+              currentProject.start_date || currentProject.end_date
+                ? `${shortDate(currentProject.start_date)} ~ ${shortDate(currentProject.end_date)}`
+                : '未设置'
+            }}
+          </b>
+        </div>
+        <div class="pinfo-item">
+          <span class="lbl">完成率（{{ currentProject.stats.done }}/{{ currentProject.stats.total }}）</span>
+          <div class="mt-1">
+            <ProgressBar :rate="projectRate" />
+          </div>
+        </div>
+        <div class="pinfo-item">
+          <span class="lbl">逾期</span>
+          <b :style="{ color: currentProject.stats.overdue > 0 ? 'var(--error)' : 'var(--text-1)' }">
+            {{ currentProject.stats.overdue }} 条
+          </b>
+        </div>
+        <div class="pinfo-item">
+          <span class="lbl">阻塞</span>
+          <b
+            :style="{
+              color: currentProject.stats.blocked > 0 ? 'var(--warning-text)' : 'var(--text-1)'
+            }"
+          >
+            {{ currentProject.stats.blocked }} 条
+          </b>
+        </div>
+        <div style="margin-left: auto; align-self: center">
+          <RouterLink :to="currentProjectDetailLocation" class="btn btn-sm">
+            查看项目详情
+          </RouterLink>
+        </div>
+      </div>
+
+      <!-- 本期汇报与本项目结论卡片 -->
+      <div class="panel mb-4">
+        <div class="flex items-center justify-between mb-3" style="flex-wrap: wrap; gap: 8px">
+          <div class="flex items-center gap-2" style="flex-wrap: wrap">
+            <h3 class="t-h3">
+              本期汇报与会议结论（{{ meeting.start_date }} ~ {{ meeting.end_date }}）
+            </h3>
+            <span v-if="currentProject.report?.submitted" class="tag tag-success">已就绪</span>
+            <span v-else class="tag tag-default">未提交</span>
+            <span v-if="reportDirty" class="tag tag-warning">有未保存修改</span>
+          </div>
+          <span v-if="!canEditReport && !isEnded" class="t-xs t-3">
+            仅系统管理员、本项目参与 SRE、本项目汇报人（{{ store.personName(currentProject.reporter) }}）或进行中主持人可编辑
+          </span>
+        </div>
+
+        <!-- 版本冲突对比提示条（严格保留本地草稿） -->
+        <div
+          v-if="conflictMessage || conflictServerReport"
+          class="report-conflict-box mb-3"
+          role="alert"
+        >
+          <div class="flex items-center justify-between gap-2 mb-2" style="flex-wrap: wrap">
+            <div class="t-sm">
+              <b>版本已更新，草稿已保留，请核对最新版：</b>
+              <span>{{ conflictMessage }}</span>
+              <span v-if="conflictServerReport" class="t-xs t-2" style="margin-left: 6px">
+                （最新版 v{{ conflictServerReport.version ?? 0 }}，当前草稿基于 v{{ reportBaseVersion }}）
+              </span>
+            </div>
+            <div class="flex items-center gap-2">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :disabled="savingReport || loadingConflict"
+                @click="discardDraftAndLoadLatest"
+              >
+                加载最新版覆盖草稿
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                :disabled="savingReport || loadingConflict || !conflictServerReport"
+                @click="resubmitDraftOnLatest"
+              >
+                {{
+                  savingReport
+                    ? '提交中…'
+                    : conflictServerReport
+                      ? `按 v${conflictServerReport.version ?? 0} 提交草稿`
+                      : '基于最新版提交草稿'
+                }}
+              </button>
+            </div>
+          </div>
+
+          <div v-if="loadingConflict" class="t-xs t-3">正在读取最新版汇报…</div>
+          <div v-else-if="conflictServerReport" class="conflict-server-preview">
+            <div class="conflict-preview-item">
+              <span class="t-xs t-3">最新版 · 本期进展：</span>
+              <span class="t-xs t-1">{{ conflictServerReport.progress || '（空）' }}</span>
+            </div>
+            <div class="conflict-preview-item">
+              <span class="t-xs t-3">最新版 · 风险与需协调：</span>
+              <span class="t-xs t-1">{{ conflictServerReport.risk || '（空）' }}</span>
+            </div>
+            <div class="conflict-preview-item">
+              <span class="t-xs t-3">最新版 · 本项目会议结论：</span>
+              <span class="t-xs t-1">{{ conflictServerReport.conclusion || '（空）' }}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="report-form-grid">
+          <div>
+            <label class="form-label">本期进展</label>
+            <textarea
+              v-model="reportForm.progress"
+              class="textarea"
+              rows="3"
+              :readonly="!canEditReport"
+              :disabled="isEnded"
+              placeholder="概述本周期完成的关键工作与当前推进情况…"
+              @input="reportDirty = true"
+            />
+          </div>
+          <div>
+            <label class="form-label">风险与需协调事项</label>
+            <textarea
+              v-model="reportForm.risk"
+              class="textarea"
+              rows="3"
+              :readonly="!canEditReport"
+              :disabled="isEnded"
+              placeholder="列出卡点、外部依赖或需要跨团队协调的事项…"
+              @input="reportDirty = true"
+            />
+          </div>
+          <div style="grid-column: 1 / -1">
+            <label class="form-label">本项目会议结论</label>
+            <textarea
+              v-model="reportForm.conclusion"
+              class="textarea"
+              style="min-height: 64px"
+              rows="2"
+              :readonly="!canEditReport"
+              :disabled="isEnded"
+              placeholder="记录会上结论或下一步要求（自动纳入纪要）…"
+              @input="reportDirty = true"
+            />
+          </div>
+        </div>
+
+        <div v-if="canEditReport" class="flex justify-end gap-2 mt-3">
+          <button
+            type="button"
+            class="btn"
+            :disabled="savingReport"
+            @click="saveReport(false)"
+          >
+            {{ savingReport ? '保存中…' : '保存草稿' }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="savingReport"
+            @click="saveReport(true)"
+          >
+            {{ savingReport ? '提交中…' : '提交汇报' }}
+          </button>
+        </div>
+      </div>
+
+      <MeetingEventList v-if="currentProject.group_kind === 'events'" :key="currentProject.id" :events="currentProject.meeting_events">
+        <template #event-actions="{ event }">
+          <RouterLink v-if="!isEnded" :to="eventDetailLocation(event.id)" class="btn btn-sm">
+            查看整改待办
+          </RouterLink>
+        </template>
+      </MeetingEventList>
+
+      <!-- 结会快照保留已有的里程碑记录 -->
+      <div v-if="currentProject.group_kind !== 'events' || (isEnded && (currentProject.milestones?.length || currentProject.todos?.length))" class="panel" style="padding: 0; overflow: hidden">
+        <div class="ms-toolbar">
+          <div class="flex items-center gap-3" style="flex-wrap: wrap">
+            <h3 class="t-h3">里程碑与待办</h3>
+            <div class="chip-group" role="tablist" aria-label="待办归属筛选">
+              <button
+                type="button"
+                role="tab"
+                class="chip"
+                :class="{ active: todoScope === 'all' }"
+                :aria-selected="todoScope === 'all'"
+                @click="todoScope = 'all'"
+              >
+                <span>全部待办</span>
+                <span class="cnt">{{ allProjectTodos.length }}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="chip"
+                :class="{ active: todoScope === 'mine' }"
+                :aria-selected="todoScope === 'mine'"
+                @click="todoScope = 'mine'"
+              >
+                <span>仅看我的待办</span>
+                <span class="cnt">{{ myProjectTodosCount }}</span>
+              </button>
+            </div>
+            <label
+              v-if="!isEnded && selectableJiraTodos.length > 0"
+              class="t-xs t-2 flex items-center gap-1"
+              style="cursor: pointer"
+            >
+              <input
+                type="checkbox"
+                :checked="allTodosSelected"
+                @change="toggleSelectAllTodos(($event.target as HTMLInputElement).checked)"
+              />
+              <span>全选待办 ({{ selectedJiraTodos.length }}/{{ selectableJiraTodos.length }})</span>
+            </label>
+          </div>
+
+          <div v-if="!isEnded" class="flex items-center gap-2" style="flex-wrap: wrap">
+            <button
+              v-if="selectedJiraTodos.length > 0"
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="jiraModalOpen"
+              @click="openSelectedJira"
+            >
+              {{ selectedJiraButtonLabel }}
+            </button>
+            <button
+              v-if="canCreateMs"
+              type="button"
+              class="btn btn-sm"
+              @click="openAddMilestone"
+            >
+              + 新增里程碑
+            </button>
+            <button
+              v-if="canCreateTodo"
+              type="button"
+              class="btn btn-primary btn-sm"
+              @click="openAddTodo()"
+            >
+              + 新增待办
+            </button>
+          </div>
+        </div>
+
+        <div v-if="todoScope === 'mine' && milestoneGroups.length === 0" class="empty">
+          <div class="ico">☑</div>
+          <p>该项目在本周期暂无分配给您的待办</p>
+          <button type="button" class="btn btn-sm" @click="todoScope = 'all'">
+            查看全部待办 ({{ allProjectTodos.length }})
+          </button>
+        </div>
+
+        <div v-else-if="milestoneGroups.length === 0" class="empty">
+          <div class="ico">☑</div>
+          <p>该项目下暂无里程碑与待办记录</p>
+          <button
+            v-if="canCreateMs"
+            type="button"
+            class="btn btn-primary btn-sm"
+            @click="openAddMilestone"
+          >
+            + 创建第一个里程碑
+          </button>
+        </div>
+
+        <div v-else>
+          <div v-for="grp in milestonePager.items.value" :key="grp.milestone.id" class="ms-section">
+            <div class="ms-section-hd" @click="toggleMsCollapse(grp.milestone.id)">
+              <div class="flex items-center gap-2" style="flex-wrap: wrap">
+                <span class="t-sm t-3">{{ collapsedMs[grp.milestone.id] ? '▸' : '▾' }}</span>
+                <b class="t-body t-1">{{ grp.milestone.title }}</b>
+                <span class="tag tag-default">
+                  {{ grp.doneCount }}/{{ grp.todos.length }} 完成
+                </span>
+                <span v-if="grp.overdueCount > 0" class="tag tag-error">
+                  {{ grp.overdueCount }} 逾期
+                </span>
+                <span v-if="grp.milestone.assignee" class="t-xs t-3">
+                  负责人：{{ store.personName(grp.milestone.assignee) }}
+                </span>
+                <span v-if="grp.milestone.end_date" class="t-xs t-3 t-num">
+                  截止 {{ shortDate(grp.milestone.end_date) }}
+                </span>
+              </div>
+
+              <div v-if="!isEnded" class="flex items-center gap-2" @click.stop>
+                <button
+                  v-if="canCreateTodo"
+                  type="button"
+                  class="btn btn-text btn-sm"
+                  @click="openAddTodo(grp.milestone.id)"
+                >
+                  + 待办
+                </button>
+                <template v-if="canManageMs">
+                  <button
+                    type="button"
+                    class="btn btn-text btn-sm"
+                    @click="openEditMilestone(grp.milestone)"
+                  >
+                    编辑
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-text btn-sm"
+                    style="color: var(--error)"
+                    @click="promptDeleteMilestone(grp)"
+                  >
+                    删除
+                  </button>
+                </template>
+              </div>
+            </div>
+
+            <div v-show="!collapsedMs[grp.milestone.id]" class="table-wrap">
+              <table class="table reporter-todo-table">
+                <thead>
+                  <tr>
+                    <th v-if="!isEnded" class="col-check">选</th>
+                    <th class="col-todo">待办标题</th>
+                    <th class="col-assignee col-compact-hide">跟进人</th>
+                    <th class="col-priority col-compact-hide">优先级</th>
+                    <th class="col-date col-compact-hide">截止日期</th>
+                    <th class="col-status col-compact-hide">状态</th>
+                    <th class="col-jira">Jira 同步</th>
+                    <th v-if="!isEnded" class="col-op">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-if="grp.todos.length === 0">
+                    <td :colspan="isEnded ? 6 : 8" class="t-xs t-3" style="padding: 12px 16px">
+                      该里程碑在本周期暂无待办
+                    </td>
+                  </tr>
+                  <tr
+                    v-for="t in msTodoPager.slice(grp.milestone.id, grp.todos)"
+                    :key="t.id"
+                    :class="{
+                      selected: canInlineCreateJira(t) && selectedTodoIds.includes(t.id),
+                      'done-row': t.status === 'done'
+                    }"
+                  >
+                    <td v-if="!isEnded" class="col-check">
+                      <input
+                        type="checkbox"
+                        :checked="canInlineCreateJira(t) && selectedTodoIds.includes(t.id)"
+                        :disabled="!canInlineCreateJira(t)"
+                        :title="jiraCheckboxTitle(t)"
+                        @change="toggleSelectTodo(t)"
+                      />
+                    </td>
+                    <td class="col-todo">
+                      <div class="flex items-center gap-1" style="flex-wrap: wrap">
+                        <span
+                          class="todo-title-text"
+                          :class="{ 'is-done': t.status === 'done' }"
+                        >
+                          {{ t.title }}
+                        </span>
+                        <span
+                          v-if="t.assignee === currentUserId"
+                          class="tag tag-processing my-todo-tag"
+                        >
+                          我的
+                        </span>
+                      </div>
+                      <div v-if="t.block_reason && t.status !== 'done'" class="t-xs t-error mt-1">
+                        阻塞：{{ t.block_reason }}
+                      </div>
+                      <div class="todo-compact-meta">
+                        <span>{{ store.personName(t.assignee) }}</span>
+                        <span class="tag" :class="priorityTagClass(t.priority)">
+                          {{ priorityLabel(t.priority) }}
+                        </span>
+                        <span
+                          class="t-num"
+                          :class="{ 't-error': t.overdue && t.status !== 'done' }"
+                          :style="{ fontWeight: t.overdue && t.status !== 'done' ? 600 : 400 }"
+                        >
+                          {{ shortDate(t.end_date) }}
+                        </span>
+                        <span class="tag" :class="todoStatusMeta(t).cls">
+                          {{ todoStatusMeta(t).label }}
+                        </span>
+                      </div>
+                    </td>
+                    <td class="col-assignee col-compact-hide">{{ store.personName(t.assignee) }}</td>
+                    <td class="col-priority col-compact-hide">
+                      <span class="tag" :class="priorityTagClass(t.priority)">
+                        {{ priorityLabel(t.priority) }}
+                      </span>
+                    </td>
+                    <td
+                      class="col-date col-compact-hide t-num t-sm"
+                      :class="{ 't-error': t.overdue && t.status !== 'done' }"
+                      :style="{ fontWeight: t.overdue && t.status !== 'done' ? 600 : 400 }"
+                    >
+                      {{ shortDate(t.end_date) }}
+                    </td>
+                    <td class="col-status col-compact-hide">
+                      <span class="tag" :class="todoStatusMeta(t).cls">
+                        {{ todoStatusMeta(t).label }}
+                      </span>
+                    </td>
+                    <td class="col-jira">
+                      <template v-if="canInlineCreateJira(t)">
+                        <button
+                          type="button"
+                          class="btn btn-sm inline-jira-btn"
+                          :disabled="retryingTodoId === t.id || jiraModalOpen"
+                          @click="openSingleJira(t)"
+                        >
+                          转 Jira
+                        </button>
+                      </template>
+                      <template v-else>
+                        <div class="jira-cell-row">
+                          <span
+                            class="tag"
+                            :class="syncStateMeta(t).cls"
+                            :title="syncStateMeta(t).tip"
+                          >
+                            {{ syncStateMeta(t).label }}
+                          </span>
+                          <button
+                            v-if="canRetryJira(t)"
+                            type="button"
+                            class="btn btn-sm inline-jira-retry"
+                            :disabled="retryingTodoId === t.id"
+                            @click="handleRetrySingleJira(t)"
+                          >
+                            {{ retryingTodoId === t.id ? '…' : '重试' }}
+                          </button>
+                        </div>
+                        <div
+                          v-if="
+                            (t.sync_state === 'failed' || t.sync_state === 'uncertain') &&
+                            t.sync_error
+                          "
+                          class="t-xs mt-1 jira-sync-error"
+                          :class="t.sync_state === 'failed' ? 't-error' : 't-2'"
+                        >
+                          {{ t.sync_error }}
+                        </div>
+                      </template>
+                    </td>
+                    <td v-if="!isEnded" class="col-op">
+                      <div class="op-actions">
+                        <a
+                          v-if="canCompleteTodo(t)"
+                          class="link"
+                          @click.prevent="toggleCompleteTodo(t)"
+                        >
+                          {{ t.status === 'done' ? '取消完成' : '完成' }}
+                        </a>
+                        <a
+                          v-if="canEditTodo(t) && t.status !== 'done'"
+                          class="link"
+                          @click.prevent="handleBlockClick(t)"
+                        >
+                          {{ t.block_reason ? '解除阻塞' : '阻塞' }}
+                        </a>
+                        <a
+                          v-if="canEditTodo(t)"
+                          class="link"
+                          @click.prevent="openEditTodo(t)"
+                        >
+                          编辑
+                        </a>
+                        <a
+                          v-if="canDeleteTodo(t)"
+                          class="link link-danger"
+                          @click.prevent="deletingTodo = t"
+                        >
+                          删除
+                        </a>
+                        <span
+                          v-if="!canCompleteTodo(t) && !canEditTodo(t) && !canDeleteTodo(t)"
+                          class="t-xs t-3"
+                        >
+                          —
+                        </span>
+                      </div>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+
+              <div v-if="grp.todos.length > 0" class="ms-todo-pg">
+                <CompactPagination
+                  :page="msTodoPager.getPage(grp.milestone.id, grp.todos.length)"
+                  :page-size="10"
+                  :total="grp.todos.length"
+                  unit="条待办"
+                  compact
+                  @update:page="(p) => msTodoPager.setPage(grp.milestone.id, p, grp.todos.length)"
+                />
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-pg-footer">
+            <CompactPagination
+              v-model:page="milestonePager.page.value"
+              v-model:page-size="milestonePager.pageSize.value"
+              :total="milestonePager.total.value"
+              :page-sizes="[6, 12, 20]"
+              unit="个里程碑"
+              compact
+            />
+          </div>
+        </div>
+      </div>
+
+      <!-- 上期遗留回顾（分页，翻页不丢汇报草稿或待办状态） -->
+      <div v-if="hasPreviousMeeting && allReviewItems.length > 0" class="panel mt-4" style="padding: 0; overflow: hidden">
+        <div class="ms-toolbar review-toolbar" @click="reviewExpanded = !reviewExpanded">
+          <div class="flex items-center gap-2" style="flex-wrap: wrap">
+            <span class="t-sm t-3">{{ reviewExpanded ? '▾' : '▸' }}</span>
+            <h3 class="t-h3">上期遗留回顾</h3>
+            <span class="tag tag-default">本项目 {{ currentProjectReviewItems.length }} 条</span>
+            <span class="tag tag-default">全会议 {{ allReviewItems.length }} 条</span>
+          </div>
+          <div v-if="reviewExpanded" class="flex items-center gap-2" style="flex-wrap: wrap" @click.stop>
+            <div class="chip-group">
+              <button
+                type="button"
+                class="chip"
+                :class="{ active: reviewScope === 'project' }"
+                @click="reviewScope = 'project'"
+              >
+                <span>本项目</span>
+                <span class="cnt">{{ currentProjectReviewItems.length }}</span>
+              </button>
+              <button
+                type="button"
+                class="chip"
+                :class="{ active: reviewScope === 'all' }"
+                @click="reviewScope = 'all'"
+              >
+                <span>全部项目</span>
+                <span class="cnt">{{ allReviewItems.length }}</span>
+              </button>
+            </div>
+            <select v-model="reviewFilter" class="select review-filter-select" aria-label="上期遗留状态筛选">
+              <option value="all">全部状态</option>
+              <option value="open">仍未完成</option>
+              <option value="overdue">其中逾期</option>
+              <option value="done">现已完成</option>
+            </select>
+          </div>
+        </div>
+
+        <div v-show="reviewExpanded">
+          <div v-if="filteredReviewItems.length === 0" class="t-sm t-3" style="padding: var(--sp-4) var(--sp-5)">
+            当前筛选条件下暂无上期遗留待办
+          </div>
+          <template v-else>
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th>待办标题</th>
+                    <th v-if="reviewScope === 'all'" style="width: 10em">所属项目</th>
+                    <th style="width: 6.5em">跟进人</th>
+                    <th style="width: 7.5em">截止日期</th>
+                    <th style="width: 6.5em">现状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="it in reviewPager.items.value" :key="it.id">
+                    <td>
+                      <div class="t-1">{{ it.title }}</div>
+                      <div v-if="it.block_reason && it.current_status !== 'done'" class="t-xs t-error mt-1">
+                        阻塞：{{ it.block_reason }}
+                      </div>
+                    </td>
+                    <td v-if="reviewScope === 'all'" class="t-sm t-2">
+                      {{ reviewProjectName(it.project_id) }}
+                    </td>
+                    <td class="t-sm t-2">{{ store.personName(it.assignee) }}</td>
+                    <td class="t-num t-sm">{{ shortDate(it.end_date) }}</td>
+                    <td>
+                      <span class="tag" :class="reviewStatusBadge(it).cls">
+                        {{ reviewStatusBadge(it).label }}
+                      </span>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="panel-pg-footer">
+              <CompactPagination
+                v-model:page="reviewPager.page.value"
+                v-model:page-size="reviewPager.pageSize.value"
+                :total="reviewPager.total.value"
+                :page-sizes="[8, 15, 30]"
+                unit="条"
+                compact
+              />
+            </div>
+          </template>
+        </div>
+      </div>
+        </div>
+      </div>
+
+      <!-- 转 Jira 弹窗（单条或批量） -->
+      <JiraSyncModal
+        :open="jiraModalOpen"
+        :todos="jiraModalTodos"
+        :meeting="meeting"
+        @close="closeJiraModal"
+        @updated="afterTodoOrMsMutation"
+      />
+
+      <!-- 新增 / 编辑里程碑弹窗 -->
+      <AppModal
+        :open="msModalOpen"
+        :title="editingMs ? '编辑里程碑' : '新增里程碑'"
+        width="520px"
+        :dismissible="!savingMs"
+        @close="!savingMs && (msModalOpen = false)"
+      >
+        <div class="form-item">
+          <label class="form-label">里程碑名称<span class="req">*</span></label>
+          <input
+            v-model="msForm.title"
+            type="text"
+            class="input"
+            maxlength="30"
+            placeholder="如：割接方案评审（≤30字）"
+          />
+        </div>
+
+        <div class="flex gap-3">
+          <div class="form-item flex-1">
+            <label class="form-label">负责人（限项目跟进人）</label>
+            <select v-model="msForm.assignee" class="select">
+              <option value="">未指定</option>
+              <option v-for="u in milestoneFollowerOptions" :key="u" :value="u">
+                {{ store.personName(u) }} ({{ u }})
+              </option>
+            </select>
+          </div>
+          <div class="form-item" style="width: clamp(104px, 8em, 150px)">
+            <label class="form-label">排序号</label>
+            <input v-model.number="msForm.order" type="number" min="0" class="input" />
+          </div>
+        </div>
+
+        <div class="flex gap-3">
+          <div class="form-item flex-1">
+            <label class="form-label">开始日期</label>
+            <ConfirmedDateTime v-model="msForm.start_date" type="date" class="input"
+              :min="currentProject?.start_date || undefined" :max="currentProject?.end_date || undefined" />
+          </div>
+          <div class="form-item flex-1">
+            <label class="form-label">截止日期</label>
+            <ConfirmedDateTime v-model="msForm.end_date" type="date" class="input"
+              :min="currentProject?.start_date || undefined" :max="currentProject?.end_date || undefined" />
+          </div>
+        </div>
+
+        <div class="form-item" style="margin-bottom: 0">
+          <label class="form-label">说明</label>
+          <textarea
+            v-model="msForm.description"
+            class="textarea"
+            rows="2"
+            placeholder="可选填里程碑交付标准…"
+          />
+          <div class="form-error" :class="{ show: Boolean(msForm.error) }">{{ msForm.error }}</div>
+        </div>
+
+        <template #footer>
+          <button type="button" class="btn" :disabled="savingMs" @click="msModalOpen = false">取消</button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="savingMs"
+            @click="submitMilestone"
+          >
+            {{ savingMs ? '保存中…' : '保存并同步至项目' }}
+          </button>
+        </template>
+      </AppModal>
+
+      <!-- 删除里程碑二次确认 -->
+      <AppModal
+        :open="Boolean(deletingMs)"
+        title="确认删除里程碑"
+        width="440px"
+        :dismissible="!deletingMsBusy"
+        @close="!deletingMsBusy && (deletingMs = null)"
+      >
+        <p class="t-body t-1">
+          确认删除里程碑「<b>{{ deletingMs?.title }}</b>」吗？删除后项目详情页将同步移除该里程碑。
+        </p>
+        <template #footer>
+          <button type="button" class="btn" :disabled="deletingMsBusy" @click="deletingMs = null">取消</button>
+          <button
+            type="button"
+            class="btn btn-danger"
+            :disabled="deletingMsBusy"
+            @click="confirmDeleteMilestone"
+          >
+            {{ deletingMsBusy ? '删除中…' : '确认删除' }}
+          </button>
+        </template>
+      </AppModal>
+
+      <!-- 新增 / 编辑待办抽屉 -->
+      <AppDrawer
+        :open="todoDrawerOpen"
+        :title="editingTodo ? '编辑待办' : '新增待办'"
+        width="640px"
+        @close="!savingTodo && (todoDrawerOpen = false)"
+      >
+        <div class="form-item">
+          <label class="form-label">待办标题<span class="req">*</span></label>
+          <input
+            v-model="todoForm.title"
+            type="text"
+            class="input"
+            maxlength="60"
+            placeholder="一句话说清要交付的事项（≤60字）"
+          />
+        </div>
+
+        <div class="flex gap-3">
+          <div class="form-item flex-1">
+            <label class="form-label">所属里程碑<span class="req">*</span></label>
+            <select v-model.number="todoForm.milestone_id" class="select">
+              <option v-for="grp in allMilestoneGroups" :key="grp.milestone.id" :value="grp.milestone.id">
+                {{ grp.milestone.title }}
+              </option>
+            </select>
+          </div>
+          <div class="form-item flex-1">
+            <label class="form-label">跟进人（仅限本项目跟进人）<span class="req">*</span></label>
+            <select
+              v-model="todoForm.assignee"
+              class="select"
+              :disabled="!editingTodo && !canAssignOthersOnCreate"
+            >
+              <option v-for="u in todoFollowerOptions" :key="u" :value="u">
+                {{ store.personName(u) }} ({{ u }})
+              </option>
+            </select>
+            <div v-if="!editingTodo && !canAssignOthersOnCreate" class="form-tip">
+              普通跟进人新建待办时默认归属本人
+            </div>
+            <div v-else-if="editingTodo?.jira_key" class="form-tip todo-jira-reassign-tip">
+              改派仅更新本地跟进人，已建 Jira 工单经办人保持原值
+            </div>
+          </div>
+        </div>
+
+        <div class="flex gap-3">
+          <div class="form-item flex-1">
+            <label class="form-label">优先级</label>
+            <select v-model="todoForm.priority" class="select">
+              <option value="urgent">紧急</option>
+              <option value="high">高</option>
+              <option value="medium">中</option>
+              <option value="low">低</option>
+            </select>
+          </div>
+          <div class="form-item flex-1">
+            <label class="form-label">当前状态</label>
+            <select v-model="todoForm.status" class="select">
+              <option
+                value="open"
+                :disabled="Boolean(editingTodo?.status === 'done' && !canChangeTodoDoneInDrawer)"
+              >
+                未开始
+              </option>
+              <option
+                value="doing"
+                :disabled="Boolean(editingTodo?.status === 'done')"
+              >
+                进行中
+              </option>
+              <option
+                v-if="editingTodo"
+                value="done"
+                :disabled="!canChangeTodoDoneInDrawer && editingTodo.status !== 'done'"
+              >
+                已完成（限跟进人/管理员/参与SRE/进行中主持人）
+              </option>
+            </select>
+          </div>
+        </div>
+
+        <div class="flex gap-3">
+          <div class="form-item flex-1">
+            <label class="form-label">开始日期</label>
+            <ConfirmedDateTime v-model="todoForm.start_date" type="date" class="input" />
+          </div>
+          <div class="form-item flex-1">
+            <label class="form-label">截止日期</label>
+            <ConfirmedDateTime v-model="todoForm.end_date" type="date" class="input" />
+          </div>
+        </div>
+
+        <div class="form-item">
+          <label class="form-label">阻塞原因（留空表示无阻塞）</label>
+          <input
+            v-model="todoForm.block_reason"
+            type="text"
+            class="input"
+            maxlength="200"
+            placeholder="若推进受阻，请填写阻塞原因与需协调资源…"
+          />
+        </div>
+
+        <div class="form-item" style="margin-bottom: 0">
+          <label class="form-label">详细说明</label>
+          <textarea
+            v-model="todoForm.description"
+            class="textarea"
+            rows="3"
+            placeholder="补充背景说明或验收要求…"
+          />
+          <div class="form-error" :class="{ show: Boolean(todoForm.error) }">
+            {{ todoForm.error }}
+          </div>
+        </div>
+
+        <template #footer>
+          <button type="button" class="btn" :disabled="savingTodo" @click="todoDrawerOpen = false">
+            取消
+          </button>
+          <button
+            v-if="canSaveAndOpenJiraInDrawer"
+            type="button"
+            class="btn"
+            :disabled="savingTodo"
+            @click="submitTodoForm(true)"
+          >
+            {{ savingTodo && savingTodoAndJira ? '保存中…' : '保存并转 Jira' }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="savingTodo"
+            @click="submitTodoForm(false)"
+          >
+            {{ savingTodo && !savingTodoAndJira ? '保存中…' : '保存并同步至项目' }}
+          </button>
+        </template>
+      </AppDrawer>
+
+      <!-- 标记阻塞弹窗 -->
+      <AppModal
+        :open="Boolean(blockingTodo)"
+        title="标记待办阻塞"
+        width="480px"
+        :dismissible="!savingBlock"
+        @close="!savingBlock && (blockingTodo = null)"
+      >
+        <div class="mb-2 t-sm t-2">待办：{{ blockingTodo?.title }}</div>
+        <div class="form-item" style="margin-bottom: 0">
+          <label class="form-label">阻塞原因<span class="req">*</span></label>
+          <textarea
+            v-model="blockReasonInput"
+            class="textarea"
+            rows="3"
+            maxlength="200"
+            placeholder="请填写具体卡点或需要协调的外部依赖…"
+          />
+          <div class="form-error" :class="{ show: Boolean(blockError) }">{{ blockError }}</div>
+        </div>
+        <template #footer>
+          <button type="button" class="btn" :disabled="savingBlock" @click="blockingTodo = null">取消</button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :disabled="savingBlock"
+            @click="confirmBlockTodo"
+          >
+            {{ savingBlock ? '保存中…' : '确认标记阻塞' }}
+          </button>
+        </template>
+      </AppModal>
+
+      <!-- 删除待办二次确认 -->
+      <AppModal
+        :open="Boolean(deletingTodo)"
+        title="确认删除待办"
+        width="460px"
+        :dismissible="!deletingTodoBusy"
+        @close="!deletingTodoBusy && (deletingTodo = null)"
+      >
+        <p class="t-body t-1">
+          确认删除待办「<b>{{ deletingTodo?.title }}</b>」吗？
+        </p>
+        <p v-if="deletingTodo?.jira_key" class="t-xs t-2 mt-2">
+          已关联 Jira（{{ deletingTodo.jira_key }}），删除后将同步移除关联工单。
+        </p>
+        <template #footer>
+          <button type="button" class="btn" :disabled="deletingTodoBusy" @click="deletingTodo = null">取消</button>
+          <button
+            type="button"
+            class="btn btn-danger"
+            :disabled="deletingTodoBusy"
+            @click="confirmDeleteTodo"
+          >
+            {{ deletingTodoBusy ? '处理中…' : '确认删除' }}
+          </button>
+        </template>
+      </AppModal>
+    </template>
+  </div>
+</template>
+
+<style scoped>
+.reporter-layout {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-4);
+}
+
+.reporter-sidebar {
+  width: clamp(232px, 16vw, 320px);
+  flex-shrink: 0;
+  padding: var(--sp-3);
+}
+
+.reporter-main {
+  flex: 1;
+  min-width: 0;
+}
+
+@media (max-width: 1080px) {
+  .reporter-layout {
+    flex-direction: column;
+  }
+  .reporter-sidebar {
+    width: 100%;
+  }
+}
+
+.sidebar-hd {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-2);
+}
+
+.sidebar-search {
+  margin-bottom: var(--sp-2);
+  min-height: var(--ctl-sm);
+  height: auto;
+  padding-block: 0.2em;
+  font-size: var(--fs-xs);
+}
+
+.sidebar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sidebar-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.sidebar-item:hover {
+  border-color: var(--primary-border);
+  background: var(--bg-hover);
+}
+
+.sidebar-item.active {
+  border-color: var(--primary);
+  background: var(--primary-bg);
+}
+
+.sidebar-item-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sidebar-item-name {
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--text-1);
+}
+
+.sidebar-item.active .sidebar-item-name {
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.sidebar-item-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sidebar-mini-tag {
+  font-size: calc(var(--fs-xs) * 0.92);
+  min-height: var(--ctl-xs);
+  height: auto;
+  padding: 0.1em 5px;
+  line-height: 1.25;
+}
+
+.ms-todo-pg {
+  padding: 0 var(--sp-4) var(--sp-2);
+  border-top: 1px solid var(--border-2);
+}
+
+.panel-pg-footer {
+  padding: 0 var(--sp-5) var(--sp-2);
+  border-top: 1px solid var(--border-2);
+}
+
+.review-toolbar {
+  cursor: pointer;
+}
+
+.live-host-banner {
+  background: var(--primary-bg);
+  border: 1px solid var(--primary-border);
+  color: var(--primary);
+  border-radius: var(--radius);
+  padding: var(--sp-2) var(--sp-4);
+  font-size: var(--fs-xs);
+  line-height: 1.6;
+  margin-bottom: var(--sp-3);
+}
+
+.btn-presented {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success-text);
+  font-weight: 500;
+  opacity: 1 !important;
+}
+
+.preserved-draft-banner {
+  background: var(--warning-bg);
+  border: 1px solid var(--warning-border);
+  color: var(--warning-text);
+  border-radius: var(--radius);
+  padding: var(--sp-3) var(--sp-4);
+}
+
+.report-conflict-box {
+  background: var(--error-bg);
+  border: 1px solid var(--error-border);
+  color: var(--error-text);
+  border-radius: var(--radius);
+  padding: var(--sp-3) var(--sp-4);
+}
+
+.conflict-server-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  border: 1px solid var(--border-2);
+}
+
+.conflict-preview-item {
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.my-todo-tag {
+  font-size: calc(var(--fs-xs) * 0.92);
+  min-height: var(--ctl-xs);
+  height: auto;
+  padding: 0.1em 5px;
+  line-height: 1.25;
+}
+
+.todo-jira-reassign-tip {
+  color: var(--warning-text);
+}
+
+.reporter-nav {
+  background: var(--bg-card);
+  border-radius: var(--radius-lg);
+  padding: var(--sp-3) var(--sp-4);
+  margin-bottom: var(--sp-4);
+  box-shadow: var(--shadow-1);
+}
+
+.reporter-nav-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+}
+
+.reporter-proj-select {
+  width: clamp(210px, 20vw, 380px);
+  max-width: 100%;
+  font-weight: 600;
+}
+
+.broadcast-hint {
+  margin-top: var(--sp-2);
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+
+.review-filter-select {
+  width: clamp(110px, 8.5em, 150px);
+  min-height: var(--ctl-sm);
+  height: auto;
+  font-size: var(--fs-xs);
+}
+
+.pinfo-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--sp-5);
+  background: var(--bg-card);
+  border-radius: var(--radius-lg);
+  padding: var(--sp-4) var(--sp-5);
+  margin-bottom: var(--sp-4);
+  box-shadow: var(--shadow-1);
+}
+
+.pinfo-item {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.pinfo-item .lbl {
+  display: block;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+
+.pinfo-item b {
+  display: block;
+  font-size: var(--fs-body);
+  font-weight: 500;
+  color: var(--text-1);
+  margin-top: 2px;
+  word-break: break-word;
+}
+
+.report-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: var(--sp-3);
+}
+
+@media (max-width: 860px) {
+  .report-form-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ms-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+  padding: var(--sp-4) var(--sp-5);
+  border-bottom: 1px solid var(--border-2);
+}
+
+.ms-section {
+  border-bottom: 1px solid var(--border-2);
+}
+
+.ms-section:last-child {
+  border-bottom: none;
+}
+
+.ms-section-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  padding: var(--sp-3) var(--sp-5);
+  background: var(--bg-page);
+  cursor: pointer;
+}
+
+.mt-1 {
+  margin-top: 2px;
+}
+
+.reporter-todo-table th,
+.reporter-todo-table td {
+  padding: var(--sp-2) var(--sp-3);
+}
+
+.reporter-todo-table td {
+  min-height: 44px;
+  font-size: var(--fs-sm);
+  vertical-align: middle;
+}
+
+.reporter-todo-table .col-check {
+  width: 2.6em;
+}
+
+.reporter-todo-table .col-todo {
+  min-width: 11em;
+  word-break: break-word;
+}
+
+.reporter-todo-table .col-assignee {
+  width: 6.2em;
+}
+
+.reporter-todo-table .col-priority {
+  width: 4.8em;
+}
+
+.reporter-todo-table .col-date {
+  width: 7.2em;
+}
+
+.reporter-todo-table .col-status {
+  width: 5.5em;
+}
+
+.reporter-todo-table .col-jira {
+  width: 9.5em;
+}
+
+.reporter-todo-table .col-op {
+  width: 11.5em;
+}
+
+.todo-title-text {
+  color: var(--text-1);
+  font-weight: 500;
+  font-size: var(--fs-body);
+}
+
+.todo-title-text.is-done {
+  text-decoration: line-through;
+  color: var(--text-3);
+  font-weight: 400;
+}
+
+.done-row td {
+  color: var(--text-3);
+}
+
+.todo-compact-meta {
+  display: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin-top: 6px;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+.inline-jira-btn {
+  color: var(--primary);
+  border-color: var(--primary-border);
+  background: var(--bg-card);
+}
+
+.inline-jira-btn:hover:not([disabled]) {
+  border-color: var(--primary);
+  background: var(--primary-bg);
+  color: var(--primary);
+}
+
+.jira-cell-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.inline-jira-retry {
+  min-height: var(--ctl-xs);
+  height: auto;
+  padding: 0.1em 6px;
+}
+
+.jira-sync-error {
+  line-height: 1.4;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.op-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-3);
+}
+
+.op-actions .link {
+  margin-right: 0;
+}
+
+@container (max-width: 920px) {
+  .reporter-todo-table th,
+  .reporter-todo-table td {
+    padding: 10px 8px;
+  }
+
+  .reporter-todo-table .col-compact-hide {
+    display: none;
+  }
+
+  .reporter-todo-table .todo-compact-meta {
+    display: flex;
+  }
+
+  .reporter-todo-table .col-check {
+    width: 32px;
+    padding-left: 8px;
+    padding-right: 4px;
+  }
+
+  .reporter-todo-table .col-jira {
+    width: 108px;
+  }
+
+  .reporter-todo-table .col-op {
+    width: 116px;
+    white-space: normal;
+  }
+
+  .reporter-todo-table .op-actions {
+    flex-wrap: wrap;
+    gap: 4px 8px;
+  }
+}
+</style>

@@ -1,0 +1,528 @@
+import re
+
+from django.db import transaction
+from django.db.models import Case, F, IntegerField, Max, Q, Value, When
+from django.utils import timezone
+
+from .http import (
+    audit,
+    choice,
+    date_field,
+    dates,
+    endpoint,
+    integer,
+    local_date_bounds,
+    manager,
+    people,
+    permit,
+    person,
+    positive_query_int,
+    require,
+    save_change,
+    text_field,
+    version,
+)
+from .jira_permissions import can_manage_jira
+from .models import (
+    Incident, JiraJob, Meeting, Milestone, Person, Project, ProjectEvent, ProjectGroup, RemediationJira,
+    RemediationTask, Todo,
+)
+from .read import (
+    group_json,
+    milestone_json,
+    project_detail,
+    project_json,
+    project_list,
+    project_list_query,
+    projects_query,
+    todo_json,
+    todos_query,
+)
+from .runtime_log import request_id
+
+
+def project_manager(user, project):
+    return user.effective_role == "admin" or (user.effective_role == "sre" and project.involves(user))
+
+
+def can_manage_project(user, project):
+    return project.reporter_id == user.pk or project_manager(user, project)
+
+
+@endpoint("GET")
+def timeline(request, data, pk):
+    require(Project.objects.filter(pk=pk).exists(), "项目不存在", 404)
+    snapshots = Meeting.objects.filter(status="ended", voided_at__isnull=True).filter(
+        Q(snapshot__projects__contains=[{"id": pk}])
+        | Q(snapshot__projects__contains=[{"id": str(pk)}])
+    ).values_list("snapshot", flat=True)
+    result = []
+    for snapshot in snapshots.iterator(chunk_size=32):
+        project = next(p for p in snapshot["projects"] if str(p.get("id")) == str(pk))
+        row = {k: snapshot.get(k) for k in ("id", "kind", "title", "host", "start_date", "end_date", "scheduled_at")}
+        row["project"] = {k: project.get(k) for k in ("reporter", "reporter_name", "report", "stats")}
+        result.append(row)
+    return result
+
+
+def check_meeting(data, project_id):
+    if data.get("meeting_id") is None:
+        return None
+    meeting = Meeting.objects.select_for_update().get(
+        pk=integer(data["meeting_id"], "meeting_id"), voided_at__isnull=True
+    )
+    require(meeting.status != "ended", "会议已结束", 409)
+    if meeting.status != "draft":
+        require(any(row["project_id"] == project_id for row in meeting.agenda), "项目不在本场议程")
+    return meeting
+
+
+def is_live_host(meeting, user):
+    return meeting is not None and meeting.status == "live" and meeting.host_id == user.pk
+
+
+def check_project_type_change(project, previous_kind):
+    kind = project.group.kind if project.group_id else "standard"
+    if previous_kind == kind:
+        return
+    if kind == "events":
+        active = Todo.objects.filter(milestone__project=project, milestone__deleted=False, deleted=False)
+        require(not active.exclude(status="done").exists(), "请先处理未完成的普通待办，再切换为事件项目", 409)
+        require(not active.exclude(sync_state__in=("unlinked", "synced")).exists(),
+                "请先处理普通待办的 Jira 同步任务", 409)
+        return
+
+    # Lock shared incidents in a fixed order before checking whether another entry remains.
+    links = project.events.exclude(incident_id=None).order_by().values("incident_id")
+    linked_ids = list(Incident.objects.select_for_update().filter(pk__in=links).order_by("pk").values_list("pk", flat=True))
+    elsewhere = ProjectEvent.objects.filter(
+        incident_id__in=linked_ids, project__deleted_at__isnull=True, project__group__kind="events"
+    ).exclude(project=project).order_by().values("incident_id")
+    losing_access = RemediationTask.objects.filter(
+        Q(remediation__manual_event__project=project) |
+        (Q(remediation__incident_id__in=linked_ids) & ~Q(remediation__incident_id__in=elsewhere))
+    )
+    require(not losing_access.filter(done=False).exists(), "请先处理仅此项目可见的未完成整改待办", 409)
+    require(not RemediationJira.objects.filter(
+        Q(payload__project_id=project.pk) | Q(task__in=losing_access),
+        state__in=("queued", "running", "failed", "uncertain"),
+    ).exists(), "请先处理整改待办的 Jira 同步任务", 409)
+
+
+@endpoint("GET POST PATCH DELETE")
+@transaction.atomic
+def projects(request, data, pk=None):
+    if request.method == "GET":
+        if pk:
+            return project_detail(projects_query().get(pk=pk))
+        if request.GET.get("deleted") == "1":
+            permit(request.user.effective_role == "admin")
+            return project_list(project_list_query(Project.all_objects.filter(deleted_at__isnull=False)))
+        start, end = (date_field(request.GET.get(key)) for key in ("event_start_date", "event_end_date"))
+        require(not (start and end and start > end), "开始日期晚于结束日期")
+        event_filter = Q()
+        if start:
+            event_filter &= Q(events__occurred_at__gte=local_date_bounds(start, start)[0])
+        if end:
+            event_filter &= Q(events__occurred_at__lt=local_date_bounds(end, end)[1])
+        qs = project_list_query(event_filter=event_filter or None)
+        for field in (
+            "status",
+            "group_id",
+            "reporter__username",
+            "followers__username",
+        ):
+            key = field.split("__")[0]
+            if request.GET.get(key):
+                value = request.GET[key]
+                if key == "group_id":
+                    value = positive_query_int(value, "group_id")
+                qs = qs.filter(**{field: value})
+        if request.GET.get("q"):
+            qs = qs.filter(name__icontains=request.GET["q"])
+        return project_list(qs)
+    if request.method == "DELETE":
+        permit(request.user.effective_role == "admin")
+        require(pk is not None, "请选择项目")
+        project = Project.objects.select_for_update().get(pk=pk)
+        version(project, data)
+        meetings = Meeting.objects.filter(voided_at__isnull=True).exclude(status="ended")
+        require(not meetings.filter(agenda__contains=[{"project_id": pk}]).exists(),
+                "项目在未结束会议的议程中，请先处理会议", 409)
+        pending_states = ("queued", "running", "uncertain")
+        require(not JiraJob.objects.filter(todo__milestone__project=project, state__in=pending_states).exists()
+                and not RemediationJira.objects.filter(payload__project_id=pk, state__in=pending_states).exists(),
+                "项目有待处理的 Jira 同步任务", 409)
+        project.deleted_at = timezone.now()
+        save_change(project)
+        audit(request.user, "delete", project, before={"name": project.name, "status": project.status})
+        return None, 204
+    require((request.method == "POST") == (pk is None), "无效路径", 405)
+    p = (
+        Project.objects.select_for_update().get(pk=pk)
+        if pk
+        else Project(reporter=request.user)
+    )
+    permit(can_manage_project(request.user, p) if pk else manager(request.user))
+    if pk:
+        version(p, data)
+    reporter = person(data["reporter"]) if "reporter" in data else p.reporter
+    followers = people(data.get("followers")) if "followers" in data or not pk else None
+    if not pk and request.user.effective_role == "sre":
+        require(reporter.pk == request.user.pk or request.user in (followers or ()),
+                "新建项目时您须担任汇报人或跟进人", 403)
+    if request.user.effective_role != "admin":
+        require(reporter.username != "admin" or pk and reporter.pk == p.reporter_id,
+                "不能选择内置管理员", 403)
+        if followers and any(u.username == "admin" for u in followers):
+            require(pk and p.followers.filter(username="admin").exists(), "不能选择内置管理员", 403)
+    before = project_json(p) if pk else None
+    p.name = text_field(data, "name", p.name, 40, True)
+    p.risk = text_field(data, "risk", p.risk)
+    old_status = p.status
+    p.status = choice(data, "status", p.status, ("not_started", "active", "completed", "paused"))
+    archived = ("completed", "paused")
+    if p.status in archived and old_status not in archived:
+        p.archived_at = timezone.now()
+    elif p.status not in archived:
+        p.archived_at = None
+    p.reporter = reporter
+    if "group_name" in data:
+        permit(manager(request.user))
+        require(data.get("group_id") is None, "请选择已有分组或填写新分组名称")
+        group_name = text_field(data, "group_name", limit=60, required=True)
+        group, created = ProjectGroup.objects.get_or_create(
+            name=group_name,
+            defaults={"order": lambda: (ProjectGroup.objects.aggregate(last=Max("order"))["last"] or 0) + 1},
+        )
+        require(group.active, "同名分组已停用，请在后台启用或更换名称", 409)
+        require(group.kind == "standard", "事件项目请从列表选择内置事件组")
+        if created:
+            audit(request.user, "create", group, after=group_json(group))
+        p.group = group
+    elif "group_id" in data:
+        gid = data["group_id"]
+        if gid != p.group_id:
+            p.group = (
+                ProjectGroup.objects.get(pk=integer(gid, "group_id"), active=True)
+                if gid is not None
+                else None
+            )
+    if before:
+        check_project_type_change(p, before["group_kind"])
+    if "event_system_ids" in data:
+        systems = data["event_system_ids"]
+        require(isinstance(systems, list) and len(systems) <= 100 and all(
+            isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", v) for v in systems
+        ), "系统标识须为字母、数字、点、下划线或短横线")
+        require(not systems or p.group_id and p.group.kind == "events", "仅事件项目可设置采集系统")
+        p.event_system_ids = list(dict.fromkeys(systems))
+    if not p.group_id or p.group.kind != "events":
+        p.event_system_ids = []
+    previous_dates = p.start_date, p.end_date
+    dates(p, data)
+    if pk and previous_dates != (p.start_date, p.end_date):
+        outside = Q()
+        if p.start_date:
+            outside |= Q(start_date__lt=p.start_date) | Q(end_date__lt=p.start_date)
+        if p.end_date:
+            outside |= Q(start_date__gt=p.end_date) | Q(end_date__gt=p.end_date)
+        if outside:
+            conflict = Milestone.objects.filter(outside, project=p, deleted=False).order_by("pk").first()
+            if conflict:
+                require(False, f"里程碑「{conflict.title}」超出调整后的项目周期，请先调整里程碑日期")
+    if pk:
+        save_change(p)
+    else:
+        p.save()
+    if followers is not None:
+        require(
+            not todos_query()
+            .filter(milestone__project=p)
+            .exclude(status="done")
+            .exclude(assignee__in=followers)
+            .exists(),
+            "请先转交被移出跟进人的未完成待办",
+            409,
+        )
+        p.followers.set(followers)
+    audit(
+        request.user,
+        "update" if pk else "create",
+        p,
+        before=before,
+        after=project_json(p),
+    )
+    if not pk and p.event_system_ids and p.start_date and p.end_date:
+        for system in p.event_system_ids:
+            audit(request.user, "initial_collect", p, result="queued", after={
+                "system_id": system, "start_date": p.start_date.isoformat(), "end_date": p.end_date.isoformat(),
+            })
+    return project_json(p), 200 if pk else 201
+
+
+@endpoint("POST")
+@transaction.atomic
+def restore_project(request, data, pk):
+    permit(request.user.effective_role == "admin")
+    project = Project.all_objects.select_for_update().get(pk=pk, deleted_at__isnull=False)
+    version(project, data)
+    project.deleted_at = None
+    save_change(project)
+    audit(request.user, "restore", project, after={"name": project.name, "status": project.status})
+    return project_json(project)
+
+
+@endpoint("GET POST PATCH DELETE")
+def milestones(request, data, pk=None):
+    if request.method == "GET":
+        rows = (
+            Milestone.objects.filter(deleted=False, project__deleted_at__isnull=True)
+            .select_related("assignee")
+            .order_by("order", "pk")
+        )
+        if pk:
+            return milestone_json(rows.get(pk=pk))
+        if request.GET.get("project_id"):
+            rows = rows.filter(project_id=positive_query_int(request.GET["project_id"], "project_id"))
+        return [milestone_json(m) for m in rows]
+    require((request.method == "POST") == (pk is None), "无效路径", 405)
+    pid = (
+        Milestone.objects.values_list("project_id", flat=True).get(pk=pk)
+        if pk
+        else integer(data.get("project_id"), "project_id")
+    )
+    return write_milestone(request, data, pk, pid)
+
+
+@transaction.atomic
+def write_milestone(request, data, pk, pid):
+    # Resolve the project before this transaction: all snapshot reads must follow its lock.
+    meeting = check_meeting(data, pid)
+    p = Project.objects.select_for_update().get(pk=pid)
+    permit(can_manage_project(request.user, p) or (pk is None and is_live_host(meeting, request.user)))
+    if pk is None:
+        require(not p.group_id or p.group.kind != "events", "事件项目按事件维护方案与待办，无需新建里程碑")
+    m = (
+        Milestone.objects.select_for_update().get(pk=pk, deleted=False)
+        if pk
+        else Milestone(project=p)
+    )
+    if pk:
+        version(m, data)
+    before = milestone_json(m) if pk else None
+    if request.method == "DELETE":
+        require(
+            not m.todos.filter(deleted=False).exists(), "请先处理里程碑下的待办", 409
+        )
+        audit(request.user, "delete", m, before=before)
+        m.deleted = True
+        save_change(m)
+        return None, 204
+    m.title = text_field(data, "title", m.title, 30, True)
+    m.description = text_field(data, "description", m.description)
+    if "assignee" in data:
+        if request.user.effective_role != "admin" and str(data["assignee"]).casefold() == "admin":
+            require(pk and m.assignee_id and m.assignee.username == "admin", "不能选择内置管理员", 403)
+        m.assignee = person(data["assignee"]) if data["assignee"] else None
+        require(
+            not m.assignee or p.followers.filter(pk=m.assignee_id).exists(),
+            "负责人须为项目跟进人",
+        )
+    dates(m, data)
+    for day in (m.start_date, m.end_date):
+        if day:
+            require(not p.start_date or day >= p.start_date, f"里程碑日期不能早于项目开始日 {p.start_date}")
+            require(not p.end_date or day <= p.end_date, f"里程碑日期不能晚于项目结束日 {p.end_date}")
+    m.order = integer(data.get("order", m.order), "order", 0, 2**32 - 1)
+    if pk:
+        save_change(m)
+    else:
+        m.save()
+    after = milestone_json(m)
+    if meeting:
+        after["meeting_id"] = meeting.pk
+    audit(
+        request.user,
+        "update" if pk else "create",
+        m,
+        before=before,
+        after=after,
+    )
+    return milestone_json(m), 200 if pk else 201
+
+
+def queue_job(t, action, transition=None, *, create_fields=None):
+    payload = {
+        "title": t.title,
+        "description": t.description,
+        "assignee": t.assignee.username,
+        "status": t.status,
+        "transition": transition,
+    }
+    if create_fields:
+        payload.update(create_fields)
+    if request_id.get():
+        payload["_request_id"] = request_id.get()
+    job = JiraJob.objects.create(todo=t, action=action, payload=payload)
+    if t.sync_state not in ("failed", "uncertain"):
+        t.sync_state, t.sync_error = "queued", ""
+        t.save(update_fields=["sync_state", "sync_error"])
+    return job
+
+
+def filter_todos(qs, user, params):
+    scope = params.get("scope", "")
+    require(scope in ("", "mine", "team"), "待办范围无效")
+    if scope == "mine":
+        qs = qs.filter(assignee=user)
+    if scope == "team":
+        qs = qs.filter(Q(milestone__project__reporter=user) | Q(milestone__project__followers=user)).distinct()
+        if params.get("others_only") == "1":
+            qs = qs.exclude(assignee=user)
+    if params.get("project_id"):
+        qs = qs.filter(milestone__project_id=positive_query_int(params["project_id"], "project_id"))
+    for key, field in (("status", "status"), ("priority", "priority"), ("assignee", "assignee__username")):
+        if params.get(key):
+            qs = qs.filter(**{field: params[key]})
+    if params.get("overdue") == "1":
+        qs = qs.filter(end_date__lt=timezone.localdate()).exclude(status="done")
+    if params.get("blocked") == "1":
+        qs = qs.exclude(block_reason="").exclude(status="done")
+    if params.get("q"):
+        term = params["q"]
+        qs = qs.filter(Q(title__icontains=term) | Q(description__icontains=term)
+                       | Q(milestone__title__icontains=term) | Q(milestone__project__name__icontains=term))
+    return qs
+
+
+@endpoint("GET POST PATCH DELETE")
+def todos(request, data, pk=None):
+    if request.method == "GET":
+        qs = todos_query()
+        if pk:
+            return todo_json(qs.get(pk=pk))
+        qs = filter_todos(qs, request.user, request.GET)
+        order = Case(
+            *[
+                When(priority=name, then=Value(i))
+                for i, name in enumerate(("urgent", "high", "medium", "low"))
+            ],
+            output_field=IntegerField(),
+        )
+        return [
+            todo_json(t)
+            for t in qs.order_by(order, F("end_date").asc(nulls_last=True), "id")
+        ]
+    require((request.method == "POST") == (pk is None), "无效路径", 405)
+    mid = (
+        Todo.objects.values_list("milestone_id", flat=True).get(pk=pk, deleted=False)
+        if pk
+        else integer(data.get("milestone_id"), "milestone_id")
+    )
+    m = Milestone.objects.get(pk=mid, deleted=False)
+    return write_todo(request, data, pk, m)
+
+
+@transaction.atomic
+def write_todo(request, data, pk, m, *, validate_only=False):
+    mid = m.pk
+    meeting = check_meeting(data, m.project_id)
+    p = Project.objects.select_for_update().get(pk=m.project_id)
+    require(
+        Milestone.objects.filter(pk=mid, deleted=False).exists(), "里程碑已删除", 409
+    )
+    t = (
+        Todo.objects.select_for_update().get(pk=pk, deleted=False)
+        if pk
+        else Todo(milestone=m)
+    )
+    live_host = is_live_host(meeting, request.user) and (not p.group_id or p.group.kind != "events")
+    own_task = t.assignee_id == request.user.pk if pk else data.get("assignee") == request.user.username
+    daily_access = project_manager(request.user, p) or (own_task and p.followers.filter(pk=request.user.pk).exists())
+    permit(daily_access or (live_host and request.method != "DELETE"))
+    if pk is None:
+        require(not p.group_id or p.group.kind != "events", "请在事件的短期或长期方案下添加待办")
+    before = todo_json(t) if pk else None
+    linked = t.sync_state != "unlinked"
+    if pk:
+        version(t, data)
+        if request.method == "DELETE" and linked and not t.jira_key:
+            permit(can_manage_jira(request.user, t, p))
+            existing = JiraJob.objects.select_for_update().filter(todo=t).exclude(state="done").order_by("pk")
+            first = existing.first()
+            require(t.sync_state == "failed" and first and first.action == "create" and
+                    first.state == "failed" and not first.verify_only,
+                    "Jira 建单结果尚未确认，请先核对后再删除", 409)
+            # Later SDK edits cannot run ahead of the failed create. Retain their history.
+            existing.filter(state="queued").update(state="cancelled", detail="本地待办已删除", updated_at=timezone.now())
+            linked = False
+        require(
+            not JiraJob.objects.filter(todo=t, action="delete")
+            .exclude(state__in=("done", "cancelled"))
+            .exists(),
+            "该待办正在同步删除",
+            409,
+        )
+    if request.method == "DELETE":
+        if linked:
+            permit(can_manage_jira(request.user, t, p))
+        require(not (t.jira_gateway and t.jira_key), "生产 Jira 尚未接入联动删除，已保留此待办和工单", 409)
+        if linked:
+            queue_job(t, "delete")
+        else:
+            t.deleted = True
+        save_change(t)
+        audit(
+            request.user,
+            "delete_requested" if linked else "delete",
+            t,
+            before=before,
+            result="pending" if linked else "success",
+        )
+        return (todo_json(t), 202) if linked else (None, 204)
+    if "milestone_id" in data and data["milestone_id"] != mid:
+        target = Milestone.objects.get(
+            pk=integer(data["milestone_id"], "milestone_id"), deleted=False
+        )
+        require(target.project_id == p.pk, "待办只能在同一项目的里程碑间移动")
+        t.milestone = target
+    sync_sdk = linked and not t.jira_gateway and daily_access and can_manage_jira(request.user, t, p)
+    t.title = text_field(data, "title", t.title, 60, True)
+    t.description = text_field(data, "description", t.description)
+    t.block_reason = text_field(data, "block_reason", t.block_reason, 200)
+    t.priority = choice(
+        data, "priority", t.priority, ("urgent", "high", "medium", "low")
+    )
+    if request.user.effective_role != "admin" and str(data.get("assignee", "")).casefold() == "admin":
+        require(pk and t.assignee.username == "admin", "不能选择内置管理员", 403)
+    owner = (
+        person(data["assignee"])
+        if "assignee" in data and not (pk and data["assignee"] == before["assignee"])
+        else (Person.objects.select_for_update().get(pk=t.assignee_id) if t.assignee_id else None)
+    )
+    require(owner and p.followers.filter(pk=owner.pk).exists(), "请选择本项目跟进人")
+    status = choice(data, "status", t.status, ("open", "doing", "done"))
+    require(status == "done" or owner.is_active, "负责人已停用，请选择在用的项目跟进人")
+    previous = t.status
+    if status != previous and (status == "done" or previous == "done"):
+        permit(pk and (manager(request.user) or live_host or request.user.pk == t.assignee_id))
+        require(previous != "done" or status == "open", "取消完成后回到未开始")
+        t.completed_at = timezone.now() if status == "done" else None
+    t.assignee, t.status = owner, status
+    dates(t, data)
+    if validate_only:
+        return
+    if pk:
+        save_change(t)
+    else:
+        t.save()
+    if sync_sdk:
+        transition = status if previous != status and "done" in (status, previous) else None
+        if transition or before["title"] != t.title or before["description"] != t.description:
+            queue_job(t, "update", transition)
+    after = todo_json(t)
+    if meeting:
+        after["meeting_id"] = meeting.pk
+    audit(request.user, "update" if pk else "create", t, before=before, after=after)
+    return todo_json(t), 200 if pk else 201

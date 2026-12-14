@@ -1,0 +1,124 @@
+/* ============================================================
+   设计令牌 tokens.css
+   唯一颜色/字号/间距/圆角来源。页面中禁止出现硬编码色值与尺寸。
+   对齐 Ant Design 色板与字号体系，纯 CSS 变量，无任何外部依赖。
+   普通 PC 页面随可用宽度温和放大，支持浏览器缩放（WCAG 1.4.4）。
+   ============================================================ */
+
+:root{
+  /* ===== 主题色（固定，不按项目替换）===== */
+  --primary:#1677ff;          /* 主色：主按钮、选中态、链接 */
+  --primary-hover:#4096ff;    /* 主色悬停 */
+  --primary-active:#0958d9;   /* 主色按下 */
+  --primary-bg:#e6f4ff;       /* 主色浅底：选中行、标签底 */
+  --primary-border:#91caff;   /* 主色浅边 */
+
+  /* ===== 语义色 ===== */
+  --success:#52c41a;  --success-bg:#f6ffed;  --success-border:#b7eb8f;  --success-text:#389e0d;
+  --success-strong:#237804;
+  --warning:#faad14;  --warning-bg:#fffbe6;  --warning-border:#ffe58f;  --warning-text:#d48806;
+  --error:#ff4d4f;    --error-bg:#fff2f0;    --error-border:#ffccc7;    --error-text:#cf1322;
+  --info:#1677ff;     --info-bg:#e6f4ff;     --info-text:#0958d9;
+
+  /* ===== 中性色 ===== */
+  --text-1:#1f2329;   /* 主文本：标题、正文 */
+  --text-2:#4e5969;   /* 次要文本：说明、标签 */
+  --text-3:#86909c;   /* 辅助文本：占位、提示 */
+  --text-4:#c9cdd4;   /* 不可用文本 */
+  --border:#e5e6eb;   /* 主边框 */
+  --border-2:#f2f3f5; /* 分割线 */
+  --bg-page:#f7f8fa;  /* 页面底色 */
+  --bg-card:#ffffff;  /* 卡片底色 */
+  --bg-hover:#f7f8fa; /* 悬停底色 */
+  --bg-mask:rgba(0,0,0,.45);   /* 遮罩 */
+  --bg-dark:#171a1f;  /* 深色面板底 */
+
+  /* ===== 普通 PC 页面自适应字号（rem + vw 组合，兼容浏览器缩放）===== */
+  /* 参考实际字号（100% 缩放）：
+     1440px: body 14 / h1 24
+     1920px: body 15 / h1 26
+     2560px: body 16.5 / h1 28.5
+     3840px: body 19 / h1 34 */
+  --fs-h1:clamp(1.5rem, 1.14rem + 0.4vw, 2.25rem);        /* 页面主标题 */
+  --fs-h2:clamp(1.25rem, 0.96rem + 0.32vw, 1.8125rem);    /* 区块标题 */
+  --fs-h3:clamp(1rem, 0.78rem + 0.24vw, 1.4375rem);       /* 卡片标题 */
+  --fs-body:clamp(0.875rem, 0.69rem + 0.205vw, 1.25rem);  /* 正文、表格、表单 */
+  --fs-sm:clamp(0.8125rem, 0.64rem + 0.185vw, 1.125rem);  /* 次要说明、菜单项 */
+  --fs-xs:clamp(0.75rem, 0.6rem + 0.165vw, 1.0625rem);    /* 标签、辅助 */
+  --fs-kpi:clamp(1.5rem, 1.12rem + 0.42vw, 2.35rem);      /* 普通页面指标大数 */
+
+  /* 弹窗与抽屉宽度比例（用于大屏等比放宽容器，不挤压文案） */
+  --ui-scale:1;
+
+  /* ===== 行高（无单位，随字号等比缩放）===== */
+  --lh-tight:1.35;
+  --lh-normal:1.5715;
+
+  /* ===== 圆角 ===== */
+  --radius-sm:4px;    /* 标签、小元素 */
+  --radius:6px;       /* 按钮、输入、卡片（默认） */
+  --radius-lg:8px;    /* 弹窗、抽屉、大卡片 */
+  --radius-full:999px;/* 胶囊 */
+
+  /* ===== 间距（8px 基准）===== */
+  --sp-1:4px;  --sp-2:8px;  --sp-3:12px; --sp-4:16px;
+  --sp-5:20px; --sp-6:24px; --sp-8:32px; --sp-10:40px;
+
+  /* ===== 控件最小高度（随字号温和放大）===== */
+  --ctl-lg:clamp(40px, 2.1rem + 0.45vw, 54px);   /* 大号：登录页 CTA、主表单按钮 */
+  --ctl-md:clamp(32px, 1.7rem + 0.35vw, 44px);   /* 中号：常规按钮、输入框 */
+  --ctl-sm:clamp(24px, 1.35rem + 0.25vw, 34px);  /* 小号：表格内操作 */
+  --ctl-xs:clamp(20px, 1.15rem + 0.2vw, 28px);   /* 极小：标签 */
+
+  /* ===== 后台布局 ===== */
+  --sidebar-w:clamp(132px, 12vw, 280px);
+  --header-h:clamp(56px, 3rem + 0.55vw, 76px);         /* 顶栏最小高 */
+  --content-pad:clamp(18px, 1rem + 0.48vw, 36px);      /* 内容区内边距 */
+  --content-max:clamp(1440px, 88vw, 2280px);           /* 内容区最大宽（宽屏释放表格空间）*/
+
+  /* ===== 移动端布局 ===== */
+  --phone-w:375px;
+  --phone-h:812px;
+  --phone-radius:40px;
+  --phone-border:8px;
+  --statusbar-h:44px;
+  --navbar-h:44px;
+  --tabbar-h:56px;
+  --touch-min:44px;
+
+  /* ===== 抽屉与弹窗 ===== */
+  --drawer-w:clamp(640px, 42vw, 880px);
+  --spec-drawer-w:400px;
+  --modal-w:clamp(520px, 34vw, 720px);
+
+  /* ===== 阴影 ===== */
+  --shadow-1:0 1px 2px rgba(0,0,0,.04);
+  --shadow-2:0 4px 16px rgba(0,0,0,.08);
+  --shadow-3:0 8px 32px rgba(0,0,0,.16);
+  --shadow-phone:0 20px 60px rgba(0,0,0,.18);
+
+  /* ===== 大屏色板 ===== */
+  --screen-bg:#0b1424;
+  --screen-panel:rgba(255,255,255,.04);
+  --screen-border:rgba(64,158,255,.25);
+  --screen-cyan:#00d4ff;
+  --screen-green:#00e5b0;
+  --screen-text:#c5dcf5;
+  --screen-label:#8fb7e8;
+
+  /* ===== 字体 ===== */
+  --font-sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Helvetica Neue",Arial,sans-serif;
+  --font-num:"SF Mono",Menlo,Consolas,"PingFang SC",monospace;
+}
+
+@media (min-width: 1920px){
+  :root{ --ui-scale:1.08; }
+}
+
+@media (min-width: 2560px){
+  :root{ --ui-scale:1.18; }
+}
+
+@media (min-width: 3400px){
+  :root{ --ui-scale:1.32; }
+}
