@@ -1,0 +1,640 @@
+"""Exercise the production protocol against a disposable loopback HTTP gateway."""
+
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Barrier, Thread, local
+from unittest.mock import Mock, patch
+
+from django.core.cache import cache
+from django.test import TestCase
+from django.utils import timezone
+
+from .jira import next_job, refresh_gateway_statuses, refresh_statuses
+from .jira_create_api import CONFIG_ENV
+from .jira_permissions import can_manage_jira
+from .models import Audit, JiraJob, Milestone, Person, Project, Todo
+from .system_catalog import jira_systems
+
+
+class GatewayTests(TestCase):
+    def setUp(self):
+        self.requests = []
+        self.created = {
+            "retCode": 200,
+            "retData": {"key": "YWFW-31", "id": "900", "self": "unused"},
+        }
+        self.queried = {
+            "retCode": 200,
+            "retData": {"工单号": "YWFW-31", "状态": "已关闭", "经办人": "示例经办人", "标题": "工单示例"},
+            "retDesc": "success",
+        }
+        scenario = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                scenario.requests.append((self.path, body, self.headers))
+                reply = {
+                    "/jira/create": scenario.created,
+                    "/jira/get_issue": scenario.queried,
+                    "/jira/systems": getattr(scenario, "catalog", []),
+                }[self.path]
+                if reply is None:  # Upstream received the POST, then lost the response.
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(reply).encode())
+
+            def log_message(self, *_):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        cfg = Path(self.enterContext(TemporaryDirectory())) / "gateway.json"
+        root = f"http://127.0.0.1:{server.server_port}/jira"
+        cfg.write_text(
+            json.dumps(
+                {
+                    "url": root + "/create",
+                    "query_url": root + "/get_issue",
+                    "assigneeAccounts": {"other": "jira-other", "lead": "jira-lead"},
+                }
+            )
+        )
+        self.enterContext(patch.dict(os.environ, {CONFIG_ENV: str(cfg)}))
+        self.lead = Person.objects.create_user("lead", role="sre")
+        self.owner = Person.objects.create_user("owner")
+        self.other = Person.objects.create_user("other")
+        self.project = Project.objects.create(name="一组", reporter=self.lead)
+        self.project.followers.add(self.owner, self.other)
+        self.ms = Milestone.objects.create(project=self.project, title="里程碑")
+        self.t = self.todo("待办甲")
+        self.client.force_login(self.lead)
+
+    def todo(self, title):
+        return Todo.objects.create(
+            milestone=self.ms,
+            assignee=self.owner,
+            title=title,
+            description="联调说明",
+            start_date="2026-12-02",
+            end_date="2026-12-03",
+        )
+
+    def submit(self, ids=None, options=None, action="submit"):
+        ids = ids or [self.t.pk]
+        rows = {
+            str(i): {"category": "脚本开发", **(options or {}).get(str(i), {})}
+            for i in ids
+        }
+        response = self.client.post(
+            "/api/jira/" + action,
+            {"todo_ids": ids, "options": rows},
+            content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 202)
+        return response.json()
+
+    def test_searchable_system_directory_contract(self):
+        with patch.dict(os.environ, {"OPS_CMDB_SYSTEM_URL": ""}):
+            self.assertEqual(self.client.get("/api/jira/systems").json(), {"configured": False, "systems": []})
+        config = json.loads(Path(os.environ[CONFIG_ENV]).read_text())
+        url = config["url"].rsplit("/", 1)[0] + "/systems"
+        with patch.dict(os.environ, {"OPS_CMDB_SYSTEM_URL": url}):
+            self.catalog = {"unexpected": []}
+            self.assertEqual(self.client.get("/api/jira/systems").status_code, 502)
+            item = {"systemId": "ARMS", "systemName": "资产管理"}
+            self.catalog = [item, item]
+            for _ in range(2):
+                self.assertEqual(self.client.get("/api/jira/systems").json(), {"configured": True, "systems": [item]})
+            self.assertEqual(len(self.requests), 2)
+            self.assertEqual(self.requests[-1][1], {"configData": "system_list", "page": 1000,
+                             "filter": "system_production_status = 投产", "fields": ["systemId", "systemName"]})
+
+    def test_system_directory_rejects_malformed_urls_before_request(self):
+        for url in ("http://@example.invalid/", "https://example.invalid/#part", "http://example.invalid:0/"):
+            with self.subTest(url=url), patch.dict(os.environ, {"OPS_CMDB_SYSTEM_URL": url}), \
+                    patch("ops.system_catalog.build_opener", side_effect=OSError) as opener:
+                self.assertEqual(self.client.get("/api/jira/systems").status_code, 502)
+                opener.assert_not_called()
+
+    def test_system_directory_coalesces_simultaneous_cache_misses(self):
+        url = json.loads(Path(os.environ[CONFIG_ENV]).read_text())["url"].rsplit("/", 1)[0] + "/systems"
+        self.catalog = [{"systemId": "OPS", "systemName": "演练"}]
+        misses, thread = Barrier(2), local()
+
+        def read(key):
+            if not getattr(thread, "started", False):
+                thread.started = True
+                misses.wait(timeout=3)
+                return None
+            return cache.get(key)
+
+        with patch.dict(os.environ, {"OPS_CMDB_SYSTEM_URL": url}), \
+                patch("ops.system_catalog.cache", wraps=cache) as cached, ThreadPoolExecutor(max_workers=2) as pool:
+            cached.get.side_effect = read
+            results = list(pool.map(lambda _: jira_systems.__wrapped__(None, {}), range(2)))
+        self.assertEqual(results, [{"configured": True, "systems": self.catalog}] * 2)
+        self.assertEqual(len(self.requests), 1)
+
+    def test_system_directory_preserves_usable_entries_and_normalizes_project_keys(self):
+        with patch.dict(os.environ, {"OPS_CMDB_SYSTEM_URL": "invalid://catalog"}):
+            self.assertEqual(self.client.get("/api/jira/systems").status_code, 502)
+        self.assertFalse(self.requests)
+        url = json.loads(Path(os.environ[CONFIG_ENV]).read_text())["url"].rsplit("/", 1)[0] + "/systems"
+        with patch.dict(os.environ, {"OPS_CMDB_SYSTEM_URL": url}):
+            self.catalog = [None, {"systemId": "EMPTY", "systemName": None},
+                            {"systemId": "BAD-1", "systemName": "异常"},
+                            {"systemId": "X" * 99, "systemName": "过长"}]
+            self.assertEqual(self.client.get("/api/jira/systems").status_code, 502)
+            self.catalog.append({"systemId": " ok_1 ", "systemName": " 可选系统 "})
+            self.assertEqual(self.client.get("/api/jira/systems").json()["systems"],
+                             [{"systemId": "OK_1", "systemName": "可选系统"}])
+
+    def run_job(self):
+        self.assertTrue(next_job(lambda: self.fail("生产工单调用了本机 Jira 客户端")))
+        self.t.refresh_from_db()
+
+    def test_creation_and_status_are_independent_of_local_task(self):
+        opts = {
+            str(self.t.pk): {
+                "assignee": "other",
+                "estimate_hours": "3.5",
+                "reporter": "other",
+            }
+        }
+        self.assertEqual(self.submit(options=opts)[0]["state"], "queued")
+        self.assertEqual(self.submit()[0]["state"], "pending")
+        self.run_job()
+        self.assertEqual(
+            [r[0] for r in self.requests], ["/jira/create", "/jira/get_issue"]
+        )
+        self.assertEqual(
+            self.requests[0][1],
+            {
+                "project_key": "YWFW",
+                "issue_type": "运维支持-脚本开发",
+                "summary": "待办甲",
+                "description": "联调说明",
+                "original_estimate": "3.5h",
+                "start_date": "2026-12-02",
+                "end_date": "2026-12-03",
+                "assignee": "jira-other",
+                "reporter": "jira-lead",
+            },
+        )
+        self.assertEqual(self.requests[0][2]["Content-Type"], "application/json")
+        self.assertEqual(self.requests[0][2]["X-Request-ID"], self.t.link_label.hex)
+        self.assertEqual(self.requests[1][1], {"issue_key": "YWFW-31", "format": "yes"})
+        self.assertEqual(
+            (self.t.jira_key, self.t.jira_status, self.t.status, self.t.assignee_id),
+            ("YWFW-31", "已关闭", "open", self.owner.pk),
+        )
+        self.assertEqual((self.t.jira_assignee_account, self.t.jira_assignee_name), ("", "示例经办人"))
+        self.assertEqual(self.t.title, "待办甲")
+        self.assertEqual(self.submit()[0]["state"], "linked")
+        local = Mock()
+        refresh_statuses(local)
+        local.read.assert_not_called()
+        self.queried["retData"].update({"经办人": None, "状态": "处理中"})
+        refresh_gateway_statuses()
+        self.assertEqual(len(self.requests), 3)
+        self.assertEqual(self.requests[-1][:2], ("/jira/get_issue", {"issue_key": "YWFW-31", "format": "yes"}))
+        self.t.refresh_from_db()
+        self.assertEqual(
+            (
+                self.t.jira_status,
+                self.t.jira_assignee_account,
+                self.t.jira_assignee_name,
+            ),
+            ("处理中", "", ""),
+        )
+        self.client.force_login(self.owner)
+        uri = f"/api/todos/{self.t.pk}"
+        response = self.client.patch(
+            uri, {"version": 1, "status": "done"}, content_type="application/json"
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["jira_status"], "处理中")
+        self.assertEqual(
+            self.client.delete(
+                uri, {"version": 2}, content_type="application/json"
+            ).status_code,
+            403,
+        )
+        self.client.force_login(self.lead)
+        self.assertEqual(self.client.delete(uri, {"version": 2}, content_type="application/json").status_code, 409)
+        self.assertEqual(JiraJob.objects.count(), 1)
+
+    def test_batch_defaults_and_project_membership(self):
+        invalid = self.todo("待办乙")
+        stranger = Person.objects.create_user("outside")
+        second = Project.objects.create(name="二组", reporter=stranger)
+        second.followers.add(stranger)
+        opts = {
+            str(invalid.pk): {"assignee": "outside"},
+            str(self.t.pk): {"estimate_hours": ""},
+        }
+        result = self.submit([invalid.pk, self.t.pk], opts)
+        self.assertEqual([r["state"] for r in result], ["failed", "queued"])
+        self.assertIn("项目", result[0]["error"])
+        self.run_job()
+        self.assertEqual(self.requests[0][1]["original_estimate"], "2h")
+        self.assertEqual(self.requests[0][1]["assignee"], "owner")
+        self.assertFalse(JiraJob.objects.filter(todo=invalid).exists())
+
+    def test_sre_batch_create_and_retry_use_current_project_membership_for_each_row(self):
+        outside = Project.objects.create(name="另一项目", reporter=self.owner)
+        outside.followers.add(self.owner)
+        other_ms = Milestone.objects.create(project=outside, title="另一阶段")
+        foreign = self.todo("未参与项目")
+        foreign.milestone = other_ms
+        foreign.save(update_fields=["milestone"])
+        ids = [self.t.pk, foreign.pk]
+        result = self.submit(ids)
+        self.assertEqual([row["state"] for row in result], ["queued", "failed"])
+        self.assertFalse(JiraJob.objects.filter(todo=foreign).exists())
+
+        # The project reporter can submit the foreign row as its local assignee.
+        self.client.force_login(self.owner)
+        self.assertEqual(self.submit([foreign.pk])[0]["state"], "queued")
+        JiraJob.objects.filter(todo_id__in=ids).update(state="failed")
+        Todo.objects.filter(pk__in=ids).update(sync_state="failed")
+        self.project.reporter = self.owner
+        self.project.save(update_fields=["reporter"])
+        outside.followers.add(self.lead)
+        self.client.force_login(self.lead)
+        retried = self.submit(ids, action="retry")
+        self.assertEqual([row["state"] for row in retried], ["failed", "queued"])
+        self.assertEqual(JiraJob.objects.get(todo=self.t).state, "failed")
+        self.assertEqual(JiraJob.objects.get(todo=foreign).state, "queued")
+
+    def test_member_can_only_submit_and_retry_own_local_todos(self):
+        foreign = self.todo("同项目他人待办")
+        foreign.assignee = self.other
+        foreign.save(update_fields=["assignee"])
+        ids = [self.t.pk, foreign.pk]
+        self.client.force_login(self.owner)
+        result = self.submit(ids, options={str(foreign.pk): {"assignee": self.owner.username}})
+        self.assertEqual([row["state"] for row in result], ["queued", "failed"])
+        self.assertFalse(JiraJob.objects.filter(todo=foreign).exists())
+        job = JiraJob.objects.get(todo=self.t)
+        self.assertEqual(job.payload["reporter"], self.owner.username)
+        self.client.force_login(self.other)
+        self.assertEqual(self.submit([foreign.pk])[0]["state"], "queued")
+        JiraJob.objects.filter(todo_id__in=ids).update(state="failed")
+        Todo.objects.filter(pk__in=ids).update(sync_state="failed")
+        retried = self.submit(ids, action="retry")
+        self.assertEqual([row["state"] for row in retried], ["failed", "queued"])
+        self.assertEqual(JiraJob.objects.get(todo=self.t).state, "failed")
+        self.assertEqual(JiraJob.objects.get(todo=foreign).state, "queued")
+
+    def test_member_selects_project_assignee_for_own_todo_and_rejects_outside_assignee(self):
+        self.client.force_login(self.owner)
+        invalid = self.todo("同批待办")
+        outsider = Person.objects.create_user("outside")
+        result = self.submit([invalid.pk, self.t.pk], options={
+            str(invalid.pk): {"assignee": outsider.username},
+            str(self.t.pk): {"assignee": self.other.username, "reporter": self.other.username},
+        })
+        self.assertEqual([(row["todo_id"], row["state"]) for row in result],
+                         [(invalid.pk, "failed"), (self.t.pk, "queued")])
+        self.assertFalse(JiraJob.objects.filter(todo=invalid).exists())
+        self.run_job()
+        creates = [body for path, body, _ in self.requests if path == "/jira/create"]
+        self.assertEqual([(body["reporter"], body["assignee"]) for body in creates],
+                         [(self.owner.username, "jira-other")])
+        self.assertEqual(self.t.assignee_id, self.owner.pk)
+
+    def test_local_transfer_does_not_reassign_linked_gateway_issue(self):
+        self.queried["retData"]["经办人"] = "网关经办人"
+        self.assertEqual(self.submit(options={str(self.t.pk): {"assignee": "other"}})[0]["state"], "queued")
+        self.run_job()
+        self.client.force_login(self.owner)
+        response = self.client.patch(f"/api/todos/{self.t.pk}", {"version": 1, "assignee": "lead"},
+                                     content_type="application/json")
+        self.assertEqual(response.status_code, 400)  # Local todos require a project follower.
+        self.project.followers.add(self.lead)
+        response = self.client.patch(f"/api/todos/{self.t.pk}", {"version": 1, "assignee": "lead"},
+                                     content_type="application/json")
+        self.assertEqual(response.status_code, 200)
+        self.t.refresh_from_db()
+        self.assertEqual(self.t.assignee_id, self.lead.pk)
+        self.assertEqual((self.t.jira_assignee_account, self.t.jira_assignee_name), ("", "网关经办人"))
+        self.assertEqual(list(JiraJob.objects.values_list("action", flat=True)), ["create"])
+        self.assertEqual([r[0] for r in self.requests], ["/jira/create", "/jira/get_issue"])
+
+    def test_legacy_sdk_update_payload_preserves_remote_assignee(self):
+        original = {"summary": "旧标题", "description": "", "assignee": {"name": "jira-original"}}
+        self.t.jira_key = "SDK-31"
+        self.t.jira_baseline = original
+        self.t.sync_state = "queued"
+        self.t.save(update_fields=["jira_key", "jira_baseline", "sync_state"])
+        JiraJob.objects.create(todo=self.t, action="update", payload={
+            "title": "新标题", "description": "本地内容修改", "assignee": "other", "status": "open",
+        })
+        remote = {**original, "status": {"name": "Open"}}
+        client = Mock()
+        client.config = {"assigneeAccounts": {"other": "jira-other"}}
+        client.read.return_value = remote
+        client.request.side_effect = lambda method, path, payload, expected: remote.update(payload["fields"])
+
+        self.assertTrue(next_job(lambda: client))
+        client.request.assert_called_once_with("PUT", "/issue/SDK-31",
+                                               {"fields": {"summary": "新标题", "description": "本地内容修改"}}, 204)
+        self.t.refresh_from_db()
+        self.assertEqual(self.t.sync_state, "synced")
+        self.assertEqual(self.t.jira_baseline["assignee"], {"name": "jira-original"})
+        self.assertEqual(remote["assignee"], {"name": "jira-original"})
+        listed = self.client.get(f"/api/todos/{self.t.pk}").json()
+        self.assertEqual(listed["jira_assignee_account"], "jira-original")
+
+    def test_followup_uses_persisted_backend_after_configuration_change(self):
+        self.submit()
+        with patch.dict(os.environ, {CONFIG_ENV: ""}):
+            self.run_job()
+            self.assertEqual(self.t.sync_state, "failed")
+            self.assertFalse(self.requests)
+            self.submit(action="retry")
+        self.run_job()
+        self.assertEqual(self.t.jira_key, "YWFW-31")
+        self.assertEqual(self.requests[0][1]["reporter"], "jira-lead")
+
+    def test_unconfigured_create_url_allows_preview_without_creating_a_job(self):
+        Path(os.environ[CONFIG_ENV]).write_text('{"url":"","query_url":""}')
+        response = self.client.get("/api/jira/create-options").json()
+        self.assertFalse(response["create_url_configured"])
+        self.assertIn("脚本开发", response["categories"])
+        Todo.objects.filter(pk=self.t.pk).update(end_date=None)
+        self.assertIn("待配置", self.submit(options={str(self.t.pk): {"end_date": "2026-12-05"}})[0]["error"])
+        self.t.refresh_from_db()
+        self.assertIsNone(self.t.end_date)
+        self.assertEqual(self.t.version, 1)
+        self.assertEqual(self.t.sync_state, "unlinked")
+        self.assertFalse(self.t.jira_gateway)
+        self.assertFalse(JiraJob.objects.exists())
+
+    def test_fill_only_missing_plan_dates_when_queueing(self):
+        self.t.start_date = self.t.end_date = None
+        self.t.save()
+        supplied = {"start_date": "2026-12-04", "end_date": "2026-12-04"}
+        opts = {str(self.t.pk): supplied}
+        self.assertEqual(self.submit(options=opts)[0]["state"], "queued")
+        self.t.refresh_from_db()
+        self.assertEqual(self.t.start_date.isoformat(), supplied["start_date"])
+        self.assertEqual(self.t.end_date.isoformat(), supplied["end_date"])
+        self.assertEqual(self.t.version, 2)
+        change = Audit.objects.get(action="jira_submit", object_id=str(self.t.pk))
+        self.assertEqual(change.before, dict.fromkeys(supplied))
+        self.assertEqual(change.after, supplied)
+        self.assertEqual(self.submit(options=opts)[0]["state"], "pending")
+        self.run_job()
+        self.assertEqual(self.t.version, 2)
+        self.assertEqual(JiraJob.objects.filter(todo=self.t).count(), 1)
+        for key, value in supplied.items():
+            self.assertEqual(self.requests[0][1][key], value)
+
+    def test_invalid_date_or_stale_choice_preserves_todo_and_queue(self):
+        self.t.end_date = None
+        self.t.save()
+        for options in (
+            {"end_date": "2026-12-01"},
+            {"end_date": "2026-02-30"},
+            {"end_date": "20261204"},
+            {"end_date": None},
+            {"end_date": ["2026-12-04"]},
+            {"start_date": "2026-12-01", "end_date": "2026-12-04"},
+            {"end_date": "2026-12-04", "category": "无"},
+        ):
+            with self.subTest(options=options):
+                self.assertEqual(self.submit(options={str(self.t.pk): options})[0]["state"], "failed")
+                self.t.refresh_from_db()
+                self.assertEqual(self.t.start_date.isoformat(), "2026-12-02")
+                self.assertIsNone(self.t.end_date)
+                self.assertEqual(self.t.version, 1)
+                self.assertFalse(JiraJob.objects.exists())
+
+    def test_batch_fills_dates_only_on_accepted_rows(self):
+        other = self.todo("待办乙")
+        Todo.objects.filter(pk=self.t.pk).update(start_date=None)
+        Todo.objects.filter(pk=other.pk).update(end_date=None)
+        result = self.submit([self.t.pk, other.pk], {
+            str(self.t.pk): {"start_date": "2026-12-02"},
+            str(other.pk): {"end_date": "2026-11-30"},
+        })
+        self.assertEqual([row["state"] for row in result], ["queued", "failed"])
+        self.t.refresh_from_db()
+        other.refresh_from_db()
+        self.assertEqual(self.t.start_date.isoformat(), "2026-12-02")
+        self.assertEqual(self.t.version, 2)
+        self.assertIsNone(other.end_date)
+        self.assertEqual(other.version, 1)
+        self.assertEqual(JiraJob.objects.get().todo_id, self.t.pk)
+
+    def test_invalid_inputs_do_not_queue(self):
+        for category in ("", "无", "不存在"):
+            self.assertIn(
+                "分类",
+                self.submit(options={str(self.t.pk): {"category": category}})[0][
+                    "error"
+                ],
+            )
+        for hours in ("0", "-1", "abc", "Infinity"):
+            result = self.submit(options={str(self.t.pk): {"estimate_hours": hours}})
+            self.assertIn("工时", result[0]["error"])
+        self.other.is_active = False
+        self.other.save()
+        self.assertEqual(
+            self.submit(options={str(self.t.pk): {"assignee": "other"}})[0]["state"],
+            "failed",
+        )
+        self.t.start_date = None
+        self.t.save()
+        self.assertIn("开始日", self.submit()[0]["error"])
+        self.assertFalse(JiraJob.objects.exists())
+
+    def test_invalid_receipt_and_expired_claim_never_repeat_post(self):
+        self.created["retData"] = {}
+        self.submit()
+        self.run_job()
+        self.assertEqual(self.t.sync_state, "uncertain")
+        self.assertIn(self.t.link_label.hex, self.t.sync_error)
+        self.submit(action="retry")
+        self.assertFalse(next_job())
+        second = self.todo("进程中断")
+        self.submit([second.pk])
+        JiraJob.objects.filter(todo=second).update(
+            state="running", updated_at=timezone.now() - timedelta(minutes=12)
+        )
+        self.run_job()
+        self.assertEqual(len(self.requests), 1)
+        second.refresh_from_db()
+        self.assertEqual(second.sync_state, "uncertain")
+
+    def test_lost_response_and_business_error_do_not_repeat_creation(self):
+        for reply in (None, {"retCode": 503, "retDesc": "upstream unavailable"}):
+            with self.subTest(reply=reply):
+                t = self.todo("请求回执异常")
+                self.created = reply
+                self.submit([t.pk])
+                self.run_job()
+                t.refresh_from_db()
+                self.assertEqual(t.sync_state, "uncertain")
+                total = len(self.requests)
+                self.assertEqual(
+                    self.submit([t.pk], action="retry")[0]["state"], "failed"
+                )
+                self.assertFalse(next_job())
+                self.assertEqual(len(self.requests), total)
+
+    def test_status_is_verbatim_and_independent_of_partial_assignee(self):
+        self.queried["retData"]["状态"] = " 等待会签 / Ready for review "
+        self.submit()
+        self.run_job()
+        self.assertEqual(self.t.jira_status, " 等待会签 / Ready for review ")
+        # A previously verified account must be cleared when only a display name is available.
+        self.t.jira_assignee_account = "jira-other"
+        self.t.save(update_fields=["jira_assignee_account"])
+        self.assertTrue(can_manage_jira(self.other, self.t, self.project))
+
+        for status, extra, display in (
+            ("已完成", {"经办人": "jira-other"}, "jira-other"),
+            ("已重新打开", {}, ""),
+            ("处理中", {"经办人": {"name": "jira-other"}}, ""),
+            ("验" * 100, {"经办人": None}, ""),
+        ):
+            with self.subTest(status=status):
+                self.queried["retData"] = {"工单号": "YWFW-31", "状态": status, **extra}
+                refresh_gateway_statuses()
+                self.t.refresh_from_db()
+                self.assertEqual((self.t.jira_status, self.t.sync_state, self.t.sync_error), (status, "synced", ""))
+                self.assertEqual((self.t.jira_assignee_account, self.t.jira_assignee_name), ("", display))
+                self.assertFalse(can_manage_jira(self.other, self.t, self.project))
+                self.assertEqual((self.t.status, self.t.completed_at, self.t.assignee_id), ("open", None, self.owner.pk))
+
+    def test_formatted_query_requires_matching_issue_number_and_rejects_old_fields(self):
+        self.submit()
+        self.run_job()
+        for data in (
+            {"状态": "无工单号"},
+            {"工单号": "YWFW-99", "状态": "错误工单"},
+            {"工单号": "YWFW-31"},
+            {"key": "YWFW-31", "fields": {"status": {"name": "旧格式"}}},
+            {"工单号": "YWFW-31", "fields": {"status": {"name": "旧格式"}}},
+        ):
+            with self.subTest(data=data):
+                self.queried["retData"] = data
+                self.assertTrue(refresh_gateway_statuses())
+                self.t.refresh_from_db()
+                self.assertEqual((self.t.jira_key, self.t.jira_status, self.t.jira_assignee_name),
+                                 ("YWFW-31", "已关闭", "示例经办人"))
+                self.assertEqual(self.t.sync_error, "Jira 状态查询失败，请稍后刷新查看")
+        self.assertEqual([path for path, _, _ in self.requests], ["/jira/create"] + ["/jira/get_issue"] * 6)
+
+    def test_invalid_status_or_receipt_preserves_known_fields_and_never_recreates(self):
+        self.submit()
+        self.run_job()
+        for code, status in (
+            (200, {}), (200, "  "), (200, 42), (200, "验" * 101),
+            (200, "状态\x00无效"), ("200", "不可采信"), (503, "不可采信"),
+        ):
+            with self.subTest(code=code, status=status):
+                self.queried = {"retCode": code, "retDesc": "内部错误样例", "retData": {
+                    "工单号": "YWFW-31", "状态": status, "经办人": None,
+                }}
+                refresh_gateway_statuses()
+                self.t.refresh_from_db()
+                self.assertEqual((self.t.jira_key, self.t.jira_status, self.t.sync_state), ("YWFW-31", "已关闭", "synced"))
+                self.assertEqual((self.t.jira_assignee_account, self.t.jira_assignee_name), ("", "示例经办人"))
+                self.assertEqual(self.t.sync_error, "Jira 状态查询失败，请稍后刷新查看")
+        self.assertEqual(self.submit(action="retry")[0]["state"], "linked")
+        self.assertFalse(next_job())
+        self.assertEqual(JiraJob.objects.count(), 1)
+        self.queried = {"retCode": 200, "retData": {"工单号": "YWFW-31", "状态": "已恢复"}}
+        refresh_gateway_statuses()
+        self.t.refresh_from_db()
+        self.assertEqual((self.t.jira_status, self.t.sync_state, self.t.sync_error), ("已恢复", "synced", ""))
+        self.assertEqual(sum(path == "/jira/create" for path, _, _ in self.requests), 1)
+
+    def test_failed_lookup_keeps_key_and_last_verified_fields(self):
+        self.queried = {"retCode": 500}
+        self.submit()
+        self.run_job()
+        self.assertEqual(
+            (self.t.jira_key, self.t.jira_status, self.t.sync_state),
+            ("YWFW-31", "", "synced"),
+        )
+        self.assertEqual(self.t.sync_error, "Jira 状态查询失败，请稍后刷新查看")
+        self.queried = {"retCode": 200, "retData": {"工单号": "YWFW-31", "状态": "已关闭"}}
+        refresh_gateway_statuses()
+        self.t.refresh_from_db()
+        self.assertEqual((self.t.jira_status, self.t.sync_error), ("已关闭", ""))
+        self.queried["retData"].update({"工单号": "YWFW-99", "状态": "错误工单"})
+        refresh_gateway_statuses()
+        self.t.refresh_from_db()
+        self.assertEqual(self.t.jira_status, "已关闭")
+        self.assertEqual(self.t.sync_error, "Jira 状态查询失败，请稍后刷新查看")
+        self.assertEqual(sum(path == "/jira/create" for path, _, _ in self.requests), 1)
+
+    def test_category_values_are_mapped_without_changing_other_fields(self):
+        expected_categories = [
+            "应急支持",
+            "批次支持及处置",
+            "脚本开发",
+            "监控&配置优化",
+            "监控告警分析",
+            "特殊技术用户授权操作",
+        ]
+        options = self.client.get("/api/jira/create-options").json()
+        self.assertEqual(
+            options, {"categories": expected_categories, "default_project_key": "YWFW", "create_url_configured": True}
+        )
+        for number, category in enumerate(expected_categories, 1):
+            with self.subTest(category=category):
+                todo = self.todo(category)
+                key = f"MDW-{number}"
+                self.created["retData"]["key"] = key
+                self.queried["retData"]["工单号"] = key
+                self.submit(
+                    [todo.pk],
+                    {str(todo.pk): {"category": category, "project_key": " mdw "}},
+                )
+                self.run_job()
+                self.assertEqual(
+                    self.requests[-2][1]["issue_type"], "运维支持-" + category
+                )
+                self.assertEqual(self.requests[-2][1]["project_key"], "MDW")
+                todo.refresh_from_db()
+                self.assertEqual(todo.jira_key, key)
+
+    def test_duplicate_returned_key_does_not_overwrite_other_task(self):
+        other = self.todo("旧关联")
+        other.jira_key = "YWFW-31"
+        other.save()
+        self.submit()
+        self.run_job()
+        self.assertEqual(self.t.sync_state, "uncertain")
+        self.assertIsNone(self.t.jira_key)
+        self.assertIn("YWFW-31", self.t.sync_error)
+
+    def test_custom_description_override_is_sent_to_gateway(self):
+        todo = self.todo("自定义描述待办")
+        self.created["retData"]["key"] = "YWFW-99"
+        self.queried["retData"]["工单号"] = "YWFW-99"
+        custom_desc = "AI 生成的工单背景与验收要求"
+        self.submit([todo.pk], {str(todo.pk): {"category": "脚本开发", "description": custom_desc}})
+        self.run_job()
+        self.assertEqual(self.requests[-2][1]["description"], custom_desc)
+        todo.refresh_from_db()
+        self.assertEqual(todo.jira_key, "YWFW-99")

@@ -22,13 +22,28 @@ export interface ToastMessage {
   type: 'info' | 'success' | 'error'
 }
 
-export type LiveSyncKind = 'todo' | 'project' | 'meeting' | 'present' | 'catalog' | 'event' | 'summary'
+export type LiveSyncKind =
+  | 'todo'
+  | 'project'
+  | 'meeting'
+  | 'present'
+  | 'catalog'
+  | 'event'
+  | 'summary'
+  | 'quarterly'
+  | 'writing'
+  | 'knowledge'
 
 export interface LiveSyncEvent {
   kind: LiveSyncKind
   meetingId?: number
   projectId?: number
   at: number
+}
+
+export interface ActiveEntityContext {
+  project: { id: number; name: string } | null
+  meeting: { id: number; title: string } | null
 }
 
 const state = reactive({
@@ -41,6 +56,28 @@ const state = reactive({
   groups: [] as Group[],
   toasts: [] as ToastMessage[]
 })
+
+export const activeEntityContext = reactive<ActiveEntityContext>({
+  project: null,
+  meeting: null
+})
+
+export function setActiveEntityContext(ctx: {
+  project?: { id: number; name: string } | null
+  meeting?: { id: number; title: string } | null
+}) {
+  if ('project' in ctx) {
+    activeEntityContext.project = ctx.project ? { id: ctx.project.id, name: ctx.project.name } : null
+  }
+  if ('meeting' in ctx) {
+    activeEntityContext.meeting = ctx.meeting ? { id: ctx.meeting.id, title: ctx.meeting.title } : null
+  }
+}
+
+export function clearActiveEntityContext() {
+  activeEntityContext.project = null
+  activeEntityContext.meeting = null
+}
 
 let toastSeq = 1
 let initPromise: Promise<void> | null = null
@@ -59,6 +96,7 @@ function reloadSession() {
   state.user = null
   state.people = []
   state.groups = []
+  clearActiveEntityContext()
   // Unmount protected views and their unsaved-draft guards before navigation.
   void nextTick(() => window.location.reload())
 }
@@ -187,25 +225,38 @@ export function onLiveSync(listener: (ev: LiveSyncEvent) => void): () => void {
   }
 }
 
-export function toast(text: string, type: ToastMessage['type'] = 'info', duration = 2600) {
-  const id = toastSeq++
-  state.toasts.push({ id, text, type })
-  if (duration > 0) {
-    setTimeout(() => {
-      const idx = state.toasts.findIndex((t) => t.id === id)
-      if (idx >= 0) state.toasts.splice(idx, 1)
-    }, duration)
+const toastTimers = new Map<number, ReturnType<typeof setTimeout>>()
+
+const toastDurations = { success: 3000, info: 4000, error: 5000 }
+
+function removeToast(id: number) {
+  clearTimeout(toastTimers.get(id))
+  toastTimers.delete(id)
+  const index = state.toasts.findIndex(item => item.id === id)
+  if (index >= 0) state.toasts.splice(index, 1)
+}
+
+export function toast(text: string, type: ToastMessage['type'] = 'info', duration?: number) {
+  // Repeated feedback gets a full reading interval without stacking duplicates.
+  const existing = state.toasts.find(
+    item => item.text === text || (type !== 'error' && item.type === type)
+  )
+  const id = existing?.id ?? toastSeq++
+  if (existing) {
+    existing.text = text
+    existing.type = type
+    clearTimeout(toastTimers.get(id))
+  } else {
+    if (state.toasts.length >= 2) removeToast(state.toasts[0].id)
+    state.toasts.push({ id, text, type })
   }
+  const delay = duration && duration > 0 ? duration : toastDurations[type]
+  toastTimers.set(id, setTimeout(() => removeToast(id), delay))
 }
 
 export function notifyError(err: unknown, fallback = '操作失败') {
-  if (err instanceof ApiError) {
-    toast(err.message, 'error', err.reference ? 12000 : 3400)
-  } else if (err instanceof Error && err.message) {
-    toast(err.message, 'error', 3400)
-  } else {
-    toast(fallback, 'error', 3400)
-  }
+  const message = err instanceof Error && err.message ? err.message : fallback
+  toast(message, 'error', err instanceof ApiError && err.reference ? 12000 : undefined)
 }
 
 let catalogSeq = 0
@@ -392,10 +443,10 @@ export function useAppStore() {
   }
 
   function isArchivedProject(
-    project: Pick<Project, 'status'> | null | undefined
+    project: Pick<Project, 'status' | 'archived_at'> | null | undefined
   ): boolean {
     if (!project) return false
-    return project.status === 'completed' || project.status === 'paused'
+    return Boolean(project.archived_at) || project.status === 'completed' || project.status === 'paused'
   }
 
   // Only dedicated admin can delete or restore deleted projects
@@ -656,10 +707,14 @@ export function useAppStore() {
     state.people = []
     state.groups = []
     state.sessionError = ''
+    clearActiveEntityContext()
   }
 
   return {
     state,
+    activeEntityContext,
+    setActiveEntityContext,
+    clearActiveEntityContext,
     currentRole,
     isPending,
     isDedicatedAdmin,

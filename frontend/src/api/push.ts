@@ -1,10 +1,11 @@
 import { apiRequest } from './client'
 
-export type PushRuleKind = 'summary' | 'overdue_todo'
+export type PushRuleKind = 'summary' | 'overdue_todo' | 'due_soon_todo'
 
 export interface PushOverdueItem {
   id: number
   task_type: 'todo' | 'remediation'
+  kind?: 'todo' | 'short' | 'long' | string
   title: string
   project_id: number
   project_name: string
@@ -12,6 +13,7 @@ export interface PushOverdueItem {
   assignee_name: string
   due_date: string | null
   overdue_days: number
+  days_left?: number
 }
 
 export interface PushDraft {
@@ -31,6 +33,7 @@ export interface PushRule extends PushDraft {
   id: number
   version: number
   next_run_at: string | null
+  warnings?: string[]
 }
 
 export interface PushPreview {
@@ -41,8 +44,26 @@ export interface PushPreview {
   group_id: string
   gateway_configured: boolean
   content: string
-  projects: { id: number; name: string; submitted: boolean; sres: string[] }[]
-  recipients: { username: string; name: string; has_mobile: boolean }[]
+  warnings?: string[]
+  projects: {
+    id: number
+    name: string
+    submitted: boolean
+    sres: string[]
+    due_soon_count?: number
+    overdue_count?: number
+    task_count?: number
+  }[]
+  recipients: {
+    username: string
+    name: string
+    has_mobile: boolean
+    due_soon_count?: number
+    overdue_count?: number
+    task_count?: number
+  }[]
+  task_items?: PushOverdueItem[]
+  due_soon_items?: PushOverdueItem[]
   overdue_items?: PushOverdueItem[]
   missing_mobile_names?: string[]
 }
@@ -81,9 +102,15 @@ export const push = {
     method: 'POST', body: { version: rule.version, request_id: requestId, preview_key: previewKey }
   }),
   runs: (page: number) => apiRequest<Page<PushRun>>('/api/push/runs', { query: { page, page_size: 10 } }),
-  contacts: (page: number, search: string, scope?: 'all' | 'sre') =>
+  contacts: (page: number, search: string, scope?: 'all' | 'sre', missing?: boolean) =>
     apiRequest<Page<PushContact>>('/api/push/contacts', {
-      query: { page, page_size: 10, search, ...(scope ? { scope } : {}) }
+      query: {
+        page,
+        page_size: 10,
+        search,
+        ...(scope ? { scope } : {}),
+        ...(missing ? { missing: 1 } : {})
+      }
     }),
   saveContact: (person: PushContact, mobile: string) => apiRequest<PushContact>(`/api/push/contacts/${encodeURIComponent(person.username)}`, {
     method: 'PUT', body: { mobile, previous_mobile: person.mobile }

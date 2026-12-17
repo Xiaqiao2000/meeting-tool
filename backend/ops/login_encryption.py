@@ -1,4 +1,4 @@
-"""Short-lived, browser-bound NaCl keys for the login form."""
+"""Short-lived, browser-bound NaCl keys for login and model settings."""
 import base64
 import json
 import secrets
@@ -54,14 +54,19 @@ def consume_challenge(token):
 def open_password(request, data, username):
     require("password" not in data, "登录页面已更新，请刷新后重新登录")
     token, sender, ciphertext = (data.get(k) for k in ("challenge", "client_key", "encrypted_password"))
+    return open_message(request, username, token, sender, ciphertext)
+
+
+def open_message(request, scope, token, sender, ciphertext):
+    """Only the exact scope, origin and browser used for issuance can open the message."""
     require(isinstance(token, str) and token.isascii() and len(token) <= 128, INVALID)
     require(isinstance(sender, str) and len(sender) == 44 and isinstance(ciphertext, str), INVALID)
     try:
         TimestampSigner(salt=SIGNING_SALT).unsign(token, max_age=TTL)
         sender_key = PublicKey(base64.b64decode(sender, validate=True))
         message = base64.b64decode(ciphertext, validate=True)
-        password = Box(box_key(request, username, token), sender_key).decrypt(message).decode("utf-8")
+        plaintext = Box(box_key(request, scope, token), sender_key).decrypt(message).decode("utf-8")
     except (BadSignature, CryptoError, ValueError) as exc:
         raise Problem(INVALID) from exc
     consume_challenge(token)
-    return password
+    return plaintext

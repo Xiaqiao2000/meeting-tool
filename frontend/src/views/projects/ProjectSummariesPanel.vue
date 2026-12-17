@@ -1,16 +1,29 @@
 <script setup lang="ts">
+import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import ConfirmedDateTime from '@/components/ConfirmedDateTime.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { RouterLink } from 'vue-router'
 import DeleteProjectSummary from './DeleteProjectSummary.vue'
+import AiWritingPanel from '@/components/AiWritingPanel.vue'
+import PersonalDrafts from '@/components/PersonalDrafts.vue'
+import StructuredTextView from '@/components/StructuredTextView.vue'
 import AppDrawer from '@/components/AppDrawer.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import { ApiError, api } from '@/api/client'
-import type { Project, ProjectSummary, ProjectSummaryOverview } from '@/api/types'
+import type {
+  Project,
+  ProjectSummary,
+  ProjectSummaryOverview
+} from '@/api/types'
 import { useClientPagination } from '@/composables/useClientPagination'
 import { useAppStore } from '@/stores/app'
 import { formatDateTime } from '@/utils/format'
-
-const TEXT_MAX_LEN = 2000
+import {
+  assistantSummaryTransferTick,
+  takeAssistantSummaryDraft
+} from '@/utils/assistantDraftTransfer'
+import { focusDraftField } from '@/utils/personalDrafts'
+import { TEXT_MAX_LEN, projectOverviewCells, useSummaryDraftActions } from './projectSummaryDraft'
 
 const props = defineProps<{
   project: Project
@@ -43,13 +56,44 @@ const form = reactive({
   end_date: '',
   progress: '',
   risk: '',
+  plans: '',
   error: ''
 })
+
+const initialFormSnapshot = reactive({
+  start_date: '',
+  end_date: '',
+  progress: '',
+  risk: '',
+  plans: ''
+})
+
+function captureFormSnapshot() {
+  initialFormSnapshot.start_date = form.start_date
+  initialFormSnapshot.end_date = form.end_date
+  initialFormSnapshot.progress = form.progress
+  initialFormSnapshot.risk = form.risk
+  initialFormSnapshot.plans = form.plans
+}
+
+const isFormDirty = computed(() =>
+  Boolean(
+    form.start_date !== initialFormSnapshot.start_date ||
+      form.end_date !== initialFormSnapshot.end_date ||
+      form.progress !== initialFormSnapshot.progress ||
+      form.risk !== initialFormSnapshot.risk ||
+      form.plans !== initialFormSnapshot.plans
+  )
+)
+
+const formProjectId = computed(() => props.project?.id || 0)
 
 // Overview state
 const overviewLoading = ref(false)
 const overviewError = ref('')
 const overview = ref<ProjectSummaryOverview | null>(null)
+
+const overviewCells = computed(() => projectOverviewCells(overview.value, form.end_date))
 
 function formatLocalDate(d: Date): string {
   const y = d.getFullYear()
@@ -115,7 +159,63 @@ function needsExpandToggle(row: ProjectSummary): boolean {
   if (expandedIds.value.has(row.id)) return true
   const p = row.progress || ''
   const r = row.risk || ''
-  return p.length > 90 || r.length > 90 || /[\r\n]/.test(p) || /[\r\n]/.test(r)
+  const pl = row.plans || ''
+  return (
+    p.length > 90 ||
+    r.length > 90 ||
+    pl.length > 90 ||
+    /[\r\n]/.test(p) ||
+    /[\r\n]/.test(r) ||
+    /[\r\n]/.test(pl)
+  )
+}
+
+function buildSummaryClipboardText(params: {
+  projectName: string
+  startDate: string
+  endDate: string
+  progress: string
+  risk: string
+  plans: string
+}): string {
+  const head = params.projectName
+    ? `【${params.projectName}】周期总结（${params.startDate} ~ ${params.endDate}）`
+    : `周期总结（${params.startDate} ~ ${params.endDate}）`
+  return [
+    head,
+    `【工作进展】\n${params.progress.trim() || '—'}`,
+    `【风险与需协调】\n${params.risk.trim() || '—'}`,
+    `【后续计划】\n${params.plans.trim() || '—'}`
+  ].join('\n\n')
+}
+
+async function writeClipboard(text: string, successMsg: string) {
+  try {
+    await navigator.clipboard.writeText(text)
+    store.toast(successMsg, 'success')
+  } catch {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    document.execCommand('copy')
+    document.body.removeChild(ta)
+    store.toast(successMsg, 'success')
+  }
+}
+
+function copySummaryRow(row: ProjectSummary) {
+  const text = buildSummaryClipboardText({
+    projectName: row.project_name || props.project?.name || '',
+    startDate: row.start_date,
+    endDate: row.end_date,
+    progress: row.progress || '',
+    risk: row.risk || '',
+    plans: row.plans || ''
+  })
+  void writeClipboard(text, '已复制总结（含进展、风险与后续计划）')
 }
 
 async function loadSummaries(silent = false) {
@@ -221,21 +321,41 @@ function rebaseDraftOnLatest() {
 function loadLatestOverwriteDraft() {
   if (!conflictLatest.value) return
   const latest = conflictLatest.value
+  personal.value?.clearFormLink()
   editing.value = latest
   form.start_date = latest.start_date || ''
   form.end_date = latest.end_date || ''
   form.progress = latest.progress || ''
   form.risk = latest.risk || ''
+  form.plans = latest.plans || ''
   form.error = ''
+  captureFormSnapshot()
   resetConflictState()
   store.toast('已加载服务端最新总结内容', 'info')
 }
+
+function copyCurrentDraft() {
+  const text = buildSummaryClipboardText({
+    projectName: props.project?.name || '',
+    startDate: form.start_date || '—',
+    endDate: form.end_date || '—',
+    progress: form.progress,
+    risk: form.risk,
+    plans: form.plans
+  })
+  void writeClipboard(text, '已复制当前总结草稿')
+}
+
+const { personal, savePrivateForm, bringSummary, applyAiProgressDraft } = useSummaryDraftActions(
+  form, formProjectId, drawerOpen, openCreateDrawer, captureFormSnapshot, 'summary-progress-input', store.toast
+)
 
 function openCreateDrawer() {
   if (!canManage.value) {
     store.toast('当前账号无权新增该项目总结', 'error')
     return
   }
+  personal.value?.clearFormLink()
   editing.value = null
   resetConflictState()
   const def = getRangePreset('thisweek')
@@ -243,7 +363,9 @@ function openCreateDrawer() {
   form.end_date = def.end
   form.progress = ''
   form.risk = ''
+  form.plans = ''
   form.error = ''
+  captureFormSnapshot()
   overview.value = null
   overviewError.value = ''
   drawerOpen.value = true
@@ -251,27 +373,34 @@ function openCreateDrawer() {
 
 function openEditDrawer(row: ProjectSummary) {
   if (!canManage.value) return
+  personal.value?.clearFormLink()
   editing.value = row
   resetConflictState()
   form.start_date = row.start_date || ''
   form.end_date = row.end_date || ''
   form.progress = row.progress || ''
   form.risk = row.risk || ''
+  form.plans = row.plans || ''
   form.error = ''
+  captureFormSnapshot()
   overview.value = null
   overviewError.value = ''
   drawerOpen.value = true
 }
 
 function closeDrawer() {
-  if (saving.value) return
+  if (saving.value || personal.value?.busy) return
+  if (isFormDirty.value) {
+    const ok = window.confirm('当前总结表单有未保存的内容，确定放弃修改并关闭吗？')
+    if (!ok) return
+  }
   drawerOpen.value = false
   editing.value = null
   resetConflictState()
 }
 
 async function submitSummary() {
-  if (saving.value) return
+  if (saving.value || personal.value?.busy) return
   if (!canManage.value) {
     form.error = '当前账号无权保存该项目总结，您的草稿已保留供复制'
     store.toast('当前账号权限已变更，无法保存项目总结', 'error')
@@ -287,8 +416,9 @@ async function submitSummary() {
   }
   const progress = form.progress.trim()
   const risk = form.risk.trim()
-  if (!progress && !risk) {
-    form.error = '请至少填写进展或风险与需协调内容'
+  const plans = form.plans.trim()
+  if (!progress && !risk && !plans) {
+    form.error = '请至少填写进展、风险与需协调或后续计划中的一项'
     return
   }
   if (progress.length > TEXT_MAX_LEN) {
@@ -297,6 +427,10 @@ async function submitSummary() {
   }
   if (risk.length > TEXT_MAX_LEN) {
     form.error = `风险与需协调内容最长 ${TEXT_MAX_LEN} 字`
+    return
+  }
+  if (plans.length > TEXT_MAX_LEN) {
+    form.error = `后续计划内容最长 ${TEXT_MAX_LEN} 字`
     return
   }
 
@@ -309,7 +443,8 @@ async function submitSummary() {
         start_date: form.start_date,
         end_date: form.end_date,
         progress,
-        risk
+        risk,
+        plans
       })
       store.toast('项目总结已更新', 'success')
     } else {
@@ -317,10 +452,12 @@ async function submitSummary() {
         start_date: form.start_date,
         end_date: form.end_date,
         progress,
-        risk
+        risk,
+        plans
       })
       store.toast('项目总结已保存', 'success')
     }
+    captureFormSnapshot()
     drawerOpen.value = false
     editing.value = null
     resetConflictState()
@@ -356,6 +493,58 @@ async function submitSummary() {
   }
 }
 
+function consumeAssistantSummaryDraft() {
+  const transfer = takeAssistantSummaryDraft(props.project.id)
+  if (!transfer) return
+  if (!canManage.value) {
+    store.toast('当前账号无权新增该项目总结，可在工具助手中复制正文', 'error', 3600)
+    return
+  }
+  const hasStructured = Boolean(
+    transfer.progress?.trim() || transfer.risk?.trim() || transfer.plans?.trim()
+  )
+  const progress = hasStructured ? (transfer.progress || '').trim() : transfer.text.trim()
+  const risk = hasStructured ? (transfer.risk || '').trim() : ''
+  const plans = hasStructured ? (transfer.plans || '').trim() : ''
+  if (!progress && !risk && !plans) return
+  const overFields = [
+    ['进展', progress],
+    ['风险与需协调', risk],
+    ['后续计划', plans]
+  ].filter(([, val]) => val.length > TEXT_MAX_LEN)
+  if (overFields.length) {
+    store.toast(
+      `带入的${overFields.map(([lbl]) => lbl).join('、')}超过 ${TEXT_MAX_LEN} 字上限，未自动填入，请在工具助手中复制并精简后粘贴`,
+      'info',
+      3800
+    )
+    return
+  }
+  if (drawerOpen.value && (editing.value !== null || isFormDirty.value)) {
+    store.toast(
+      '当前总结表单已有内容，未自动覆盖；请先保存或关闭后再从工具助手带入',
+      'info',
+      4000
+    )
+    return
+  }
+  openCreateDrawer()
+  form.progress = progress
+  form.risk = risk
+  form.plans = plans
+  focusDraftField('summary-progress-input')
+  const filledLabels = [
+    progress ? '进展' : '',
+    risk ? '风险与需协调' : '',
+    plans ? '后续计划' : ''
+  ].filter(Boolean)
+  store.toast(
+    `已带入项目总结（${filledLabels.join('、')}），请核对周期与内容后手动保存`,
+    'success',
+    3400
+  )
+}
+
 watch(
   () => props.project.id,
   () => {
@@ -366,13 +555,19 @@ watch(
     expandedIds.value = new Set()
     pager.resetPage()
     loadSummaries()
+    consumeAssistantSummaryDraft()
   }
 )
+
+watch(assistantSummaryTransferTick, () => {
+  consumeAssistantSummaryDraft()
+})
 
 let offSync: (() => void) | null = null
 
 onMounted(() => {
   loadSummaries()
+  consumeAssistantSummaryDraft()
   offSync = store.onLiveSync((ev) => {
     if (
       ev.kind === 'summary' &&
@@ -400,7 +595,15 @@ onBeforeUnmount(() => {
         </span>
         <span class="t-xs t-3">· 创建会议时可按周期一次性代入为本场汇报初稿</span>
       </div>
-      <div class="flex items-center gap-2">
+      <div class="flex items-center gap-2" style="flex-wrap: wrap">
+        <PersonalDrafts ref="personal" scene="progress" :projects="[project]" :project-id="project.id" :bring="bringSummary" :disabled="saving" />
+        <RouterLink
+          v-if="store.isDedicatedAdmin.value || store.involvesProject(props.project)"
+          class="btn"
+          :to="{ path: '/work-summaries/quarter', query: { scope: 'project', project_id: String(props.project.id) } }"
+        >
+          项目季度总结
+        </RouterLink>
         <button type="button" class="btn" @click="loadSummaries()">刷新</button>
         <button
           v-if="canManage"
@@ -429,7 +632,9 @@ onBeforeUnmount(() => {
       <div class="ico">▤</div>
       <p>该项目暂无会前项目总结</p>
       <p v-if="!canManage" class="t-xs t-3 mb-0">
-        参与此项目的 SRE 或系统管理员可撰写和编辑项目总结
+        {{ props.project.group_kind === 'events'
+          ? '事件项目汇报人、参与此项目的 SRE 或系统管理员可撰写和编辑项目总结'
+          : '参与此项目的 SRE 或系统管理员可撰写和编辑项目总结' }}
       </p>
       <button
         v-if="canManage"
@@ -443,14 +648,15 @@ onBeforeUnmount(() => {
 
     <template v-else>
       <div class="table-wrap summary-table-wrap">
-        <table class="table summary-table">
+        <ResponsiveTable :stack-below="880" class="summary-table">
           <thead>
             <tr>
-              <th class="col-period">总结周期</th>
+              <th data-full class="col-period">总结周期</th>
               <th class="col-progress">进展摘要</th>
               <th class="col-risk">风险与需协调</th>
+              <th class="col-plans">后续计划</th>
               <th class="col-updated">更新时间</th>
-              <th v-if="canManage" class="col-op">操作</th>
+              <th class="col-op">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -471,7 +677,7 @@ onBeforeUnmount(() => {
                   class="summary-text"
                   :class="{ clamped: !isExpanded(row.id) }"
                 >
-                  {{ row.progress || '—' }}
+                  <StructuredTextView :text="row.progress" empty-text="—" />
                 </div>
                 <button
                   v-if="needsExpandToggle(row)"
@@ -485,21 +691,48 @@ onBeforeUnmount(() => {
               <td class="col-risk">
                 <div
                   class="summary-text"
-                  :class="{ clamped: !isExpanded(row.id), 't-error': Boolean(row.risk) }"
+                  :class="{ clamped: !isExpanded(row.id), 'is-risk': Boolean(row.risk) }"
                 >
-                  {{ row.risk || '—' }}
+                  <StructuredTextView :text="row.risk" empty-text="—" />
+                </div>
+              </td>
+              <td class="col-plans">
+                <div
+                  class="summary-text"
+                  :class="{ clamped: !isExpanded(row.id) }"
+                >
+                  <StructuredTextView :text="row.plans" empty-text="—" />
                 </div>
               </td>
               <td class="col-updated t-num t-sm t-2">
                 {{ row.updated_at ? formatDateTime(row.updated_at).slice(0, 16) : '—' }}
               </td>
-              <td v-if="canManage" class="col-op">
-                <button type="button" class="link-btn" @click="openEditDrawer(row)">编辑</button>
-                <button type="button" class="link-btn t-error" @click="deleteTarget = row">删除</button>
+              <td class="col-op">
+                <div class="op-actions">
+                  <button
+                    type="button"
+                    class="link-btn"
+                    title="复制总结（含进展、风险与后续计划）"
+                    @click="copySummaryRow(row)"
+                  >
+                    复制总结
+                  </button>
+                  <button v-if="canManage" type="button" class="link-btn" @click="openEditDrawer(row)">
+                    编辑
+                  </button>
+                  <button
+                    v-if="canManage"
+                    type="button"
+                    class="link-btn t-error"
+                    @click="deleteTarget = row"
+                  >
+                    删除
+                  </button>
+                </div>
               </td>
             </tr>
           </tbody>
-        </table>
+        </ResponsiveTable>
       </div>
 
       <CompactPagination
@@ -539,6 +772,13 @@ onBeforeUnmount(() => {
             <button
               type="button"
               class="btn btn-sm"
+              @click="copyCurrentDraft"
+            >
+              复制当前草稿
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
               :disabled="refreshingConflict || saving"
               @click="refreshLatestConflictSummary(true)"
             >
@@ -568,6 +808,7 @@ onBeforeUnmount(() => {
           <div><span class="t-3">最新版周期：</span><span class="t-num">{{ conflictLatest.start_date }} ~ {{ conflictLatest.end_date }}</span></div>
           <div><span class="t-3">最新版进展：</span>{{ conflictLatest.progress || '（空）' }}</div>
           <div><span class="t-3">最新版风险：</span>{{ conflictLatest.risk || '（空）' }}</div>
+          <div><span class="t-3">最新版后续计划：</span>{{ conflictLatest.plans || '（空）' }}</div>
         </div>
       </div>
 
@@ -600,7 +841,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <!-- 区间概览 6 格辅助卡片 -->
+      <!-- 区间概览辅助卡片（周期末口径） -->
       <div class="overview-card mb-4">
         <div class="flex items-center justify-between mb-2">
           <span class="t-sm t-1" style="font-weight: 600">区间数据概览（辅助撰写）</span>
@@ -612,39 +853,57 @@ onBeforeUnmount(() => {
         <div v-if="overviewError" class="t-xs t-error">{{ overviewError }}</div>
 
         <div v-else class="overview-grid">
-          <div class="ov-cell">
-            <div class="ov-num">{{ overview ? overview.created : '—' }}</div>
-            <div class="ov-lbl">区间新增待办</div>
-          </div>
-          <div class="ov-cell">
-            <div class="ov-num ov-success">{{ overview ? overview.completed : '—' }}</div>
-            <div class="ov-lbl">区间完成</div>
-          </div>
-          <div class="ov-cell">
-            <div class="ov-num">{{ overview ? overview.open : '—' }}</div>
-            <div class="ov-lbl">当前未完成</div>
-          </div>
-          <div class="ov-cell">
-            <div class="ov-num" :class="{ 'ov-warn': (overview?.blocked ?? 0) > 0 }">
-              {{ overview ? overview.blocked : '—' }}
+          <div
+            v-for="cell in overviewCells"
+            :key="cell.key"
+            class="ov-cell"
+            :title="cell.tip || ''"
+          >
+            <div
+              class="ov-num"
+              :class="{
+                'ov-success': cell.tone === 'success',
+                'ov-warn': cell.tone === 'warn',
+                'ov-error': cell.tone === 'error'
+              }"
+            >
+              {{ cell.value }}
             </div>
-            <div class="ov-lbl">当前阻塞</div>
-          </div>
-          <div class="ov-cell">
-            <div class="ov-num" :class="{ 'ov-error': (overview?.overdue ?? 0) > 0 }">
-              {{ overview ? overview.overdue : '—' }}
-            </div>
-            <div class="ov-lbl">当前逾期</div>
-          </div>
-          <div class="ov-cell">
-            <div class="ov-num">{{ overview ? overview.events : '—' }}</div>
-            <div class="ov-lbl">区间事件</div>
+            <div class="ov-lbl">{{ cell.label }}</div>
           </div>
         </div>
         <div class="t-xs t-3 mt-2">
-          新增、完成与事件按所选周期统计；未完成、阻塞与逾期为当前实时口径。
+          统计截至 {{ overview?.as_of || form.end_date }}。未完、阻塞和逾期按该日状态计算，未来排期单列。
         </div>
+        <div v-for="warning in overview?.warnings" :key="warning" class="t-xs t-3 mt-2">{{ warning }}</div>
       </div>
+
+      <!-- 周期总结 AI 辅助撰写 -->
+      <AiWritingPanel
+        v-if="drawerOpen"
+        :draft-busy="saving || personal?.busy"
+        class="mb-4"
+        scene="progress"
+        scope="project"
+        :project-id="formProjectId"
+        :start-date="form.start_date"
+        :end-date="form.end_date"
+        compact
+        :default-open="false"
+        title="AI 辅助撰写项目总结"
+        generate-label="AI 生成总结"
+        regenerate-label="重新生成"
+        apply-label="填入当前总结表单"
+        :context-ready="Boolean(formProjectId && form.start_date && form.end_date && isDrawerRangeValid)"
+        disabled-reason="请先选择项目及总结起止日期"
+        @apply="applyAiProgressDraft"
+      >
+        <template #draft-actions="{ doc, busy, verify }">
+          <button type="button" class="btn btn-sm" :disabled="busy"
+            title="私存当前预览，保留下方表单的内容"
+            @click="personal?.savePreview(doc, formProjectId, verify)">保存为我的草稿</button>
+        </template>
+      </AiWritingPanel>
 
       <div class="form-item">
         <div class="form-label-row">
@@ -657,12 +916,12 @@ onBeforeUnmount(() => {
           class="textarea"
           rows="5"
           :maxlength="TEXT_MAX_LEN"
-          placeholder="总结本周期关键工作进展、里程碑达成情况与核心产出…"
+          placeholder="本期完成了什么？"
           @input="form.error = ''"
         />
       </div>
 
-      <div class="form-item" style="margin-bottom: 0">
+      <div class="form-item">
         <div class="form-label-row">
           <label class="form-label" for="summary-risk-input">风险与需协调</label>
           <span class="t-xs t-3 t-num">{{ form.risk.length }} / {{ TEXT_MAX_LEN }}</span>
@@ -673,7 +932,23 @@ onBeforeUnmount(() => {
           class="textarea"
           rows="4"
           :maxlength="TEXT_MAX_LEN"
-          placeholder="记录当前卡点、外部依赖、延期风险或需跨团队协调事项…"
+          placeholder="哪些问题需要协调？可能影响什么？"
+          @input="form.error = ''"
+        />
+      </div>
+
+      <div class="form-item" style="margin-bottom: 0">
+        <div class="form-label-row">
+          <label class="form-label" for="summary-plans-input">后续计划</label>
+          <span class="t-xs t-3 t-num">{{ form.plans.length }} / {{ TEXT_MAX_LEN }}</span>
+        </div>
+        <textarea
+          id="summary-plans-input"
+          v-model="form.plans"
+          class="textarea"
+          rows="4"
+          :maxlength="TEXT_MAX_LEN"
+          placeholder="下一步做什么，预计何时完成？"
           @input="form.error = ''"
         />
         <div class="form-error" :class="{ show: Boolean(form.error) }">
@@ -681,12 +956,23 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <div class="flex items-center justify-between gap-2 mt-2" style="flex-wrap: wrap">
+        <p class="t-xs t-2" style="margin: 0">
+          私稿仅本人可见；{{ editing ? '点「保存修改」才会更新原项目总结。' : '点「保存项目总结」后可在会议中引用。' }}
+        </p>
+        <button type="button" class="link-btn t-xs" :disabled="saving || personal?.busy" @click="personal?.open()">
+          打开草稿箱 ›
+        </button>
+      </div>
       <template #footer>
-        <button type="button" class="btn" :disabled="saving" @click="closeDrawer">取消</button>
+        <button type="button" class="btn" :disabled="saving || personal?.busy" @click="savePrivateForm">
+          {{ personal?.formLink ? '更新私稿' : '存为私稿' }}
+        </button>
+        <button type="button" class="btn" :disabled="saving || personal?.busy" @click="closeDrawer">取消</button>
         <button
           type="button"
           class="btn btn-primary"
-          :disabled="saving || conflictDeleted"
+          :disabled="saving || personal?.busy || conflictDeleted"
           @click="submitSummary"
         >
           {{ saving ? '保存中…' : editing ? '保存修改' : '保存项目总结' }}
@@ -744,8 +1030,9 @@ onBeforeUnmount(() => {
 }
 
 .summary-table .col-progress,
-.summary-table .col-risk {
-  min-width: 12em;
+.summary-table .col-risk,
+.summary-table .col-plans {
+  min-width: 11em;
 }
 
 .summary-table .col-updated {
@@ -754,23 +1041,34 @@ onBeforeUnmount(() => {
 }
 
 .summary-table .col-op {
-  width: 7.5em;
+  width: 11.5em;
   white-space: nowrap;
+}
+
+.op-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--sp-3);
 }
 
 .summary-text {
   color: var(--text-1);
   line-height: 1.6;
-  white-space: pre-wrap;
   word-break: break-word;
   overflow-wrap: anywhere;
 }
 
+.summary-text.is-risk :deep(.stv-root),
+.summary-text.is-risk :deep(.stv-item) {
+  color: var(--error-text, var(--error));
+}
+
 .summary-text.clamped {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
+  max-height: 5.1em;
   overflow: hidden;
+  -webkit-mask-image: linear-gradient(180deg, #000 72%, transparent);
+  mask-image: linear-gradient(180deg, #000 72%, transparent);
 }
 
 .expand-toggle-btn {
@@ -816,13 +1114,19 @@ onBeforeUnmount(() => {
 
 .overview-grid {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: var(--sp-2);
 }
 
-@media (max-width: 560px) {
+@media (max-width: 620px) {
   .overview-grid {
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 420px) {
+  .overview-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 

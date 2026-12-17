@@ -1,15 +1,33 @@
 <script setup lang="ts">
+import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { api, ApiError, apiRequest } from '@/api/client'
-import type { BusinessRole, Group, Person, Project, SystemRole, Todo } from '@/api/types'
+import type {
+  BusinessRole,
+  Group,
+  Person,
+  Project,
+  SystemRole,
+  SystemStatusItem,
+  SystemStatusItemState,
+  SystemStatusMetric,
+  SystemStatusResponse,
+  Todo
+} from '@/api/types'
 import AppModal from '@/components/AppModal.vue'
+import JiraStatus from '@/components/JiraStatus.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import PeopleExcelImport from './PeopleExcelImport.vue'
+import AssistantSettingsPanel from './AssistantSettingsPanel.vue'
+import WritingNotice from '@/components/WritingNotice.vue'
 import { useClientPagination } from '@/composables/useClientPagination'
 import { effectiveRoleOf, useAppStore } from '@/stores/app'
 import {
+  formatDateTime,
   isReservedAdminAccount,
   isValidDomainAccount,
+  jiraReadFailed,
   priorityLabel,
   priorityTagClass,
   roleLabel,
@@ -19,9 +37,35 @@ import {
 import { isTodoJiraRetryable } from '@/utils/jiraActions'
 
 const store = useAppStore()
+const route = useRoute()
+const router = useRouter()
 
-type SettingsTab = 'people' | 'groups' | 'jira'
-const activeTab = ref<SettingsTab>('people')
+type SettingsTab = 'people' | 'groups' | 'jira' | 'status' | 'model' | 'assistant'
+
+function parseSettingsTab(raw: unknown): SettingsTab {
+  const val = Array.isArray(raw) ? raw[0] : raw
+  if (val === 'model' || val === 'assistant') return store.isManager.value ? val : 'status'
+  if (val === 'groups' || val === 'jira' || val === 'status') return val
+  return 'people'
+}
+
+// Let the editor's navigation guard run before unmounting a tab with unsaved changes.
+const activeTab = computed(() => parseSettingsTab(route.query.tab))
+
+function switchTab(nextTab: SettingsTab) {
+  const nextQuery = { ...route.query }
+  if (nextTab === 'people') {
+    delete nextQuery.tab
+  } else {
+    nextQuery.tab = nextTab
+  }
+  const currentQueryTab = Array.isArray(route.query.tab) ? route.query.tab[0] : route.query.tab
+  const desiredQueryTab = nextTab === 'people' ? undefined : nextTab
+  if (currentQueryTab !== desiredQueryTab) {
+    void router.replace({ query: nextQuery }).catch(() => {})
+  }
+}
+
 const overviewReady = ref(false)
 let overviewSequence = 0
 
@@ -740,10 +784,15 @@ async function requestDisablePerson(p: Person) {
 
   busy.value = true
   try {
-    const [personTodos, projList] = await Promise.all([
+    const [personTodos, projList, check] = await Promise.all([
       api.listTodos({ assignee: p.id }),
-      api.listProjects()
+      api.listProjects(),
+      api.checkPersonDisable(p.id)
     ])
+    if (check.pending_remediation) {
+      store.toast('请先在事件项目中转交未完成的整改待办，再停用该人员', 'error')
+      return
+    }
     projects.value = Array.isArray(projList) ? projList : []
     const openList = (Array.isArray(personTodos) ? personTodos : []).filter(
       (t) => t.status !== 'done'
@@ -810,129 +859,26 @@ async function executeTransferAndDisable() {
   if (!target || isReservedAdmin(target) || !store.canEditPerson(target) || !canConfirmTransfer.value) return
 
   busy.value = true
-  let mutatedProjects = false
-  let mutatedTodos = false
   try {
-    // Refresh projects and unfinished todos first to validate everything BEFORE any PATCH
-    const [freshProjects, freshRawTodos] = await Promise.all([
-      api.listProjects(),
-      api.listTodos({ assignee: target.id })
-    ])
-    projects.value = Array.isArray(freshProjects) ? freshProjects : []
-    const projMap = new Map<number, Project>()
-    for (const pr of projects.value) projMap.set(pr.id, pr)
-
-    const freshTodos = (Array.isArray(freshRawTodos) ? freshRawTodos : []).filter(
-      (t) => t.status !== 'done'
-    )
-
-    // Item 9 isolation: re-verify every unfinished todo is in a project this user can manage BEFORE any PATCH
-    const freshBlocked = freshTodos.filter((t) => !canManageTransferTodo(t, projMap))
-    if (freshBlocked.length > 0) {
-      transferTodos.value = freshTodos
-      throw new Error(
-        '该成员在非您参与的项目中仍有未完成待办，请联系系统管理员或对应项目汇报人转交后再停用'
-      )
-    }
-
-    // Pre-validate every unfinished todo (including concurrently added ones) before any write
-    const plannedAssignments: Array<{ todo: Todo; assignee: string }> = []
-    const neededByProj = new Map<number, Set<string>>()
-    for (const t of freshTodos) {
-      const hasExplicitRow = Object.prototype.hasOwnProperty.call(
-        transferRowAssignees.value,
-        t.id
-      )
-      let newAssignee = hasExplicitRow ? transferRowAssignees.value[t.id] || '' : ''
-      if (!hasExplicitRow) {
-        newAssignee =
-          transferBatchAssignee.value ||
-          transferCandidates.value[0]?.id ||
-          ''
-      }
-      if (!newAssignee) {
-        throw new Error(`请为待办「${t.title}」选择新跟进人`)
-      }
-      if (store.isPickerHiddenPerson(newAssignee)) {
-        throw new Error(`待办「${t.title}」的新跟进人不可选择内置管理员，请改选其他启用成员`)
-      }
-      plannedAssignments.push({ todo: t, assignee: newAssignee })
-      let set = neededByProj.get(t.project_id)
-      if (!set) {
-        set = new Set<string>()
-        neededByProj.set(t.project_id, set)
-      }
-      set.add(newAssignee)
-    }
-
-    // Ensure target new assignees belong to each project's followers (required by backend)
-    for (const [projId, assigneesSet] of neededByProj.entries()) {
-      const proj = projMap.get(projId)
-      if (!proj) continue
-      const existing = new Set(proj.followers || [])
-      let changed = false
-      for (const u of assigneesSet) {
-        if (!existing.has(u)) {
-          existing.add(u)
-          changed = true
-        }
-      }
-      if (changed) {
-        const updatedProj = await api.updateProject(proj.id, {
-          version: proj.version,
-          followers: Array.from(existing)
-        })
-        mutatedProjects = true
-        projMap.set(proj.id, updatedProj)
-      }
-    }
-
-    for (const { todo: t, assignee: newAssignee } of plannedAssignments) {
-      await api.updateTodo(t.id, {
-        version: t.version,
-        assignee: newAssignee
-      })
-      mutatedTodos = true
-    }
-
-    // Now disable the person
-    await api.updatePerson(target.id, { active: false })
-    await store.refreshCatalog()
-    await refreshOverviewStats()
+    const transfers = transferTodos.value.map(({ id, version }) => ({
+      id, version, assignee: transferRowAssignees.value[id] || ''
+    }))
+    await api.updatePerson(target.id, { active: false, transfers })
+    transferModalOpen.value = false
+    transferTargetPerson.value = null
     store.emitLiveSync('todo')
     store.emitLiveSync('project')
     store.emitLiveSync('catalog')
-    transferModalOpen.value = false
-    transferTargetPerson.value = null
-    store.toast(`已转交 ${freshTodos.length} 条待办并停用 ${target.name}`, 'success')
+    store.toast(`已转交 ${transfers.length} 条待办并停用 ${target.name}`, 'success')
+    await store.refreshCatalog()
+    await refreshOverviewStats()
   } catch (err) {
-    store.notifyError(err, '转交待办或停用失败')
-    if (mutatedTodos || mutatedProjects) {
-      if (mutatedTodos) store.emitLiveSync('todo')
-      if (mutatedProjects) store.emitLiveSync('project')
-      try {
-        const [latestProjects, latestRawTodos] = await Promise.all([
-          api.listProjects(),
-          api.listTodos({ assignee: target.id })
-        ])
-        projects.value = Array.isArray(latestProjects) ? latestProjects : []
-        const remaining = (Array.isArray(latestRawTodos) ? latestRawTodos : []).filter(
-          (t) => t.status !== 'done'
-        )
-        transferTodos.value = remaining
-        const nextAssignees: Record<number, string> = {}
-        const fallbackCandidate = transferBatchAssignee.value || transferCandidates.value[0]?.id || ''
-        for (const t of remaining) {
-          nextAssignees[t.id] = transferRowAssignees.value[t.id] || fallbackCandidate
-        }
-        transferRowAssignees.value = nextAssignees
-        if (remaining.length === 0) {
-          transferModalOpen.value = false
-          transferTargetPerson.value = null
-        }
-      } catch {
-        // ignore secondary sync failure
-      }
+    if (transferModalOpen.value) {
+      transferModalOpen.value = false
+      transferTargetPerson.value = null
+      store.notifyError(err, '转交与停用未完成，请重新发起停用')
+    } else {
+      store.notifyError(err, '已停用，请刷新人员列表')
     }
   } finally {
     busy.value = false
@@ -1080,21 +1026,23 @@ async function toggleGroupActive(g: Group) {
 // ==================== 3. Jira 同步状态 ====================
 const jiraStats = computed(() => {
   let synced = 0
+  let readFailed = 0
   let pending = 0
   let failed = 0
   let unlinked = 0
   for (const t of allTodos.value) {
+    if (jiraReadFailed(t)) readFailed++
     const st = t.sync_state || 'unlinked'
     if (st === 'failed' || st === 'uncertain') failed += 1
     else if (st === 'queued' || st === 'running' || st === 'pending') pending += 1
     else if (t.jira_key || st === 'synced') synced += 1
     else unlinked += 1
   }
-  return { synced, pending, failed, unlinked }
+  return { synced, readFailed, pending, failed, unlinked }
 })
 
 const failedJiraTodos = computed(() =>
-  allTodos.value.filter((t) => t.sync_state === 'failed' || t.sync_state === 'uncertain')
+  allTodos.value.filter((t) => t.sync_state === 'failed' || t.sync_state === 'uncertain' || jiraReadFailed(t))
 )
 
 const failedJiraPagination = useClientPagination(failedJiraTodos, 15)
@@ -1107,6 +1055,7 @@ function canRetryFailedTodo(t: Todo): boolean {
 }
 
 function retryDisabledTitle(t: Todo): string {
+  if (jiraReadFailed(t)) return '已关联工单，查单失败无需重试建单'
   if (!isTodoJiraRetryable(t)) {
     return '生产 Jira 建单状态待核实，请勿重复重试'
   }
@@ -1227,11 +1176,107 @@ async function retryAllFailedJira() {
   )
 }
 
+// ==================== 4. 系统运行状态监控 ====================
+const systemStatus = ref<SystemStatusResponse | null>(null)
+const statusLoading = ref(false)
+const statusError = ref('')
+let statusAbort: AbortController | null = null
+let statusSequence = 0
+
+const statusItems = computed<SystemStatusItem[]>(() => systemStatus.value?.items || [])
+
+const statusCounts = computed(() => {
+  let ok = 0
+  let warning = 0
+  let error = 0
+  let idle = 0
+  for (const item of statusItems.value) {
+    if (item.state === 'ok') ok++
+    else if (item.state === 'warning') warning++
+    else if (item.state === 'error') error++
+    else idle++
+  }
+  return {
+    total: statusItems.value.length,
+    ok,
+    warning,
+    error,
+    idle
+  }
+})
+
+function statusStateMeta(state: SystemStatusItemState): {
+  label: string
+  tagCls: string
+  cardCls: string
+} {
+  switch (state) {
+    case 'ok':
+      return { label: '正常', tagCls: 'tag-success', cardCls: 'is-ok' }
+    case 'warning':
+      return { label: '关注', tagCls: 'tag-warning', cardCls: 'is-warning' }
+    case 'error':
+      return { label: '异常', tagCls: 'tag-error', cardCls: 'is-error' }
+    default:
+      return { label: '空闲 / 未启用', tagCls: 'tag-default', cardCls: 'is-idle' }
+  }
+}
+
+function formatByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return String(bytes)
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+function formatStatusMetricValue(item: SystemStatusItem, metric: SystemStatusMetric): string {
+  if (
+    item.key === 'attachment_storage' &&
+    metric.label === '占用字节' &&
+    typeof metric.value === 'number'
+  ) {
+    return formatByteSize(metric.value)
+  }
+  return String(metric.value)
+}
+
+async function loadSystemStatus(manualRefresh = false) {
+  statusAbort?.abort()
+  const controller = new AbortController()
+  statusAbort = controller
+  const seq = ++statusSequence
+  statusLoading.value = true
+  statusError.value = ''
+  try {
+    const res = await api.getSystemStatus(controller.signal)
+    if (controller.signal.aborted || seq !== statusSequence) return
+    systemStatus.value = res
+    if (manualRefresh) {
+      store.toast('系统运行状态已刷新', 'success')
+    }
+  } catch (err) {
+    if (controller.signal.aborted || seq !== statusSequence) return
+    statusError.value =
+      err instanceof Error && err.message ? err.message : '获取系统运行状态失败，请稍后重试'
+    if (manualRefresh) {
+      store.notifyError(err, '刷新系统运行状态失败')
+    }
+  } finally {
+    if (statusAbort === controller) {
+      statusAbort = null
+    }
+    if (seq === statusSequence) {
+      statusLoading.value = false
+    }
+  }
+}
+
 async function refreshOverviewStats() {
   const seq = ++overviewSequence
   overviewReady.value = false
   const tab = activeTab.value
-  if (tab === 'people') return
+  if (tab !== 'groups' && tab !== 'jira') return
   try {
     const [projList, todoList] = await Promise.all([
       api.listProjects('navigation'),
@@ -1248,18 +1293,35 @@ async function refreshOverviewStats() {
 
 let offLiveSync: (() => void) | null = null
 
-watch(activeTab, refreshOverviewStats)
+watch(
+  activeTab,
+  (tab) => {
+    if (tab === 'status') {
+      void loadSystemStatus(false)
+    } else {
+      void refreshOverviewStats()
+    }
+  },
+  { immediate: true }
+)
+
 onMounted(() => {
   void store.refreshCatalog()
   offLiveSync = store.onLiveSync((ev) => {
     if (ev.kind === 'catalog') {
       void store.refreshCatalog()
-    } else if ((ev.kind === 'project' || ev.kind === 'todo') && activeTab.value !== 'people') {
-      void refreshOverviewStats()
+    } else if (ev.kind === 'project' || ev.kind === 'todo') {
+      if (activeTab.value === 'groups' || activeTab.value === 'jira') {
+        void refreshOverviewStats()
+      } else if (activeTab.value === 'status') {
+        void loadSystemStatus(false)
+      }
     }
   })
 })
 onBeforeUnmount(() => {
+  statusAbort?.abort()
+  statusAbort = null
   if (offLiveSync) offLiveSync()
 })
 </script>
@@ -1271,20 +1333,20 @@ onBeforeUnmount(() => {
       <span class="t-xs t-3">
         {{
           store.isDedicatedAdmin.value
-            ? '权限范围：管理全部人员（含分配系统 SRE / 普通成员）与项目分组'
-            : '权限范围：开通账号、管理普通成员与项目分组（不可授予或编辑系统 SRE 及内置 admin）'
+            ? '可管理人员、分组、模型、写作策略和助手规则。'
+            : '可开通账号，管理普通成员、分组、模型、写作策略和助手规则。仅专用管理员可调整系统 SRE 角色。'
         }}
       </span>
     </div>
 
-    <div class="tabs" role="tablist" aria-label="后台设置分类">
+    <div class="tabs settings-tabs" role="tablist" aria-label="后台设置分类">
       <button
         type="button"
         role="tab"
         class="tab"
         :class="{ active: activeTab === 'people' }"
         :aria-selected="activeTab === 'people'"
-        @click="activeTab = 'people'"
+        @click="switchTab('people')"
       >
         人员管理
         <span v-if="pendingCount > 0" class="tab-badge">{{ pendingCount }}</span>
@@ -1295,7 +1357,7 @@ onBeforeUnmount(() => {
         class="tab"
         :class="{ active: activeTab === 'groups' }"
         :aria-selected="activeTab === 'groups'"
-        @click="activeTab = 'groups'"
+        @click="switchTab('groups')"
       >
         项目分组
       </button>
@@ -1305,9 +1367,37 @@ onBeforeUnmount(() => {
         class="tab"
         :class="{ active: activeTab === 'jira' }"
         :aria-selected="activeTab === 'jira'"
-        @click="activeTab = 'jira'"
+        @click="switchTab('jira')"
       >
         Jira 同步状态
+      </button>
+      <button
+        type="button"
+        role="tab"
+        class="tab"
+        :class="{ active: activeTab === 'status' }"
+        :aria-selected="activeTab === 'status'"
+        @click="switchTab('status')"
+      >
+        运行状态
+        <span
+          v-if="statusCounts.error > 0 || statusCounts.warning > 0"
+          class="tab-badge"
+          :class="{ 'tab-badge-error': statusCounts.error > 0 }"
+        >
+          {{ statusCounts.error + statusCounts.warning }}
+        </span>
+      </button>
+      <button
+        v-if="store.isManager.value"
+        type="button"
+        role="tab"
+        class="tab"
+        :class="{ active: activeTab === 'model' || activeTab === 'assistant' }"
+        :aria-selected="activeTab === 'model' || activeTab === 'assistant'"
+        @click="switchTab('model')"
+      >
+        AI 与模型管理
       </button>
     </div>
 
@@ -1353,7 +1443,7 @@ onBeforeUnmount(() => {
 
       <div class="panel" style="padding: 0; overflow: hidden">
         <div v-if="filteredPeople.length > 0" class="table-wrap">
-          <table class="table settings-table people-table">
+          <ResponsiveTable :stack-below="760" class="settings-table people-table">
             <thead>
               <tr>
                 <th>姓名</th>
@@ -1517,7 +1607,7 @@ onBeforeUnmount(() => {
                 </td>
               </tr>
             </tbody>
-          </table>
+          </ResponsiveTable>
         </div>
         <CompactPagination
           v-if="filteredPeople.length > 0"
@@ -1551,13 +1641,13 @@ onBeforeUnmount(() => {
           <span class="t-sm t-2">仅系统管理员或系统 SRE 可维护项目分组</span>
         </div>
         <span class="t-xs t-3" style="margin-left: auto">
-          排序决定列表与议程默认顺序；停用后新建项目不可选，已有项目不受影响
+          列表和议程默认按此排序。停用后仅新建项目不可选。
         </span>
       </div>
 
       <div class="panel" style="padding: 0; overflow: hidden">
         <div v-if="sortedGroups.length > 0" class="table-wrap">
-          <table class="table settings-table groups-table">
+          <ResponsiveTable :stack-below="580" class="settings-table groups-table">
             <thead>
               <tr>
                 <th class="col-order">排序</th>
@@ -1634,7 +1724,7 @@ onBeforeUnmount(() => {
                 </td>
               </tr>
             </tbody>
-          </table>
+          </ResponsiveTable>
         </div>
         <CompactPagination
           v-if="sortedGroups.length > 0"
@@ -1658,11 +1748,14 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- ==================== Tab 3: Jira 同步状态 ==================== -->
-    <div v-else>
+    <div v-else-if="activeTab === 'jira'">
       <div class="jira-kpi-row mb-4">
         <div class="jira-stat-card">
-          <div class="num t-success">{{ overviewReady ? jiraStats.synced : '—' }}</div>
+          <div class="num">{{ overviewReady ? jiraStats.synced : '—' }}</div>
           <div class="lbl">已关联 Jira</div>
+          <div v-if="overviewReady && jiraStats.readFailed" class="t-xs t-error">
+            其中 {{ jiraStats.readFailed }} 条最近查单失败
+          </div>
         </div>
         <div class="jira-stat-card">
           <div class="num">{{ overviewReady ? jiraStats.pending : '—' }}</div>
@@ -1682,29 +1775,18 @@ onBeforeUnmount(() => {
 
       <div class="panel mb-4">
         <h3 class="t-h3 mb-3">Jira 同步规则</h3>
-        <div class="jira-doc-list">
-          <div class="jira-doc-item">
-            <div class="doc-title">1. 生产网关异步建单与查状态</div>
-            <div class="doc-desc">
-              生产 Jira 网关支持建单与查状态（不包含远端修改或删除）。提交转 Jira 后状态变为
-              <span class="tag tag-processing">同步中…</span>，由后台异步建单并同步工单状态，不阻塞会中与日常编辑。
-            </div>
+        <div class="jira-doc-item">
+          <div class="doc-desc">
+            <span class="tag tag-processing">同步中…</span>
+            后台仅建单、查状态，不修改或删除 Jira 工单。可继续编辑本地待办。
           </div>
-
-          <div class="jira-doc-item">
-            <div class="doc-title">2. 结果待确认核实防重</div>
-            <div class="doc-desc">
-              自动避免网络重试导致重复建单；若结果不明确将标记为
-              <span class="tag tag-warning">状态待确认</span>，请先核实请求编号对应的 Jira 工单状态，确认未建单后再处理，避免重复建单。
-            </div>
+          <div class="doc-desc">
+            <span class="tag tag-warning">同步待确认</span>
+            先按请求编号核对 Jira，确认未建单后再处理，避免重复建单。
           </div>
-
-          <div class="jira-doc-item">
-            <div class="doc-title">3. 失败保留本地修改与重试权限</div>
-            <div class="doc-desc">
-              同步异常或账号映射有误时，<strong>本地修改始终完整保留</strong>，状态标记为
-              <span class="tag tag-error">转Jira失败</span>。参与该项目的系统管理员/系统 SRE 或对应 Jira 经办人可在待办行内或下方列表重试（仅限本人参与项目的可重试异常任务）。
-            </div>
+          <div class="doc-desc">
+            <span class="tag tag-error">建单失败</span>
+            本地修改已保留。仅参与该项目的系统管理员、系统 SRE 或对应 Jira 经办人可重试。
           </div>
         </div>
       </div>
@@ -1719,7 +1801,7 @@ onBeforeUnmount(() => {
             <div class="t-xs t-3 mt-1">
               仅可重试本人参与项目的 Jira 异常任务{{
                 retryableFailedJiraTodos.length < failedJiraTodos.length
-                  ? '（非本人参与项目或需人工核实的生产待确认单不可直接重试）'
+                  ? '（查单失败、需人工核实的建单及无权限任务不可直接重试）'
                   : ''
               }}
             </div>
@@ -1764,6 +1846,7 @@ onBeforeUnmount(() => {
                 <th>待办标题</th>
                 <th class="col-proj">所属项目</th>
                 <th class="col-person">跟进人</th>
+                <th>Jira 工单</th>
                 <th class="col-sync-state">同步状态</th>
                 <th>失败/提示原因</th>
               </tr>
@@ -1787,11 +1870,15 @@ onBeforeUnmount(() => {
                 <td class="t-2">{{ projectNameById(t.project_id) }}</td>
                 <td>{{ store.personName(t.assignee) }}</td>
                 <td>
+                  <JiraStatus v-if="t.jira_key" :item="t" issue-only />
+                  <span v-else class="t-3">—</span>
+                </td>
+                <td>
                   <span class="tag" :class="syncStateMeta(t).cls">
                     {{ syncStateMeta(t).label }}
                   </span>
                 </td>
-                <td class="t-error t-xs">{{ t.sync_error || '同步异常，可点击重试' }}</td>
+                <td class="t-error t-xs">{{ syncStateMeta(t).tip }}</td>
               </tr>
             </tbody>
           </table>
@@ -1806,6 +1893,173 @@ onBeforeUnmount(() => {
         />
       </div>
     </div>
+
+    <!-- ==================== Tab 4: 运行状态 ==================== -->
+    <div v-else-if="activeTab === 'status'">
+      <div class="status-overview-bar panel mb-4">
+        <div class="status-overview-left">
+          <div class="flex items-center gap-2" style="flex-wrap: wrap">
+            <span class="t-body t-1" style="font-weight: 600">系统运行健康概览</span>
+            <template v-if="systemStatus">
+              <span class="tag tag-success">正常 {{ statusCounts.ok }}</span>
+              <span class="tag tag-warning">关注 {{ statusCounts.warning }}</span>
+              <span class="tag tag-error">异常 {{ statusCounts.error }}</span>
+              <span v-if="statusCounts.idle > 0" class="tag tag-default">
+                空闲 / 未启用 {{ statusCounts.idle }}
+              </span>
+            </template>
+          </div>
+          <div class="t-xs t-3 mt-1">
+            最近检查时间：
+            <b class="t-num t-2">
+              {{ systemStatus?.checked_at ? formatDateTime(systemStatus.checked_at) : '—' }}
+            </b>
+            <span> · 仅读取本地状态，不访问外部网关</span>
+          </div>
+        </div>
+
+        <div class="status-overview-actions">
+          <button
+            type="button"
+            class="btn"
+            :disabled="statusLoading"
+            @click="loadSystemStatus(true)"
+          >
+            {{ statusLoading ? '刷新中…' : '刷新状态' }}
+          </button>
+        </div>
+      </div>
+
+      <div v-if="statusError && !systemStatus" class="panel status-load-error mb-4" role="alert">
+        <div class="t-body" style="font-weight: 600">未能加载运行状态</div>
+        <div class="t-sm mt-1">{{ statusError }}</div>
+        <div class="mt-2">
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="statusLoading"
+            @click="loadSystemStatus(true)"
+          >
+            重试加载
+          </button>
+        </div>
+      </div>
+
+      <div v-else-if="statusLoading && !systemStatus" class="status-card-grid">
+        <div v-for="n in 6" :key="n" class="panel status-skeleton-card">
+          <div class="skeleton" style="width: 45%; height: 18px" />
+          <div class="skeleton" style="width: 80%; height: 14px; margin-top: 10px" />
+          <div class="skeleton" style="width: 100%; height: 48px; margin-top: 12px" />
+        </div>
+      </div>
+
+      <div v-else-if="statusItems.length === 0" class="panel empty">
+        <p>暂无运行状态检查项数据</p>
+      </div>
+
+      <div v-else class="status-card-grid">
+        <article
+          v-for="item in statusItems"
+          :key="item.key"
+          class="status-card"
+          :class="[statusStateMeta(item.state).cardCls, { 'status-version': item.key === 'system_version' }]"
+        >
+          <header class="status-card-hd">
+            <div class="status-card-title-row">
+              <span class="status-dot" :class="statusStateMeta(item.state).cardCls" aria-hidden="true" />
+              <h3 class="status-card-title">{{ item.label }}</h3>
+            </div>
+            <span class="tag" :class="statusStateMeta(item.state).tagCls">
+              {{ statusStateMeta(item.state).label }}
+            </span>
+          </header>
+
+          <div class="status-card-body">
+            <p class="status-summary">{{ item.summary || '—' }}</p>
+
+            <dl v-if="item.metrics && item.metrics.length > 0" class="status-metrics-grid">
+              <div
+                v-for="metric in item.metrics"
+                :key="metric.label"
+                class="status-metric-item"
+                :class="{ 'model-name-metric': item.key === 'assistant' && ['全站默认', '最近调用'].includes(metric.label) }"
+                :title="
+                  item.key === 'attachment_storage' &&
+                  metric.label === '占用字节' &&
+                  typeof metric.value === 'number'
+                    ? `${metric.value} 字节`
+                    : undefined
+                "
+              >
+                <dt class="status-metric-lbl">{{ metric.label }}</dt>
+                <dd class="status-metric-val t-num">
+                  {{ formatStatusMetricValue(item, metric) }}
+                </dd>
+              </div>
+            </dl>
+
+            <div class="status-times">
+              <div class="status-time-row">
+                <span class="t-3">{{ item.key === 'system_version' ? '最近迁移' : '最近运行' }}</span>
+                <span class="t-num t-2">
+                  {{ item.last_run_at ? formatDateTime(item.last_run_at) : '—' }}
+                </span>
+              </div>
+              <div v-if="item.last_success_at" class="status-time-row">
+                <span class="t-3">最近成功</span>
+                <span class="t-num t-2">{{ formatDateTime(item.last_success_at) }}</span>
+              </div>
+              <div v-if="item.last_failure_at" class="status-time-row">
+                <span class="t-3">最近失败</span>
+                <span class="t-num t-error">{{ formatDateTime(item.last_failure_at) }}</span>
+              </div>
+            </div>
+
+            <div
+              v-if="item.last_error"
+              class="status-error-box"
+              :class="{ 'is-warn': item.state === 'warning' }"
+              role="alert"
+            >
+              <strong>异常原因：</strong>
+              <WritingNotice :text="item.last_error" />
+            </div>
+          </div>
+
+          <footer
+            v-if="item.key === 'jira_sync' || (item.key === 'wecom_push' && store.canAccessPush.value) || ['assistant', 'writing', 'writing_jobs'].includes(item.key)"
+            class="status-card-ft"
+          >
+            <button
+              v-if="item.key === 'jira_sync'"
+              type="button"
+              class="btn btn-sm"
+              @click="switchTab('jira')"
+            >
+              前往 Jira 同步异常排查 →
+            </button>
+            <RouterLink
+              v-else-if="item.key === 'wecom_push' && store.canAccessPush.value"
+              to="/push"
+              class="btn btn-sm"
+            >
+              前往消息推送排查 →
+            </RouterLink>
+            <template v-else-if="['assistant', 'writing', 'writing_jobs'].includes(item.key)">
+              <button v-if="store.isManager.value" type="button" class="btn btn-sm" @click="switchTab('model')">
+                前往 AI 与模型管理 →
+              </button>
+            </template>
+          </footer>
+        </article>
+      </div>
+    </div>
+
+    <AssistantSettingsPanel
+      v-else-if="(activeTab === 'model' || activeTab === 'assistant') && store.isManager.value"
+      :key="JSON.stringify([store.state.user?.id, store.state.user?.role, activeTab])"
+      :initial-sub-tab="activeTab === 'assistant' ? 'rules' : 'connections'"
+    />
 
     <!-- ==================== 弹窗：编辑 / 开通单人信息 ==================== -->
     <AppModal
@@ -2161,7 +2415,7 @@ onBeforeUnmount(() => {
         确认停用 <b>{{ confirmDisablePerson.name }} ({{ confirmDisablePerson.id }})</b> 吗？
       </p>
       <p class="t-sm t-3 mt-2">
-        名下无未完成普通待办（若仍有未完成的事件整改待办，需先在对应事件中转交）；停用后无法登录，历史项目与待办记录保留，后续可随时恢复启用。
+        该账号没有未完成的普通待办。如有未完成的整改待办，请先在对应事件中转交。停用后无法登录，历史记录保留，可重新启用。
       </p>
       <template #footer>
         <button type="button" class="btn" :disabled="busy" @click="confirmDisablePerson = null">取消</button>
@@ -2188,7 +2442,7 @@ onBeforeUnmount(() => {
         <p class="t-sm t-2 mb-3">
           <b>{{ transferTargetPerson.name }} ({{ transferTargetPerson.id }})</b> 名下仍有
           <b class="t-error t-num">{{ transferTodos.length }}</b>
-          条未完成待办。请逐条（或统一）指定新跟进人完成转交后，系统将自动停用该人员。
+          条未完成待办。可逐条或统一指定新跟进人，转交后自动停用该账号。
         </p>
 
         <div v-if="!store.isManager.value" class="modal-callout modal-callout-error mb-3">
@@ -2239,11 +2493,11 @@ onBeforeUnmount(() => {
         </template>
 
         <div class="table-wrap transfer-table-scroll">
-          <table class="table settings-table transfer-table">
+          <ResponsiveTable :stack-below="680" class="settings-table transfer-table">
             <thead>
               <tr>
-                <th>未完成待办</th>
-                <th class="col-proj">所属项目</th>
+                <th data-full>未完成待办</th>
+                <th data-full class="col-proj">所属项目</th>
                 <th class="col-prio">优先级</th>
                 <th class="col-due">截止日期</th>
                 <th class="col-assignee">转交给新跟进人</th>
@@ -2258,7 +2512,7 @@ onBeforeUnmount(() => {
                 <td>
                   <div>{{ t.title }}</div>
                   <div v-if="Boolean(t.jira_key)" class="t-xs t-3 mt-1">
-                    <span class="tag tag-default" style="margin-right: 4px">{{ t.jira_key }}</span>
+                    <JiraStatus :item="t" />
                     仅转交本地
                   </div>
                 </td>
@@ -2303,7 +2557,7 @@ onBeforeUnmount(() => {
                 </td>
               </tr>
             </tbody>
-          </table>
+          </ResponsiveTable>
         </div>
         <CompactPagination
           v-model:page="transferPagination.page.value"
@@ -2366,6 +2620,15 @@ onBeforeUnmount(() => {
 .settings-page-hd {
   flex-wrap: wrap;
   gap: var(--sp-2);
+}
+
+.settings-tabs {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+
+@media (max-width: 600px) {
+  .settings-tabs { column-gap: var(--sp-3); }
 }
 
 .settings-table td {
@@ -2660,12 +2923,6 @@ onBeforeUnmount(() => {
   margin-top: 4px;
 }
 
-.jira-doc-list {
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-4);
-}
-
 .jira-doc-item {
   padding: var(--sp-3) var(--sp-4);
   background: var(--bg-page);
@@ -2673,11 +2930,8 @@ onBeforeUnmount(() => {
   border: 1px solid var(--border-2);
 }
 
-.doc-title {
-  font-size: var(--fs-body);
-  font-weight: 600;
-  color: var(--text-1);
-  margin-bottom: var(--sp-1);
+.doc-desc + .doc-desc {
+  margin-top: var(--sp-2);
 }
 
 .doc-desc {
@@ -2693,6 +2947,236 @@ code {
   border: 1px solid var(--border);
   padding: 1px 5px;
   border-radius: var(--radius-sm);
+}
+
+.tab-badge-error {
+  background: var(--error-bg);
+  color: var(--error-text);
+  border-color: var(--error-border);
+}
+
+.status-overview-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--sp-3);
+  padding: var(--sp-4) var(--sp-5);
+}
+
+.status-overview-left {
+  min-width: 0;
+}
+
+.status-overview-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-left: auto;
+}
+
+.status-load-error {
+  border: 1px solid var(--error-border);
+  background: var(--error-bg);
+  color: var(--error-text);
+}
+
+.status-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(max(min(100%, 340px), 30%), 1fr));
+  gap: var(--sp-4);
+}
+
+.status-version {
+  grid-column: 1 / -1;
+}
+
+@container (min-width: 1010px) {
+  .status-version .status-card-body {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(max-content, 2.5fr) minmax(15em, 1fr);
+    align-items: center;
+  }
+
+  .status-version .status-metrics-grid {
+    grid-template-columns: minmax(max-content, 1.5fr) repeat(3, minmax(max-content, 1fr));
+  }
+}
+
+.status-skeleton-card {
+  min-height: 180px;
+}
+
+.status-card {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-top: 3px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: var(--sp-4);
+  box-shadow: var(--shadow-1);
+  gap: var(--sp-3);
+}
+
+.status-card.is-ok {
+  border-top-color: var(--success);
+}
+
+.status-card.is-warning {
+  border-top-color: var(--warning);
+}
+
+.status-card.is-error {
+  border-top-color: var(--error);
+}
+
+.status-card.is-idle {
+  border-top-color: var(--text-4);
+}
+
+.status-card-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+.status-card-title-row {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-full);
+  flex-shrink: 0;
+  background: var(--text-4);
+}
+
+.status-dot.is-ok {
+  background: var(--success);
+}
+
+.status-dot.is-warning {
+  background: var(--warning);
+}
+
+.status-dot.is-error {
+  background: var(--error);
+}
+
+.status-card-title {
+  margin: 0;
+  font-size: var(--fs-h3);
+  font-weight: 600;
+  color: var(--text-1);
+  line-height: var(--lh-tight);
+}
+
+.status-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  flex: 1;
+}
+
+.status-summary {
+  margin: 0;
+  font-size: var(--fs-sm);
+  color: var(--text-1);
+  line-height: var(--lh-normal);
+}
+
+.status-metrics-grid {
+  margin: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-2);
+}
+
+@container (max-width: 260px) {
+  .status-metrics-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.status-metric-item {
+  min-width: 0;
+  padding: 6px 10px;
+  background: var(--bg-page);
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius);
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+.status-metric-lbl {
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+
+.status-metric-val {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  text-align: right;
+  margin: 0;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.model-name-metric {
+  grid-column: 1 / -1;
+}
+.model-name-metric .status-metric-lbl {
+  flex-shrink: 0;
+}
+
+.status-times {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--border-2);
+  font-size: var(--fs-xs);
+}
+
+.status-time-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+}
+
+.status-error-box {
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--radius);
+  background: var(--error-bg);
+  border: 1px solid var(--error-border);
+  color: var(--error-text);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.status-error-box.is-warn {
+  background: var(--warning-bg);
+  border-color: var(--warning-border);
+  color: var(--warning-text);
+}
+
+.status-card-ft {
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--border-2);
+  display: flex;
+  justify-content: flex-end;
 }
 
 @media (max-width: 1100px) {

@@ -89,6 +89,8 @@ def check_layout(actual, expected):
 
 
 def guard_migrate(connection, cursor):
+    if connection.features.supports_foreign_keys:
+        raise CommandError("数据库迁移必须使用应用维护关联的驱动，禁止创建物理外键。")
     tables = table_engines(cursor)
     if has_legacy_application(cursor, tables):
         raise CommandError("检测到旧版 OPS 表或同名对象，请核实归属；确认是本工具旧库后按手册执行只读改名预检")
@@ -100,15 +102,24 @@ def guard_migrate(connection, cursor):
             raise CommandError("omt_ 范围内含视图或非 InnoDB 表，请核实对象归属")
         if RECORDER not in current:
             raise CommandError("已有 omt_ 表但缺少对应迁移历史，请核实表名碰撞")
-        check_layout(current, expected_names(cursor, connection, RECORDER))
-        if not connection.features.supports_foreign_keys:
-            cursor.execute(
-                "SELECT TABLE_NAME FROM information_schema.KEY_COLUMN_USAGE "
-                "WHERE TABLE_SCHEMA = DATABASE() AND LEFT(TABLE_NAME, 4) = %s "
-                "AND REFERENCED_TABLE_NAME IS NOT NULL LIMIT 1", [PREFIX],
-            )
+        expected = expected_names(cursor, connection, RECORDER)
+        # A crash between MySQL CREATE and recording 0022 leaves committed tables.
+        # Admit only our tagged tables, then 0022 rechecks columns, keys and FK mode.
+        extra = current - expected
+        if extra and extra <= {"omt_writingpolicy", "omt_writingreport"}:
+            cursor.execute("SELECT 1 FROM omt_django_migrations WHERE app='ops' AND name='0021_work_reporting'")
             if cursor.fetchone():
-                raise CommandError("已有会议工具表包含物理外键。请核对数据库版本和表归属，未修改约束。")
+                cursor.execute("SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
+                               "AND TABLE_COMMENT='ops.0022_writing_documents'")
+                expected |= extra.intersection(name for name, in cursor.fetchall())
+        check_layout(current, expected)
+        cursor.execute(
+            "SELECT TABLE_NAME FROM information_schema.KEY_COLUMN_USAGE "
+            "WHERE TABLE_SCHEMA = DATABASE() AND LEFT(TABLE_NAME, 4) = %s "
+            "AND REFERENCED_TABLE_NAME IS NOT NULL LIMIT 1", [PREFIX],
+        )
+        if cursor.fetchone():
+            raise CommandError("已有会议工具表包含物理外键。请核对数据库版本和表归属，未修改约束。")
     check_shared_objects(cursor)
     return tables
 

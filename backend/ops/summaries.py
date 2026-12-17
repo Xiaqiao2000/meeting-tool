@@ -1,6 +1,5 @@
 from django.db import transaction
-from django.db.models import Count, Max, Q
-from django.utils import timezone
+from django.db.models import Max
 
 from .http import (
     audit,
@@ -8,15 +7,21 @@ from .http import (
     dates,
     endpoint,
     integer,
-    local_date_bounds,
     permit,
     require,
     save_change,
     text_field,
     version,
 )
-from .models import Audit, CopiedReport, Project, ProjectEvent, ProjectSummary, Todo
+from .models import Audit, CopiedReport, Project, ProjectEvent, ProjectSummary, WorkHistory
 from .projects import project_manager
+from .quarterly_data import WorkPeriod, quarterly_rows, work_counts
+
+
+def can_write_summary(user, project, *, involved=False):
+    if project.reporter_id == user.pk and project.group_id and project.group.kind == "events":
+        return True
+    return (involved and user.effective_role == "sre") or project_manager(user, project)
 
 
 def summary_json(row):
@@ -28,6 +33,7 @@ def summary_json(row):
         "end_date": row.end_date.isoformat(),
         "progress": row.progress,
         "risk": row.risk,
+        "plans": row.plans or "",
         "version": row.version,
     }
 
@@ -38,8 +44,12 @@ def with_update_times(items):
         object_type="ProjectSummary", object_id__in=[str(item["id"]) for item in items],
         result="success", action__in=("create", "update"),
     ).values_list("object_id").annotate(latest=Max("at"))
-    times = {key: at.isoformat() for key, at in changes}
-    return [{**item, "updated_at": times.get(str(item["id"]), "")} for item in items]
+    times = {key: at for key, at in changes}
+    older = WorkHistory.objects.filter(kind="summary_at", record_id__in=[item["id"] for item in items])
+    for pk, at in older.values_list("record_id", "at"):
+        times[str(pk)] = max(at, times.get(str(pk), at))
+    return [{**item, "updated_at": times[str(item["id"])].isoformat() if str(item["id"]) in times else ""}
+            for item in items]
 
 
 def period(params):
@@ -49,24 +59,17 @@ def period(params):
 
 
 @endpoint("GET")
+@transaction.atomic
 def overview(request, data, project_id):
     project = Project.objects.get(pk=project_id)
     start, end = period(request.GET)
-    begin, until = local_date_bounds(start, end)
-    tasks = Todo.objects.filter(milestone__project=project, deleted=False)
-    pending = ~Q(status="done")
-    result = tasks.aggregate(
-        created=Count("id", filter=Q(created_at__gte=begin, created_at__lt=until)),
-        completed=Count(
-            "id",
-            filter=Q(status="done", completed_at__gte=begin, completed_at__lt=until),
-        ),
-        open=Count("id", filter=pending),
-        blocked=Count("id", filter=pending & ~Q(block_reason="")),
-        overdue=Count("id", filter=pending & Q(end_date__lt=timezone.localdate())),
-    )
+    window = WorkPeriod(start, end)
+    require(start <= window.as_of, "该总结周期尚未开始")
+    rows, warnings, _ = quarterly_rows(window, project_id=project.pk)
+    result = work_counts(rows, window)
+    result.update(overdue=result["late"], warnings=warnings, as_of=window.as_of.isoformat())
     result["events"] = ProjectEvent.objects.filter(
-        project=project, occurred_at__gte=begin, occurred_at__lt=until
+        project=project, occurred_at__gte=window.begin, occurred_at__lt=window.until
     ).count()
     return result
 
@@ -93,8 +96,7 @@ def summaries(request, data, project_id=None, pk=None):
         405,
     )
     project = Project.objects.select_for_update().get(pk=project_id)
-    event_reporter = project.reporter_id == request.user.pk and project.group_id and project.group.kind == "events"
-    permit(project_manager(request.user, project) or event_reporter)
+    permit(can_write_summary(request.user, project))
     row = rows.get(pk=pk, project=project) if pk else ProjectSummary(project=project)
     before = summary_json(row) if pk else None
     if pk:
@@ -104,9 +106,10 @@ def summaries(request, data, project_id=None, pk=None):
         row.delete()
         return None, 204
     dates(row, data, mandatory=True)
-    row.progress = text_field(data, "progress", row.progress)
-    row.risk = text_field(data, "risk", row.risk)
-    require(row.progress or row.risk, "请填写项目进展或风险")
+    row.progress = text_field(data, "progress", row.progress, limit=5000)
+    row.risk = text_field(data, "risk", row.risk, limit=5000)
+    row.plans = text_field(data, "plans", row.plans or "", limit=5000)
+    require(row.progress or row.risk or row.plans, "请填写项目进展、风险或后续计划")
     if pk:
         save_change(row)
     else:
@@ -136,7 +139,7 @@ def copy_to_meeting(meeting, ids):
     )
     for row in rows:
         CopiedReport.objects.create(
-            meeting=meeting, project=row.project, progress=row.progress, risk=row.risk
+            meeting=meeting, project=row.project, progress=row.progress, risk=row.risk, plans=row.plans
         )
     meeting.agenda = [
         {"project_id": r.project_id, "minutes": 5}

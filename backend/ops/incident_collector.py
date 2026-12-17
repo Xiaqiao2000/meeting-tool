@@ -2,6 +2,7 @@
 
 import json
 import os
+from collections import Counter
 from datetime import UTC, date, datetime, time, timedelta
 from http.client import HTTPException
 from urllib.request import ProxyHandler, Request, build_opener
@@ -14,9 +15,18 @@ from django.utils import timezone
 from .events import detail_url, occurrence
 from .http import Problem, audit, endpoint, permit, require, text_field
 from .jira_client import NoRedirect
-from .models import Audit, EventRemediation, Incident, Person, Project, ProjectEvent
+from .models import Audit, EventRemediation, Incident, Person, Project, ProjectEvent, WorkHistory
 from .projects import project_manager
 from .runtime_log import event
+from .system_status import record_status
+
+
+def collection_error(exc):
+    if isinstance(exc, DatabaseError):
+        return "事件入库失败"
+    if isinstance(exc, (ValueError, Problem)):
+        return "事件接口返回格式异常"
+    return "事件接口连接失败"
 
 
 def request_incidents(url, system, start, end):
@@ -121,6 +131,10 @@ def store_incident(system, project_ids, key, fields):
         if incident.occurred_at:
             update["occurred_at"] = incident.occurred_at
         ProjectEvent.objects.filter(incident=incident).update(**update)
+        if changes.keys() & {"reason", "occurred_at"}:
+            from .work_history import capture_event_updates
+
+            capture_event_updates(ProjectEvent.objects.filter(incident=incident))
     return added
 
 
@@ -160,6 +174,7 @@ def manual_collection(request, data, project_id):
     try:
         records = request_incidents(url, system, timezone.localtime(start), timezone.localtime(end))
     except (OSError, HTTPException, ValueError, Problem) as exc:
+        record_status("incident_collection", error=collection_error(exc), counts={"failed": 1})
         raise Problem(f"{system} 事件接口请求失败，请检查连接和返回格式后重试", 502) from exc
 
     with transaction.atomic():
@@ -171,17 +186,23 @@ def manual_collection(request, data, project_id):
         audit(actor, "collect", project, after={
             "system_id": system, "start_time": start.isoformat(), "end_time": end.isoformat(), **counts
         })
+    record_status("incident_collection", counts=counts)
     return counts
 
 
 @endpoint("GET")
+@transaction.atomic
 def initial_status(request, data, project_id):
     Project.objects.get(pk=project_id, group__kind="events")
     states = list(Audit.objects.filter(
         action="initial_collect", object_type="Project", object_id=str(project_id)
     ).values_list("result", flat=True))
-    return {"total": len(states), "pending": states.count("queued"), "failed": states.count("failed"),
-            "skipped": states.count("skipped"), "configured": bool(os.environ.get("OPS_INCIDENT_QUERY_URL"))}
+    earlier = WorkHistory.objects.filter(kind="collect_end", record_id=project_id).first()
+    counts = earlier.snapshot if earlier else {}
+    return {"total": len(states) + counts.get("total", 0), "pending": states.count("queued"),
+            "failed": states.count("failed") + counts.get("failed", 0),
+            "skipped": states.count("skipped") + counts.get("skipped", 0),
+            "configured": bool(os.environ.get("OPS_INCIDENT_QUERY_URL"))}
 
 
 def collect_initial_periods():
@@ -190,6 +211,8 @@ def collect_initial_periods():
         return
     pending = Audit.objects.filter(action="initial_collect", result="queued")
     for pk in list(pending.order_by("pk").values_list("pk", flat=True)):
+        error = ""
+        counts = {}
         # Lock just this system's task during the read-only upstream query. If the
         # worker exits, both the event writes and the completion status roll back.
         with transaction.atomic():
@@ -209,12 +232,17 @@ def collect_initial_periods():
                     rows = request_incidents(url, system, start, end)
                 except (OSError, HTTPException, ValueError, Problem) as exc:
                     task.result = "failed"
+                    counts = {"failed": 1}
+                    error = collection_error(exc)
                     event("worker", "incident.initial_failed", "WARNING", project_id=project_id,
                           source=system, error_type=type(exc).__name__)
                 else:
-                    task.after = {**payload, **store_rows(rows, system, [project_id])}
+                    counts = store_rows(rows, system, [project_id])
+                    task.after = {**payload, **counts}
                     task.result = "success"
             task.save(update_fields=["after", "result"])
+        if task.result != "skipped":
+            record_status("incident_collection", error=error, counts=counts)
 
 
 def collect_incidents():
@@ -228,10 +256,13 @@ def collect_incidents():
         for system in ids:
             systems.setdefault(system, []).append(pk)
     end = timezone.localtime()
+    totals = Counter()
+    error = ""
     for system, projects in systems.items():
         try:
             records = request_incidents(url, system, end - timedelta(hours=24), end)
             counts = store_rows(records, system, projects)
+            totals.update(counts)
             if counts["skipped"]:
                 event(
                     "worker",
@@ -241,6 +272,8 @@ def collect_incidents():
                     count=counts["skipped"],
                 )
         except (OSError, HTTPException, ValueError, DatabaseError, Problem) as exc:
+            totals["failed"] += 1
+            error = collection_error(exc)
             event(
                 "worker",
                 "incident.collect_failed",
@@ -248,3 +281,5 @@ def collect_incidents():
                 error_type=type(exc).__name__,
                 source=system,
             )
+    if systems:
+        record_status("incident_collection", error=error, counts=dict(totals))

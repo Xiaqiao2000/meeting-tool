@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ApiError } from '@/api/client'
+import { PRODUCT_NAME } from '@/content/product'
 import { formatServiceError, isServiceOrNetworkError, useAppStore } from '@/stores/app'
 import { isValidDomainAccount } from '@/utils/format'
 import { postLoginPath } from '@/router/navigation'
@@ -158,7 +159,7 @@ async function handleLogin() {
   <div class="login-page">
     <aside class="login-brand" aria-label="品牌介绍">
       <div>
-        <div class="brand-mark">项目主线</div>
+        <div class="brand-mark">{{ PRODUCT_NAME }}</div>
         <div class="brand-sub">项目管理与会议汇报平台</div>
       </div>
       <div v-if="!isAdMode" class="brand-foot">
@@ -203,7 +204,7 @@ async function handleLogin() {
                 ? '请输入企业域账号'
                 : isMixedMode
                   ? '请输入企业域账号或管理员账号'
-                  : '请输入会议工具账号'
+                  : '请输入账号'
             "
             autocomplete="username"
             :disabled="loading"

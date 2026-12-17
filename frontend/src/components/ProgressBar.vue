@@ -31,16 +31,20 @@ const clamped = computed(() => {
 .pbar-wrap {
   display: inline-flex;
   align-items: center;
+  max-width: 100%;
   gap: 0.5em;
+}
+.pbar-wrap .t-num {
+  flex: none;
 }
 .pbar-track {
   display: inline-block;
   height: clamp(6px, 0.42em, 16px);
   border-radius: 999px;
-  background: var(--border-2);
+  background: var(--fill-muted);
   vertical-align: middle;
   overflow: hidden;
-  flex-shrink: 0;
+  min-width: 0;
 }
 .pbar-fill {
   display: block;

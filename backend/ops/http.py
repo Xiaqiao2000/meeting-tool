@@ -3,6 +3,7 @@ import re
 from datetime import UTC, date, datetime, time, timedelta
 from functools import wraps
 
+from django.contrib.sessions.models import Session
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
 from django.db import IntegrityError
 from django.http import HttpResponse, JsonResponse
@@ -209,11 +210,21 @@ def permit(ok):
     require(ok, "当前账号无权执行此操作", 403)
 
 
+def dedicated_admin(request, *, lock=False):
+    user = request.user
+    permit(user.effective_role == "admin")
+    users = Person.objects.filter(pk=user.pk, username="admin", role="admin", is_active=True)
+    permit((users.select_for_update() if lock else users).exists())
+    require(Session.objects.filter(session_key=request.session.session_key,
+                                   expire_date__gt=timezone.now()).exists(), "请重新登录", 401)
+
+
 # Fields whose changes belong in business audit history.
 AUDIT_UPDATE_FIELDS = {
     "Person": ("name", "role", "active", "dept", "email", "mobile"),
     "Project": ("name", "reporter", "followers", "group_id", "status", "start_date", "end_date", "risk", "event_system_ids"),
-    "Todo": ("title", "milestone_id", "assignee", "status", "priority", "start_date", "end_date", "block_reason"),
+    "Todo": ("title", "milestone_id", "assignee", "status", "priority", "start_date", "end_date", "block_reason",
+             "progress", "outcome", "impact", "next_steps"),
     "Milestone": ("assignee", "start_date", "end_date", "title"),
     "ProjectGroup": ("name", "active"),
 }

@@ -1,6 +1,8 @@
 # meeting-tool
 
-用于项目跟进和会议协作的 Web 应用。项目页可以维护里程碑、跟进任务、汇报进度和记录项目经验。会议主持人可以编排议程、投屏和生成纪要。工具助手支持只读问答。
+项目主线（ops-meetings）用于项目跟进和会议协作。按里程碑查看待办与 Jira 状态，在会议中跟进议程、纪要和结论，整理工作总结、季度总结与经验知识库。工具助手可查询授权范围内的记录，写作功能可生成供人工核对的草稿。
+
+[操作手册](frontend/src/content/使用手册.md) · [Jira 网关配置示例](backend/config/jira-gateway.example.json)
 
 ## 本机开发
 
@@ -11,7 +13,7 @@
 ```sh
 python3.11 -m venv .venv
 . .venv/bin/activate
-python -m pip install -r backend/requirements.txt
+python -m pip install -r backend/requirements-public.txt
 cp .env.example .env
 ```
 
@@ -42,16 +44,21 @@ npm run dev
 cd backend
 python manage.py test ops --testrunner ops.test_runner.IsolatedLogRunner
 cd ../frontend
+node --test tests/*.test.mjs
 npm run build
 ```
 
-构建产物在 frontend/dist。部署时同步整个目录，保留 assets/usage.md 供助手检索。反向代理须与 OPS_BASE_PATH 匹配。留言单文件最多 10 MiB，每帖最多 10 个。代理应允许附件保存接口接收 101 MiB 的表单。附件需存放在受访问控制、可持久保存的目录，配置 OPS_NOTE_ATTACHMENT_DIR，并与数据库一起备份。
+## 部署提示
+
+- 业务站需显式配置 `OPS_PUBLIC_ORIGIN` 和 `OPS_FRONTEND_DIST`。构建产物位于 `frontend/dist`，部署时保留整个目录，包括助手检索用的 `assets/usage.md`。反向代理路径须与 `OPS_BASE_PATH` 匹配。新站点示例使用 `/ops-meetings`，已有站点沿用自己的路径。
+- 留言附件每个最多 10 MiB，每帖最多 10 个。代理应允许保存接口接收 101 MiB 的表单，并能写入请求体临时目录。使用 `OPS_NOTE_ATTACHMENT_DIR` 指定受访问控制的持久目录。
+- 数据表关联由应用维护。升级前备份数据库、附件、站点密钥、模型和规则配置。请勿提交本地 `.env`、`.local/` 或实际网关配置。
 
 ## 可选联动
 
-- 内网问答需同时设置 ASSISTANT_LLM_URL 和 ASSISTANT_LLM_API_KEY。可填写 ASSISTANT_LLM_MODEL。模板中保留空值时仅使用站内检索。启用模型后，相关问题、历史和检索摘要会发送给配置的模型服务。不要录入敏感信息。
+- 在「后台设置 → AI 与模型管理」配置模型，也可通过 `ASSISTANT_LLM_URL`、`ASSISTANT_LLM_API_KEY` 和可选的 `ASSISTANT_LLM_MODEL` 提供部署配置。未接入模型时可用站内速查。启用模型后，问题、相关历史和检索摘要可能发送给已配置的服务，请按数据授权选择接入地址。
+- Jira 网关配置使用 `OPS_JIRA_CREATE_CONFIG` 指向仓库外的 JSON 文件。建单使用 `url`，状态查询使用 `query_url`。查询传入 `issue_key` 和 `format="yes"`，返回字段为「工单号」「状态」和「经办人」。启动 `jira_worker` 后，后台每分钟检查 Jira 状态，单独展示接口返回值，保留本地待办的完成状态。
 - OPS_ROBOT_URL 用于消息推送。项目总结提醒要求所有收件人资料齐全。逾期提醒可跳过缺号成员，同一成员每天最多提醒一次。
-- LDAP、事件采集、CMDB 和 Jira 须对接自己的服务。未配置的第三方服务不可用。仅在获准的环境中启动后台任务。
-- 使用说明见 [操作手册](frontend/src/content/使用手册.md)。
+- LDAP、事件采集和 CMDB 须对接自己的服务。未配置的第三方服务不可用。仅在获准的环境中启动后台任务。
 
 本仓库提供应用源码、迁移、配置模板和使用合成数据的回归用例。现有实例升级前，请核对迁移、附件目录、反向代理与本地配置。本仓库不含现场数据、部署凭据或历史升级包。

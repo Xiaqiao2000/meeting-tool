@@ -1,12 +1,17 @@
 <script setup lang="ts">
+import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import ConfirmedDateTime from '@/components/ConfirmedDateTime.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useInitialEventCollection } from '@/composables/useInitialEventCollection'
 import CollectProjectEvents from './CollectProjectEvents.vue'
 import ProjectEventRecordModals from './ProjectEventRecordModals.vue'
+import AiWritingPanel from '@/components/AiWritingPanel.vue'
+import { bringToProjectBoard, canPublishNote, focusDraftField } from '@/utils/personalDrafts'
 import AppModal from '@/components/AppModal.vue'
+import JiraStatus from '@/components/JiraStatus.vue'
 import JiraSyncModal from '@/components/JiraSyncModal.vue'
-import { syncStateMeta } from '@/utils/format'
+import UnifiedDateFilterBar from '@/components/UnifiedDateFilterBar.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import { api, ApiError } from '@/api/client'
 import type {
@@ -19,13 +24,26 @@ import type {
   Project,
   ProjectEvent,
   ProjectEventSource,
-  TodoPriority
+  TodoPriority,
+  WritingGenerateResponse
 } from '@/api/types'
 import { useClientPagination } from '@/composables/useClientPagination'
+import { useJiraStatusRefresh } from '@/composables/useJiraStatusRefresh'
 import { useAppStore } from '@/stores/app'
+import {
+  defaultDateFilterState,
+  isCompletedDateFilterActive,
+  isDateFilterActive,
+  matchesLocalTaskDateFilter,
+  parseDateFilterFromQuery,
+  serializeDateFilterToQuery,
+  toWorkItemDateQuery,
+  type UnifiedDateFilterState
+} from '@/utils/dateRangeFilter'
 import {
   formatDateTime,
   isReservedAdminAccount,
+  mergeJiraFields,
   priorityLabel,
   priorityTagClass,
   todayStr
@@ -45,6 +63,8 @@ const emit = defineEmits<{
 }>()
 
 const store = useAppStore()
+const route = useRoute()
+const router = useRouter()
 const recordModalsRef = ref<InstanceType<typeof ProjectEventRecordModals> | null>(null)
 
 const canCreateEvent = computed(() => store.canCreateEvent(props.project))
@@ -83,6 +103,147 @@ const startDateFilter = ref('')
 const endDateFilter = ref('')
 const mineOnly = ref(false)
 
+// 统一整改待办日期筛选（URL 前缀 rem_，与事件发生日期 startDateFilter/endDateFilter 完全独立）
+const remDateFilter = ref<UnifiedDateFilterState>(
+  parseDateFilterFromQuery(route.query as Record<string, unknown>, 'rem_')
+)
+const isRemDateActive = computed(() => isDateFilterActive(remDateFilter.value))
+const remDateQuerySignature = computed(() =>
+  JSON.stringify(toWorkItemDateQuery(remDateFilter.value))
+)
+const remHitsLoading = ref(false)
+const remHitsError = ref('')
+const remHitEventCountMap = ref<Map<number, number> | null>(null)
+const remHitTaskIdSet = ref<Set<number> | null>(null)
+let remHitsSeq = 0
+let remHitsAbortCtrl: AbortController | null = null
+
+function cancelRemHitsRequest() {
+  remHitsSeq += 1
+  if (remHitsAbortCtrl) {
+    remHitsAbortCtrl.abort()
+    remHitsAbortCtrl = null
+  }
+  remHitsLoading.value = false
+}
+
+async function loadRemDateHits(silent = false) {
+  const targetPid = props.project?.id
+  if (!isDateFilterActive(remDateFilter.value) || !targetPid) {
+    cancelRemHitsRequest()
+    remHitsError.value = ''
+    remHitEventCountMap.value = null
+    remHitTaskIdSet.value = null
+    return
+  }
+
+  if (remHitsAbortCtrl) {
+    remHitsAbortCtrl.abort()
+  }
+  const ctrl = new AbortController()
+  remHitsAbortCtrl = ctrl
+  const seq = ++remHitsSeq
+  const currentDetail = detail.value
+
+  if (!silent) {
+    remHitsLoading.value = true
+    remHitsError.value = ''
+    remHitEventCountMap.value = null
+    remHitTaskIdSet.value = null
+  }
+
+  try {
+    const rows = await api.listWorkItems(
+      {
+        scope: 'all',
+        project_id: targetPid,
+        archived: store.isArchivedProject(props.project) ? 1 : undefined,
+        ...toWorkItemDateQuery(remDateFilter.value)
+      },
+      ctrl.signal
+    )
+    if (unmounted || ctrl.signal.aborted || seq !== remHitsSeq || props.project.id !== targetPid) {
+      return
+    }
+    const evMap = new Map<number, number>()
+    const taskSet = new Set<number>()
+    for (const item of Array.isArray(rows) ? rows : []) {
+      if (item.item_kind !== 'short_remediation' && item.item_kind !== 'long_remediation') {
+        continue
+      }
+      if (typeof item.id === 'number' && item.id > 0) {
+        taskSet.add(item.id)
+      }
+      if (typeof item.event_id === 'number' && item.event_id > 0) {
+        evMap.set(item.event_id, (evMap.get(item.event_id) ?? 0) + 1)
+      }
+    }
+    if (currentDetail && detail.value === currentDetail && Array.isArray(rows)) {
+      const hits = rows.filter(row => row.event_id === currentDetail.event.id && row.item_kind !== 'todo')
+      currentDetail.tasks = mergeJiraFields(currentDetail.tasks, hits)
+    }
+    remHitEventCountMap.value = evMap
+    remHitTaskIdSet.value = taskSet
+    remHitsError.value = ''
+  } catch (err) {
+    if (unmounted || ctrl.signal.aborted || seq !== remHitsSeq || props.project.id !== targetPid) {
+      return
+    }
+    if (!silent || (err instanceof ApiError && (err.status === 401 || err.status === 403))) {
+      remHitEventCountMap.value = null
+      remHitTaskIdSet.value = null
+    }
+    remHitsError.value =
+      err instanceof ApiError && err.message
+        ? err.message
+        : err instanceof Error && err.message
+          ? err.message
+          : '加载整改待办日期筛选结果失败，请重试'
+  } finally {
+    if (!unmounted && seq === remHitsSeq) {
+      remHitsLoading.value = false
+      remHitsAbortCtrl = null
+    }
+  }
+}
+
+function syncRemDateToUrl() {
+  const nextQuery: Record<string, string> = {}
+  for (const [k, v] of Object.entries(route.query)) {
+    if (
+      k === 'rem_date_by' ||
+      k === 'rem_date_preset' ||
+      k === 'rem_date_from' ||
+      k === 'rem_date_to'
+    ) {
+      continue
+    }
+    if (typeof v === 'string' && v !== '') nextQuery[k] = v
+    else if (Array.isArray(v) && typeof v[0] === 'string' && v[0] !== '') nextQuery[k] = v[0]
+  }
+  Object.assign(nextQuery, serializeDateFilterToQuery(remDateFilter.value, 'rem_'))
+  void router.replace({
+    path: route.path,
+    query: nextQuery
+  })
+}
+
+function onRemDateFilterChange(next: UnifiedDateFilterState) {
+  remDateFilter.value = next
+  // UX Guard: 完成日期查询避免被「整改中」未闭环过滤隐藏已完成整改事件
+  if (isCompletedDateFilterActive(next) && filterMode.value === 'open_remediation') {
+    filterMode.value = 'all'
+  }
+  listPager.resetPage()
+  shortTasksPager.resetPage()
+  longTasksPager.resetPage()
+  syncRemDateToUrl()
+}
+
+function resetRemDateFilter() {
+  onRemDateFilterChange(defaultDateFilterState())
+}
+
 const dateRangeInvalid = computed(() =>
   Boolean(startDateFilter.value && endDateFilter.value && startDateFilter.value > endDateFilter.value)
 )
@@ -99,7 +260,8 @@ const hasAnyFilter = computed(() =>
   Boolean(
     filterMode.value !== 'all' ||
       searchKeyword.value.trim() ||
-      activeAdvancedFilterCount.value > 0
+      activeAdvancedFilterCount.value > 0 ||
+      isRemDateActive.value
   )
 )
 
@@ -120,11 +282,25 @@ function resetAllFilters() {
   startDateFilter.value = ''
   endDateFilter.value = ''
   mineOnly.value = false
+  if (
+    isDateFilterActive(remDateFilter.value) ||
+    remDateFilter.value.dateBy !== 'period' ||
+    remDateFilter.value.preset !== 'all'
+  ) {
+    remDateFilter.value = defaultDateFilterState()
+    syncRemDateToUrl()
+  }
   listPager.resetPage()
 }
 
+const dateMatchedListItems = computed(() => {
+  if (!isRemDateActive.value) return listItems.value
+  if (!remHitEventCountMap.value) return []
+  return listItems.value.filter((item) => remHitEventCountMap.value!.has(item.id))
+})
+
 const listKpi = computed(() => {
-  const all = listItems.value
+  const all = dateMatchedListItems.value
   const total = all.length
   const closed = all.filter((item) => item.total > 0 && item.done === item.total).length
   const openRemediation = total - closed
@@ -137,7 +313,7 @@ const filteredListItems = computed(() => {
   const curUid = store.state.user?.id || ''
   const hasDateFilter = Boolean((startDateFilter.value || endDateFilter.value) && !dateRangeInvalid.value)
 
-  return listItems.value.filter((item) => {
+  return dateMatchedListItems.value.filter((item) => {
     const isClosed = item.total > 0 && item.done === item.total
     if (filterMode.value === 'open_remediation' && isClosed) return false
     if (filterMode.value === 'closed' && !isClosed) return false
@@ -219,15 +395,44 @@ const detailError = ref('')
 const detail = ref<EventRemediationDetail | null>(null)
 const detailReloading = ref(false)
 
-// 方案内联编辑（409 保留草稿）
-const editingPlanType = ref<EventRemediationPlanType | null>(null)
-const planDraft = ref('')
-const planVersion = ref(0)
-const savingPlan = ref(false)
-const planConflictMsg = ref('')
-const planConflictLatest = ref<string | null>(null)
-const refreshingPlanConflict = ref(false)
-const planLostPermission = ref(false)
+// 方案内联编辑（支持短期/长期独立或同时编辑，409 保留草稿）
+const PLAN_MAX_LEN = 4000
+
+interface PlanEditorState {
+  open: boolean
+  draft: string
+  version: number
+  saving: boolean
+  conflictMsg: string
+  conflictLatest: string | null
+  refreshingConflict: boolean
+  lostPermission: boolean
+}
+
+const planEditors = reactive<Record<EventRemediationPlanType, PlanEditorState>>({
+  short: {
+    open: false,
+    draft: '',
+    version: 0,
+    saving: false,
+    conflictMsg: '',
+    conflictLatest: null,
+    refreshingConflict: false,
+    lostPermission: false
+  },
+  long: {
+    open: false,
+    draft: '',
+    version: 0,
+    saving: false,
+    conflictMsg: '',
+    conflictLatest: null,
+    refreshingConflict: false,
+    lostPermission: false
+  }
+})
+const savingBothPlans = ref(false)
+const hasAnyOpenPlanEditor = computed(() => planEditors.short.open || planEditors.long.open)
 
 // 负责人转派（409 保留选择）
 const editingOwner = ref(false)
@@ -273,13 +478,23 @@ const jiraContext = computed(() => jiraTask.value && props.selectedEventId
       version: jiraTask.value.version, canRetry: jiraTask.value.can_create_jira }
   : undefined)
 
+function resetPlanEditor(planType: EventRemediationPlanType) {
+  const ed = planEditors[planType]
+  ed.open = false
+  ed.draft = ''
+  ed.version = 0
+  ed.saving = false
+  ed.conflictMsg = ''
+  ed.conflictLatest = null
+  ed.refreshingConflict = false
+  ed.lostPermission = false
+}
+
 function resetDetailEditors() {
   jiraTask.value = null
-  editingPlanType.value = null
-  planDraft.value = ''
-  planConflictMsg.value = ''
-  planConflictLatest.value = null
-  planLostPermission.value = false
+  resetPlanEditor('short')
+  resetPlanEditor('long')
+  savingBothPlans.value = false
   editingOwner.value = false
   ownerDraft.value = ''
   ownerConflictMsg.value = ''
@@ -365,7 +580,11 @@ async function loadDetail(silent = false) {
 }
 
 async function refreshAfterMutation() {
-  await Promise.all([loadDetail(true), loadList(true)])
+  const tasks: Promise<unknown>[] = [loadDetail(true), loadList(true)]
+  if (isDateFilterActive(remDateFilter.value)) {
+    tasks.push(loadRemDateHits(true))
+  }
+  await Promise.all(tasks)
   props.refreshProject?.()
   store.emitLiveSync('event', { projectId: props.project.id })
 }
@@ -373,7 +592,11 @@ async function refreshAfterMutation() {
 async function handleJiraUpdated() {
   const targetProjectId = props.project.id
   const activeTaskId = jiraTask.value?.id ?? null
-  const [fresh] = await Promise.all([loadDetail(true), loadList(true)])
+  const [fresh] = await Promise.all([
+    loadDetail(true),
+    loadList(true),
+    isDateFilterActive(remDateFilter.value) ? loadRemDateHits(true) : Promise.resolve()
+  ])
   if (unmounted || props.project.id !== targetProjectId) return
   if (fresh && activeTaskId !== null && jiraTask.value?.id === activeTaskId) {
     const latestTask = fresh.tasks.find((t) => t.id === activeTaskId) || null
@@ -390,16 +613,40 @@ function canShowTaskJiraBtn(task: EventRemediationTask): boolean {
 }
 
 // ==================== 4. 计算属性与分页 ====================
-const shortTasks = computed<EventRemediationTask[]>(() =>
+const allShortTasks = computed<EventRemediationTask[]>(() =>
   (detail.value?.tasks || []).filter((t) => t.plan === 'short')
 )
 
-const longTasks = computed<EventRemediationTask[]>(() =>
+const allLongTasks = computed<EventRemediationTask[]>(() =>
   (detail.value?.tasks || []).filter((t) => t.plan === 'long')
+)
+
+function matchesDetailRemTaskDate(task: EventRemediationTask): boolean {
+  if (!isRemDateActive.value) return true
+  if (remHitsError.value) return false
+  if (!matchesLocalTaskDateFilter(task, remDateFilter.value)) return false
+  if (remHitTaskIdSet.value !== null) {
+    return remHitTaskIdSet.value.has(task.id)
+  }
+  return !remHitsLoading.value
+}
+
+const shortTasks = computed<EventRemediationTask[]>(() =>
+  allShortTasks.value.filter((t) => matchesDetailRemTaskDate(t))
+)
+
+const longTasks = computed<EventRemediationTask[]>(() =>
+  allLongTasks.value.filter((t) => matchesDetailRemTaskDate(t))
 )
 
 const shortTasksPager = useClientPagination(shortTasks, 8)
 const longTasksPager = useClientPagination(longTasks, 8)
+
+useJiraStatusRefresh(() => {
+  if (!store.state.user || !detail.value || detail.value.event.id !== props.selectedEventId) return {}
+  const visible = [...shortTasksPager.items.value, ...longTasksPager.items.value]
+  return { tasks: visible.filter(task => !busyTaskIds.value.has(task.id)) }
+}, () => detailReqSeq + remHitsSeq)
 
 const otherLinkedProjects = computed<EventRemediationProjectRef[]>(() =>
   (detail.value?.projects || []).filter((p) => p.id !== props.project.id)
@@ -449,8 +696,8 @@ function summarizeTaskList(tasks: EventRemediationTask[]) {
   return { total, done, overdue, rate }
 }
 
-const shortSummary = computed(() => summarizeTaskList(shortTasks.value))
-const longSummary = computed(() => summarizeTaskList(longTasks.value))
+const shortSummary = computed(() => summarizeTaskList(allShortTasks.value))
+const longSummary = computed(() => summarizeTaskList(allLongTasks.value))
 
 const detailOverallSummary = computed(() => {
   const total = shortSummary.value.total + longSummary.value.total
@@ -603,82 +850,222 @@ async function refreshOwnerConflict() {
 
 function startEditPlan(planType: EventRemediationPlanType) {
   if (!detail.value || !detail.value.can_manage) return
-  editingPlanType.value = planType
-  planVersion.value = detail.value.version
-  planDraft.value = planType === 'short' ? detail.value.short_plan || '' : detail.value.long_plan || ''
-  planConflictMsg.value = ''
-  planConflictLatest.value = null
-  planLostPermission.value = false
+  const ed = planEditors[planType]
+  ed.open = true
+  ed.version = detail.value.version
+  ed.draft = planType === 'short' ? detail.value.short_plan || '' : detail.value.long_plan || ''
+  ed.conflictMsg = ''
+  ed.conflictLatest = null
+  ed.lostPermission = false
 }
 
-function cancelEditPlan() {
-  if (savingPlan.value) return
-  editingPlanType.value = null
-  planDraft.value = ''
-  planConflictMsg.value = ''
-  planConflictLatest.value = null
-  planLostPermission.value = false
+function cancelEditPlan(planType: EventRemediationPlanType) {
+  const ed = planEditors[planType]
+  if (ed.saving || savingBothPlans.value) return
+  resetPlanEditor(planType)
 }
 
-async function refreshPlanConflict() {
-  if (!editingPlanType.value || refreshingPlanConflict.value) return
-  refreshingPlanConflict.value = true
+async function refreshPlanConflict(planType: EventRemediationPlanType) {
+  const ed = planEditors[planType]
+  if (!ed.open || ed.refreshingConflict) return
+  ed.refreshingConflict = true
   try {
     const fresh = await loadDetail(true)
-    if (fresh && editingPlanType.value) {
-      planVersion.value = fresh.version
-      planConflictLatest.value =
-        editingPlanType.value === 'short' ? fresh.short_plan || '' : fresh.long_plan || ''
+    if (fresh && ed.open) {
+      ed.version = fresh.version
+      ed.conflictLatest = planType === 'short' ? fresh.short_plan || '' : fresh.long_plan || ''
       if (!fresh.can_manage) {
-        planLostPermission.value = true
-        planConflictMsg.value = '您已不再具备该事件方案的编辑权限，当前草稿已保留供复制，请取消关闭。'
+        ed.lostPermission = true
+        ed.conflictMsg = '您已不再具备该事件方案的编辑权限，当前草稿已保留供复制，请取消关闭。'
         return
       }
-      planLostPermission.value = false
+      ed.lostPermission = false
       store.toast('已拉取服务器最新版方案，当前输入草稿已保留', 'info')
     }
   } finally {
-    refreshingPlanConflict.value = false
+    ed.refreshingConflict = false
   }
 }
 
-async function savePlan() {
+async function savePlan(planType: EventRemediationPlanType) {
   const cur = detail.value
-  const planType = editingPlanType.value
-  if (!cur || !planType || savingPlan.value || refreshingPlanConflict.value) return
-  if (!cur.can_manage || planLostPermission.value) {
-    planLostPermission.value = true
-    planConflictMsg.value = '当前账号已无权保存该方案，请先复制所需草稿后取消。'
+  const ed = planEditors[planType]
+  if (!cur || !ed.open || ed.saving || ed.refreshingConflict || savingBothPlans.value) return
+  if (!cur.can_manage || ed.lostPermission) {
+    ed.lostPermission = true
+    ed.conflictMsg = '当前账号已无权保存该方案，请先复制所需草稿后取消。'
     return
   }
   const targetProjectId = props.project.id
   const targetEventId = cur.event.id
-  savingPlan.value = true
+  const otherType: EventRemediationPlanType = planType === 'short' ? 'long' : 'short'
+  const prevOtherServerVal = otherType === 'short' ? cur.short_plan || '' : cur.long_plan || ''
+  ed.saving = true
   try {
     const patch =
       planType === 'short'
-        ? { version: planVersion.value, short_plan: planDraft.value.trim() }
-        : { version: planVersion.value, long_plan: planDraft.value.trim() }
+        ? { version: ed.version, short_plan: ed.draft.trim() }
+        : { version: ed.version, long_plan: ed.draft.trim() }
     await api.updateEventRemediation(targetProjectId, targetEventId, patch)
     if (unmounted || props.project.id !== targetProjectId || props.selectedEventId !== targetEventId) return
-    editingPlanType.value = null
-    planDraft.value = ''
-    planConflictMsg.value = ''
-    planConflictLatest.value = null
+    resetPlanEditor(planType)
     store.toast(`${planType === 'short' ? '短期' : '长期'}解决方案已保存`, 'success')
     await refreshAfterMutation()
+    if (detail.value && planEditors[otherType].open && !planEditors[otherType].conflictMsg) {
+      const nextOtherServerVal =
+        otherType === 'short' ? detail.value.short_plan || '' : detail.value.long_plan || ''
+      if (nextOtherServerVal === prevOtherServerVal) {
+        planEditors[otherType].version = detail.value.version
+      }
+    }
   } catch (err) {
     if (unmounted || props.project.id !== targetProjectId || props.selectedEventId !== targetEventId) return
     if (err instanceof ApiError && err.status === 409) {
-      planConflictMsg.value =
+      ed.conflictMsg =
         err.message || '该方案已被其他人更新，当前草稿已保留。请核对最新版后重新提交。'
-      await refreshPlanConflict()
+      await refreshPlanConflict(planType)
     } else {
       store.notifyError(err, '保存解决方案失败')
     }
   } finally {
-    savingPlan.value = false
+    ed.saving = false
   }
+}
+
+async function saveBothPlans() {
+  const cur = detail.value
+  if (
+    !cur ||
+    !planEditors.short.open ||
+    !planEditors.long.open ||
+    savingBothPlans.value ||
+    planEditors.short.saving ||
+    planEditors.long.saving
+  ) {
+    return
+  }
+  if (!cur.can_manage || planEditors.short.lostPermission || planEditors.long.lostPermission) {
+    store.toast('当前账号无权保存整改方案', 'error')
+    return
+  }
+  const targetProjectId = props.project.id
+  const targetEventId = cur.event.id
+  const baseVersion = Math.max(planEditors.short.version, planEditors.long.version)
+  savingBothPlans.value = true
+  try {
+    await api.updateEventRemediation(targetProjectId, targetEventId, {
+      version: baseVersion,
+      short_plan: planEditors.short.draft.trim(),
+      long_plan: planEditors.long.draft.trim()
+    })
+    if (unmounted || props.project.id !== targetProjectId || props.selectedEventId !== targetEventId) return
+    resetPlanEditor('short')
+    resetPlanEditor('long')
+    store.toast('短期与长期解决方案已同步保存', 'success')
+    await refreshAfterMutation()
+  } catch (err) {
+    if (unmounted || props.project.id !== targetProjectId || props.selectedEventId !== targetEventId) return
+    if (err instanceof ApiError && err.status === 409) {
+      const msg =
+        err.message || '整改方案已被其他人更新，当前草稿已保留。请核对最新版后重新提交。'
+      planEditors.short.conflictMsg = msg
+      planEditors.long.conflictMsg = msg
+      await Promise.all([refreshPlanConflict('short'), refreshPlanConflict('long')])
+    } else {
+      store.notifyError(err, '保存解决方案失败')
+    }
+  } finally {
+    savingBothPlans.value = false
+  }
+}
+
+const eventAiMode = ref<'event' | 'remediation'>('event')
+const canWriteProjectNote = computed(() => canPublishNote(props.project, store))
+
+async function onSaveEventAsNote(doc: WritingGenerateResponse, done: () => void) {
+  const cur = detail.value
+  if (!cur || !props.selectedEventId) return
+  const parts = (doc.sections || [])
+    .filter((s) => !['', '—', '暂无可核实记录。', '暂无可核实记录'].includes((s.text || '').trim()))
+    .map((s) => `## ${s.label}\n${s.text.trim()}`)
+  const content = parts.join('\n\n').trim()
+  if (!content) {
+    store.toast('当前复盘结果暂无可核实内容', 'info')
+    return
+  }
+  const title = `【事件复盘】${cur.event.title}`.slice(0, 80)
+  const moved = await bringToProjectBoard(router, route.fullPath, {
+    scene: 'knowledge',
+    project_id: props.project.id,
+    title,
+    content: content.slice(0, 10000),
+    category: 'troubleshooting',
+    event_ids: [props.selectedEventId]
+  })
+  if (moved) {
+    done()
+  }
+}
+
+function onApplyRemediationDraft(doc: WritingGenerateResponse, done: () => void) {
+  const cur = detail.value
+  if (!cur?.can_manage || doc.scene !== 'remediation') return
+  // Only the two sections dedicated to measures can be copied into a plan.
+  const section = (key: 'results' | 'plans') => {
+    const text = doc.sections.find((s) => s.key === key)?.text.trim() || ''
+    return ['—', '暂无可核实记录。', '暂无可核实记录'].includes(text) ? '' : text
+  }
+  const shortText = section('results')
+  const longText = section('plans')
+  if (!shortText && !longText) {
+    store.toast('当前生成结果暂无可核实记录，未覆盖当前整改方案', 'info')
+    return
+  }
+
+  if (shortText.length > PLAN_MAX_LEN || longText.length > PLAN_MAX_LEN) {
+    store.toast(`未填入，已保留生成结果。请将短期和长期方案各缩减至 ${PLAN_MAX_LEN} 字以内再试。`, 'error')
+    return
+  }
+  const targets = [shortText && planEditors.short, longText && planEditors.long]
+  if (savingBothPlans.value || targets.some(ed => ed && (ed.saving || ed.refreshingConflict || ed.lostPermission || ed.conflictMsg))) {
+    store.toast('未填入，已保留生成结果。请先处理正在保存或有冲突的方案，并确认编辑权限。', 'info')
+    return
+  }
+
+  const existingShort = (
+    planEditors.short.open ? planEditors.short.draft : cur.short_plan || ''
+  ).trim()
+  const existingLong = (
+    planEditors.long.open ? planEditors.long.draft : cur.long_plan || ''
+  ).trim()
+
+  if ((shortText && existingShort) || (longText && existingLong)) {
+    const ok = window.confirm(
+      '当前短期或长期解决方案已有内容，是否使用生成方案覆盖编辑框内容？（仅填入编辑框，不会自动保存）'
+    )
+    if (!ok) return
+  }
+
+  if (shortText) {
+    planEditors.short.open = true
+    planEditors.short.version = cur.version
+    planEditors.short.draft = shortText
+    planEditors.short.conflictMsg = ''
+    planEditors.short.conflictLatest = null
+    planEditors.short.lostPermission = false
+  }
+  if (longText) {
+    planEditors.long.open = true
+    planEditors.long.version = cur.version
+    planEditors.long.draft = longText
+    planEditors.long.conflictMsg = ''
+    planEditors.long.conflictLatest = null
+    planEditors.long.lostPermission = false
+  }
+
+  done()
+  focusDraftField(`rem-plan-${props.selectedEventId}-${shortText ? 'short' : 'long'}`)
+  store.toast('已填入整改方案编辑框，请核对后点击「保存方案」', 'success')
 }
 
 // ==================== 6. 待办增改删与完成状态 ====================
@@ -990,10 +1377,40 @@ function refreshListAndProject(silent = false) {
 }
 
 watch(
+  remDateQuerySignature,
+  () => {
+    if (isCompletedDateFilterActive(remDateFilter.value) && filterMode.value === 'open_remediation') {
+      filterMode.value = 'all'
+    }
+    void loadRemDateHits(false)
+  },
+  { immediate: true }
+)
+
+watch(
+  () => route.query,
+  (q) => {
+    const parsedRem = parseDateFilterFromQuery(q as Record<string, unknown>, 'rem_')
+    if (isDateFilterActive(parsedRem) || isDateFilterActive(remDateFilter.value)) {
+      const curSer = JSON.stringify(serializeDateFilterToQuery(remDateFilter.value, 'rem_'))
+      const nextSer = JSON.stringify(serializeDateFilterToQuery(parsedRem, 'rem_'))
+      if (curSer !== nextSer) {
+        remDateFilter.value = parsedRem
+      }
+    }
+  }
+)
+
+watch(
   () => props.project.id,
   () => {
     ++listReqSeq
     ++detailReqSeq
+    cancelRemHitsRequest()
+    remHitEventCountMap.value = null
+    remHitTaskIdSet.value = null
+    remHitsError.value = ''
+    remDateFilter.value = parseDateFilterFromQuery(route.query as Record<string, unknown>, 'rem_')
     resetDetailEditors()
     recordModalsRef.value?.closeAll()
     listItems.value = []
@@ -1010,6 +1427,9 @@ watch(
     longTasksPager.resetPage()
     linkedProjectsPager.resetPage()
     void loadList(false)
+    if (isDateFilterActive(remDateFilter.value)) {
+      void loadRemDateHits(false)
+    }
     if (props.selectedEventId) {
       void loadDetail(false)
     }
@@ -1044,9 +1464,12 @@ onMounted(() => {
   offSync = store.onLiveSync((ev) => {
     if (ev.kind !== 'event') return
     void loadList(true)
+    if (isDateFilterActive(remDateFilter.value)) {
+      void loadRemDateHits(true)
+    }
     if (
       props.selectedEventId &&
-      !editingPlanType.value &&
+      !hasAnyOpenPlanEditor.value &&
       !editingOwner.value &&
       !taskModal.open
     ) {
@@ -1057,6 +1480,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   unmounted = true
+  cancelRemHitsRequest()
   ++listReqSeq
   ++detailReqSeq
   if (offSync) offSync()
@@ -1367,7 +1791,87 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </details>
+
+          <!-- 统一 AI 辅助入口：支持「事件复盘」与「整改方案」切换 -->
+          <div v-if="selectedEventId && selectedEventId > 0" class="mt-3 rem-ai-unified">
+            <div class="rem-ai-mode-bar" role="tablist" aria-label="事件 AI 辅助模式">
+              <button
+                type="button"
+                role="tab"
+                class="pill-btn"
+                :class="{ active: eventAiMode === 'event' }"
+                :aria-selected="eventAiMode === 'event'"
+                @click="eventAiMode = 'event'"
+              >
+                事件复盘
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="pill-btn"
+                :class="{ active: eventAiMode === 'remediation' }"
+                :aria-selected="eventAiMode === 'remediation'"
+                @click="eventAiMode = 'remediation'"
+              >
+                整改方案
+              </button>
+            </div>
+            <AiWritingPanel
+              v-if="eventAiMode === 'event'"
+              key="ai-event"
+              scene="event"
+              :project-id="project.id"
+              :event-id="selectedEventId"
+              compact
+              :default-open="false"
+              title="AI 梳理事件复盘"
+              generate-label="AI 生成复盘"
+              regenerate-label="重新生成"
+              :apply-label="canWriteProjectNote ? '转为项目经验' : ''"
+              @apply="onSaveEventAsNote"
+            />
+            <AiWritingPanel
+              v-else
+              key="ai-remediation"
+              scene="remediation"
+              :project-id="project.id"
+              :event-id="selectedEventId"
+              compact
+              :default-open="false"
+              title="AI 拟定整改方案"
+              generate-label="AI 生成方案"
+              regenerate-label="重新生成"
+              :apply-label="detail.can_manage ? '填入整改方案编辑框' : ''"
+              @apply="onApplyRemediationDraft"
+            />
+          </div>
         </section>
+
+        <!-- 整改待办日期筛选（详情视图，独立于故障发生时间） -->
+        <UnifiedDateFilterBar
+          v-model="remDateFilter"
+          label="整改待办日期"
+          compact
+          @change="onRemDateFilterChange"
+        />
+
+        <div
+          v-if="isRemDateActive && remHitsError"
+          class="rem-conflict-box rem-error-box"
+          role="alert"
+        >
+          <div class="rem-conflict-top">
+            <span>{{ remHitsError }}</span>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="remHitsLoading"
+              @click="loadRemDateHits(false)"
+            >
+              {{ remHitsLoading ? '重试中…' : '重试' }}
+            </button>
+          </div>
+        </div>
 
         <!-- 短期解决方案 & 长期解决方案 -->
         <section
@@ -1412,11 +1916,14 @@ onBeforeUnmount(() => {
                   · 逾期 {{ planSec.stat.overdue }}
                 </template>
               </span>
+              <span v-if="isRemDateActive" class="tag tag-processing t-num">
+                筛选命中 {{ planSec.tasks.length }} 条
+              </span>
             </div>
 
             <div v-if="detail.can_manage" class="flex items-center gap-2 flex-wrap">
               <button
-                v-if="editingPlanType !== planSec.type"
+                v-if="!planEditors[planSec.type].open"
                 type="button"
                 class="btn btn-sm"
                 @click="startEditPlan(planSec.type)"
@@ -1435,28 +1942,29 @@ onBeforeUnmount(() => {
 
           <div class="rem-plan-bd">
             <!-- 方案说明内联编辑 / 只读展示 -->
-            <div v-if="editingPlanType === planSec.type" class="rem-plan-editor">
-              <div v-if="planConflictMsg" class="rem-conflict-box">
+            <div v-if="planEditors[planSec.type].open" class="rem-plan-editor">
+              <div v-if="planEditors[planSec.type].conflictMsg" class="rem-conflict-box">
                 <div class="rem-conflict-top">
-                  <span>⚠ {{ planConflictMsg }}</span>
+                  <span>⚠ {{ planEditors[planSec.type].conflictMsg }}</span>
                   <button
                     type="button"
                     class="btn btn-sm"
-                    :disabled="refreshingPlanConflict"
-                    @click="refreshPlanConflict"
+                    :disabled="planEditors[planSec.type].refreshingConflict"
+                    @click="refreshPlanConflict(planSec.type)"
                   >
-                    {{ refreshingPlanConflict ? '刷新中…' : '刷新最新版核对' }}
+                    {{ planEditors[planSec.type].refreshingConflict ? '刷新中…' : '刷新最新版核对' }}
                   </button>
                 </div>
-                <div v-if="planConflictLatest !== null" class="rem-conflict-latest">
+                <div v-if="planEditors[planSec.type].conflictLatest !== null" class="rem-conflict-latest">
                   <div class="t-xs t-3">服务器最新版（当前草稿已保留）：</div>
-                  <div class="t-xs rem-pre">{{ planConflictLatest || '（空）' }}</div>
+                  <div class="t-xs rem-pre">{{ planEditors[planSec.type].conflictLatest || '（空）' }}</div>
                 </div>
               </div>
 
               <textarea
-                v-model="planDraft"
-                maxlength="4000"
+                :id="`rem-plan-${selectedEventId}-${planSec.type}`"
+                v-model="planEditors[planSec.type].draft"
+                :maxlength="PLAN_MAX_LEN"
                 class="textarea"
                 rows="3"
                 :placeholder="
@@ -1470,23 +1978,43 @@ onBeforeUnmount(() => {
                   保存后同步至所有收录该事件的关联项目
                 </span>
                 <button
+                  v-if="planEditors.short.open && planEditors.long.open"
                   type="button"
                   class="btn btn-sm"
-                  :disabled="savingPlan"
-                  @click="cancelEditPlan"
+                  :disabled="
+                    savingBothPlans ||
+                    planEditors.short.saving ||
+                    planEditors.long.saving ||
+                    !detail.can_manage
+                  "
+                  @click="saveBothPlans"
+                >
+                  {{ savingBothPlans ? '同步保存中…' : '同时保存短/长期方案' }}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  :disabled="planEditors[planSec.type].saving || savingBothPlans"
+                  @click="cancelEditPlan(planSec.type)"
                 >
                   取消
                 </button>
                 <button
                   type="button"
                   class="btn btn-sm btn-primary"
-                  :disabled="savingPlan || refreshingPlanConflict || planLostPermission || !detail.can_manage"
-                  @click="savePlan"
+                  :disabled="
+                    planEditors[planSec.type].saving ||
+                    savingBothPlans ||
+                    planEditors[planSec.type].refreshingConflict ||
+                    planEditors[planSec.type].lostPermission ||
+                    !detail.can_manage
+                  "
+                  @click="savePlan(planSec.type)"
                 >
                   {{
-                    savingPlan
+                    planEditors[planSec.type].saving
                       ? '保存中…'
-                      : planConflictMsg
+                      : planEditors[planSec.type].conflictMsg
                         ? '基于最新版重新保存'
                         : '保存方案'
                   }}
@@ -1504,15 +2032,15 @@ onBeforeUnmount(() => {
 
             <!-- 方案待办表格 -->
             <div class="table-wrap">
-              <table class="table rem-task-table">
+              <ResponsiveTable :stack-below="710" class="rem-task-table">
                 <thead>
                   <tr>
-                    <th class="col-title">整改待办</th>
+                    <th data-full class="col-title">整改待办</th>
                     <th class="col-assignee">跟进人</th>
                     <th class="col-prio">优先级</th>
                     <th class="col-due">计划截止</th>
                     <th class="col-status">状态</th>
-                    <th class="col-ops">操作</th>
+                    <th data-full class="col-ops">操作</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1524,10 +2052,8 @@ onBeforeUnmount(() => {
                       <div class="rem-task-title" :class="{ done: task.done }">
                         {{ task.title }}
                       </div>
-                      <div v-if="task.jira_key || task.sync_state !== 'unlinked'" class="t-xs t-2">
-                        Jira · {{ task.jira_key || syncStateMeta(task).label }}
-                        <span v-if="task.jira_status"> · {{ task.jira_status }}</span>
-                        <span v-if="task.sync_error"> · {{ task.sync_error }}</span>
+                      <div v-if="task.jira_key || task.sync_state !== 'unlinked'" class="mt-1">
+                        <JiraStatus :item="task" />
                       </div>
                       <div v-if="task.block_reason" class="rem-task-block">
                         阻塞：{{ task.block_reason }}
@@ -1605,10 +2131,21 @@ onBeforeUnmount(() => {
                   </tr>
 
                   <tr v-if="planSec.tasks.length === 0">
-                    <td colspan="6" class="t-3 text-center">该方案下暂无整改待办</td>
+                    <td colspan="6" class="t-3 text-center">
+                      <template v-if="isRemDateActive && remHitsLoading">
+                        正在按整改待办日期筛选…
+                      </template>
+                      <template v-else-if="isRemDateActive">
+                        当前整改待办日期筛选下暂无匹配待办
+                        <button type="button" class="link-action ml-1" @click="resetRemDateFilter">
+                          重置日期筛选
+                        </button>
+                      </template>
+                      <template v-else>该方案下暂无整改待办</template>
+                    </td>
                   </tr>
                 </tbody>
-              </table>
+              </ResponsiveTable>
             </div>
 
             <div v-if="planSec.pager.totalPages.value > 1" class="rem-pager-wrap">
@@ -1770,7 +2307,36 @@ onBeforeUnmount(() => {
           <span v-if="dateRangeInvalid" class="t-xs t-error">开始日期不能晚于结束日期</span>
         </div>
 
-        <div v-if="listLoading && listItems.length === 0" class="rem-empty-pad">
+        <!-- 统一整改待办日期筛选（与上方高级筛选中的事件发生日期完全独立） -->
+        <div class="rem-task-date-bar-wrap">
+          <UnifiedDateFilterBar
+            v-model="remDateFilter"
+            label="整改待办日期"
+            compact
+            @change="onRemDateFilterChange"
+          />
+        </div>
+
+        <div
+          v-if="isRemDateActive && remHitsError"
+          class="rem-list-error-bar"
+          role="alert"
+        >
+          <span>{{ remHitsError }}</span>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="remHitsLoading"
+            @click="loadRemDateHits(false)"
+          >
+            {{ remHitsLoading ? '重试中…' : '重试' }}
+          </button>
+        </div>
+
+        <div
+          v-if="(listLoading && listItems.length === 0) || (isRemDateActive && remHitsLoading && !remHitEventCountMap)"
+          class="rem-empty-pad"
+        >
           <div class="skeleton" style="width: 45%; margin-bottom: 10px" />
           <div class="skeleton" style="width: 85%; margin-bottom: 10px" />
           <div class="skeleton" style="width: 72%" />
@@ -1783,18 +2349,34 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
+        <div
+          v-else-if="isRemDateActive && remHitsError && !remHitEventCountMap"
+          class="empty"
+          style="padding: 32px"
+        >
+          <p class="t-error">{{ remHitsError }}</p>
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            :disabled="remHitsLoading"
+            @click="loadRemDateHits(false)"
+          >
+            {{ remHitsLoading ? '重试中…' : '重试加载' }}
+          </button>
+        </div>
+
         <template v-else>
           <div class="table-wrap">
-            <table class="table rem-list-table">
+            <ResponsiveTable :stack-below="910" class="rem-list-table">
               <thead>
                 <tr>
                   <th class="col-time">发生时间</th>
                   <th class="col-lv">级别 / 来源</th>
                   <th class="col-key">Jira Key & 共享范围</th>
-                  <th class="col-ev">事件信息</th>
+                  <th data-full class="col-ev">事件信息</th>
                   <th class="col-prog">整改进度</th>
                   <th class="col-owner">负责人 / 记录人</th>
-                  <th class="col-act">操作</th>
+                  <th data-full class="col-act">操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -1869,6 +2451,13 @@ onBeforeUnmount(() => {
                         >
                           {{ remediationStatusBadge(item.total, item.done, item.overdue).label }}
                         </span>
+                        <span
+                          v-if="isRemDateActive && (remHitEventCountMap?.get(item.id) ?? 0) > 0"
+                          class="tag tag-processing t-num"
+                          :title="`当前整改待办日期筛选命中 ${remHitEventCountMap?.get(item.id) ?? 0} 条待办`"
+                        >
+                          命中整改 {{ remHitEventCountMap?.get(item.id) ?? 0 }}
+                        </span>
                         <span class="t-xs t-3 t-num">
                           {{ item.total > 0 ? `${Math.round((item.done / item.total) * 100)}%` : '0%' }}
                         </span>
@@ -1931,7 +2520,7 @@ onBeforeUnmount(() => {
                   </td>
                 </tr>
               </tbody>
-            </table>
+            </ResponsiveTable>
           </div>
 
           <div v-if="listPager.totalPages.value > 1" class="rem-pager-wrap rem-list-pager">
@@ -2280,7 +2869,7 @@ onBeforeUnmount(() => {
   height: 6px;
   width: 100%;
   border-radius: var(--radius-full);
-  background: var(--border-2);
+  background: var(--fill-muted);
   overflow: hidden;
 }
 
@@ -2749,6 +3338,31 @@ onBeforeUnmount(() => {
   border-bottom: 1px solid var(--border-2);
 }
 
+.rem-task-date-bar-wrap {
+  padding: var(--sp-2) var(--sp-4);
+  border-bottom: 1px solid var(--border-2);
+  background: var(--bg-card);
+}
+
+.rem-list-error-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-4);
+  background: var(--error-bg);
+  border-bottom: 1px solid var(--error-border);
+  color: var(--error-text);
+  font-size: var(--fs-xs);
+}
+
+.rem-error-box {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+  color: var(--error-text);
+}
+
 .rem-date-range {
   display: inline-flex;
   align-items: center;
@@ -2783,6 +3397,16 @@ onBeforeUnmount(() => {
   gap: var(--sp-2);
 }
 
+.rem-ai-unified {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.rem-ai-mode-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
 .ml-1 {
   margin-left: 4px;
 }

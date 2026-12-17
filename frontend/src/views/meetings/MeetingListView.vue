@@ -643,32 +643,32 @@ async function handleRestoreMeeting(m: Meeting) {
                 :class="{ 'meeting-row': !showVoided, 'voided-row': showVoided }"
                 @click="!showVoided && goDetail(m.id)"
               >
-                <td>
+                <td class="meeting-name">
                   <div class="mt-title">{{ m.title }}</div>
                   <div class="t-xs t-3 mt-1">
                     参会 <span class="t-num">{{ (m.attendees || []).length }}</span> 人
                   </div>
                 </td>
-                <td>
+                <td class="meeting-kind">
                   <span class="tag tag-default">{{ meetingKindLabel(m.kind) }}</span>
                 </td>
-                <td class="t-num t-sm" style="white-space: nowrap">
+                <td class="t-num t-sm meeting-period" data-label="时间范围">
                   {{ m.start_date }} ~ {{ m.end_date }}
                 </td>
-                <td>
+                <td class="meeting-stage">
                   <span class="tag" :class="meetingStatusTagClass(m.status)">
                     {{ meetingStatusLabel(m.status) }}
                   </span>
                 </td>
-                <td class="t-num t-sm t-2" style="white-space: nowrap">
+                <td class="t-num t-sm t-2 meeting-time" :data-label="showVoided ? '作废时间' : '会议时间'">
                   {{ showVoided ? formatDateTime(m.voided_at) : formatScheduled(m.scheduled_at) }}
                 </td>
-                <td class="t-2">
+                <td class="t-2 meeting-place" data-label="地点">
                   <span class="ellipsis place-ellipsis" :title="m.place || ''">
                     {{ m.place || '—' }}
                   </span>
                 </td>
-                <td class="t-2">{{ store.personName(m.host) }}</td>
+                <td class="t-2 meeting-host" data-label="主持人">{{ store.personName(m.host) }}</td>
                 <td class="col-op" @click.stop>
                   <div class="op-links">
                   <template v-if="showVoided">
@@ -957,6 +957,72 @@ async function handleRestoreMeeting(m: Meeting) {
 }
 .op-links .link {
   margin-right: 0;
+}
+.op-links .link-btn {
+  padding: 0;
+  background: none;
+  border: 0;
+  font: inherit;
+  cursor: pointer;
+}
+.op-links .link-btn:hover { text-decoration: underline; }
+.meeting-period, .meeting-time { white-space: nowrap; }
+@container (max-width: 1050px) {
+  .meeting-list-table, .meeting-list-table tbody { display: block; }
+  .meeting-list-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+  }
+  .meeting-list-table tbody tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-areas:
+      "title kind stage"
+      "period time time"
+      "host place place"
+      "actions actions actions";
+    align-items: center;
+    gap: var(--sp-2) var(--sp-3);
+    padding: var(--sp-3) var(--sp-4);
+    border-bottom: 1px solid var(--border);
+  }
+  .meeting-list-table tbody tr td,
+  .meeting-list-table tbody tr td:first-child,
+  .meeting-list-table tbody tr td:last-child {
+    padding: 0;
+    border: 0;
+    min-width: 0;
+    font-size: var(--fs-sm);
+    overflow-wrap: anywhere;
+  }
+  .meeting-list-table [data-label]::before {
+    content: attr(data-label);
+    color: var(--text-3);
+    margin-right: var(--sp-2);
+  }
+  .meeting-name { grid-area: title; }
+  .mt-title { font-size: var(--fs-body); font-weight: 600; }
+  .meeting-kind { grid-area: kind; }
+  .meeting-stage { grid-area: stage; }
+  .meeting-period { grid-area: period; }
+  .meeting-time { grid-area: time; }
+  .meeting-place { grid-area: place; }
+  .meeting-host { grid-area: host; }
+  .meeting-list-table .col-op { grid-area: actions; white-space: normal; }
+  .op-links { flex-wrap: wrap; gap: var(--sp-2) var(--sp-4); }
+}
+@container (max-width: 570px) {
+  .meeting-list-table tbody tr {
+    grid-template-areas:
+      "title kind stage"
+      "period period period"
+      "time time time"
+      "host place place"
+      "actions actions actions";
+  }
 }
 .table-footer {
   padding: var(--sp-2) var(--sp-4);

@@ -1,11 +1,25 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
+import ResponsiveTable from '@/components/ResponsiveTable.vue'
+import AppModal from '@/components/AppModal.vue'
+import AiSummaryTrigger from '@/components/AiSummaryTrigger.vue'
 import MeetingEventList from './MeetingEventList.vue'
+import MeetingConclusionTasksBar from './MeetingConclusionTasksBar.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import ProgressBar from '@/components/ProgressBar.vue'
 import { api, ApiError } from '@/api/client'
-import type { Meeting, MeetingProject, MeetingReviewItem, Todo } from '@/api/types'
+import type {
+  Meeting,
+  MeetingConclusionTask,
+  MeetingProject,
+  MeetingReport,
+  MeetingReviewItem,
+  ProjectSummary,
+  Todo,
+  WorkItemKind,
+  WritingGenerateResponse
+} from '@/api/types'
 import { useClientPagination, useKeyedPagination } from '@/composables/useClientPagination'
 import {
   buildMeetingPath,
@@ -186,11 +200,39 @@ function toggleProjectExpand(projectId: number) {
 // Previous meeting carryover review (上期遗留回顾)
 const hasPreviousMeeting = computed(() => Boolean(props.meeting.review?.meeting_id))
 const reviewItems = computed<MeetingReviewItem[]>(() => props.meeting.review?.items || [])
-const reviewExpanded = ref(Boolean(returnQuery.review))
+const conclusionReviewTasks = computed<MeetingConclusionTask[]>(
+  () => props.meeting.review?.conclusion_tasks || []
+)
+const reviewMode = ref<'conclusions' | 'todos'>(
+  conclusionReviewTasks.value.length > 0 ? 'conclusions' : 'todos'
+)
+const reviewExpanded = ref(
+  Boolean(returnQuery.review) || conclusionReviewTasks.value.length > 0
+)
 const savedReview = returnQuery.review
 const reviewFilter = ref<'all' | 'open' | 'overdue' | 'done'>(
   savedReview === 'open' || savedReview === 'overdue' || savedReview === 'done' ? savedReview : 'all'
 )
+
+watch(
+  () => conclusionReviewTasks.value.length,
+  (len, prevLen) => {
+    if (len > 0 && !prevLen) {
+      reviewMode.value = 'conclusions'
+      reviewExpanded.value = true
+    } else if (len === 0) {
+      reviewMode.value = 'todos'
+    }
+  }
+)
+
+function isConclusionTaskDone(task: MeetingConclusionTask): boolean {
+  return task.status === 'done' || Boolean(task.done)
+}
+
+function isConclusionTaskOverdue(task: MeetingConclusionTask): boolean {
+  return !isConclusionTaskDone(task) && task.status !== 'deleted' && Boolean(task.overdue)
+}
 
 const filteredReviewItems = computed(() => {
   const items = reviewItems.value
@@ -204,26 +246,44 @@ const filteredReviewItems = computed(() => {
   return items
 })
 
-const reviewPager = useClientPagination(filteredReviewItems, restoredPageSize(returnQuery.rs, [8, 15, 30]))
-reviewPager.page.value = parsePositiveIntQuery(returnQuery.rp) || 1
+const filteredConclusionTasks = computed(() => {
+  const list = conclusionReviewTasks.value
+  if (reviewFilter.value === 'done') return list.filter(isConclusionTaskDone)
+  if (reviewFilter.value === 'open') return list.filter((it) => !isConclusionTaskDone(it))
+  if (reviewFilter.value === 'overdue') return list.filter(isConclusionTaskOverdue)
+  return list
+})
 
-watch(reviewFilter, () => {
+const reviewPager = useClientPagination(filteredReviewItems, restoredPageSize(returnQuery.rs, [8, 15, 30]))
+const conclusionReviewPager = useClientPagination(
+  filteredConclusionTasks,
+  restoredPageSize(returnQuery.rs, [8, 15, 30])
+)
+reviewPager.page.value = parsePositiveIntQuery(returnQuery.rp) || 1
+conclusionReviewPager.page.value = parsePositiveIntQuery(returnQuery.rp) || 1
+
+watch([reviewFilter, reviewMode], () => {
   reviewPager.resetPage()
+  conclusionReviewPager.resetPage()
 })
 
 watch(
   () => props.meeting.id,
   () => {
+    ++summaryImportReqSeq
+    summaryImportOpen.value = false
+    summaryImportLoading.value = false
     blockedPager.resetPage()
     overduePager.resetPage()
     projectSearch.value = ''
     projectPager.page.value = props.initialPage && props.initialPage > 0 ? props.initialPage : 1
     projectTodoPager.reset()
     reviewFilter.value = 'all'
+    reviewMode.value = conclusionReviewTasks.value.length > 0 ? 'conclusions' : 'todos'
     reviewPager.resetPage()
+    conclusionReviewPager.resetPage()
     for (const k of Object.keys(expandedProjects)) delete expandedProjects[Number(k)]
-    for (const k of Object.keys(dirtyMap)) delete dirtyMap[Number(k)]
-    for (const k of Object.keys(conflictMap)) delete conflictMap[Number(k)]
+    clearDraftState()
     preservedConclusionDrafts.value = []
   }
 )
@@ -241,23 +301,295 @@ function reviewStatusBadge(item: MeetingReviewItem): { cls: string; label: strin
   return { cls: 'tag-warning', label: '仍未开始' }
 }
 
-// Quick conclusion inputs (with report_version optimistic locking)
-const conclusionDrafts = reactive<Record<number, string>>({})
-const conclusionBaseTexts = reactive<Record<number, string>>({})
+function conclusionKindLabel(kind: WorkItemKind | string | undefined): string {
+  if (kind === 'short_remediation') return '短期整改'
+  if (kind === 'long_remediation') return '长期整改'
+  return '普通待办'
+}
+
+function conclusionKindTagClass(kind: WorkItemKind | string | undefined): string {
+  if (kind === 'short_remediation') return 'tag-warning'
+  if (kind === 'long_remediation') return 'tag-processing'
+  return 'tag-default'
+}
+
+function conclusionStatusBadge(task: MeetingConclusionTask): { cls: string; label: string } {
+  if (isConclusionTaskDone(task)) return { cls: 'tag-success', label: '已完成' }
+  if (task.status === 'deleted') return { cls: 'tag-default', label: '已删除' }
+  if (task.overdue) return { cls: 'tag-error', label: '已逾期' }
+  if (task.status === 'doing') return { cls: 'tag-processing', label: '进行中' }
+  return { cls: 'tag-default', label: '未开始' }
+}
+
+function formatConclusionExecution(task: MeetingConclusionTask): string {
+  if (task.execution_summary) return task.execution_summary
+  if (task.status === 'deleted') return '已删除'
+  if (isConclusionTaskDone(task)) return '已完成'
+
+  let base = ''
+  if (task.overdue) {
+    const ov =
+      typeof task.overdue_days === 'number'
+        ? Math.abs(task.overdue_days)
+        : typeof task.remaining_days === 'number'
+          ? Math.abs(task.remaining_days)
+          : null
+    base = ov !== null && ov > 0 ? `逾期 ${ov} 天` : '已逾期'
+  } else if (typeof task.remaining_days === 'number') {
+    if (task.remaining_days === 0) base = '今日到期'
+    else if (task.remaining_days > 0) base = `剩余 ${task.remaining_days} 天`
+    else base = `逾期 ${Math.abs(task.remaining_days)} 天`
+  } else if (typeof task.days_left === 'number') {
+    if (task.days_left === 0) base = '今日到期'
+    else if (task.days_left > 0) base = `剩余 ${task.days_left} 天`
+    else base = `逾期 ${Math.abs(task.days_left)} 天`
+  } else if (task.end_date || task.due_date) {
+    base = `截止 ${shortDate(task.end_date || task.due_date)}`
+  } else {
+    base = task.status === 'doing' ? '进行中' : '待跟进'
+  }
+
+  if (task.block_reason) return `${base} · 阻塞：${task.block_reason}`
+  return base
+}
+
+function conclusionTaskLocationFor(task: MeetingConclusionTask) {
+  const loc = projectDetailLocationFor(task.project_id)
+  if (task.item_kind !== 'todo' && task.event_id) {
+    return {
+      ...loc,
+      query: { ...loc.query, tab: 'events', event: String(task.event_id) }
+    }
+  }
+  return loc
+}
+
+async function reloadLatestMeeting() {
+  try {
+    const latest = await api.getMeeting(props.meeting.id)
+    emit('meeting-updated', latest)
+  } catch {
+    // ignore transient reload failure
+  }
+}
+
+const REPORT_TEXT_MAX_LEN = 5000
+
+interface ProjectReportDraft {
+  progress: string
+  risk: string
+  plans: string
+  conclusion: string
+}
+
+interface ProjectReportConflict {
+  serverReport: MeetingReport
+  serverVersion: number
+  meetingVersion: number
+  message: string
+}
+
+// Per-project report & conclusion drafts (with report_version optimistic locking)
+const reportDrafts = reactive<Record<number, ProjectReportDraft>>({})
+const reportBaseSnapshots = reactive<Record<number, ProjectReportDraft>>({})
 const conclusionBasePeriods = reactive<Record<number, string>>({})
 const conclusionBaseMeetingIds = reactive<Record<number, number>>({})
 const conclusionBaseVersions = reactive<Record<number, number>>({})
 const meetingBaseVersions = reactive<Record<number, number>>({})
 const dirtyMap = reactive<Record<number, boolean>>({})
-const conflictMap = reactive<
-  Record<number, { serverConclusion: string; serverVersion: number; meetingVersion: number; message: string } | undefined>
->({})
+const conflictMap = reactive<Record<number, ProjectReportConflict | undefined>>({})
+const lastSubmittedMap = reactive<Record<number, boolean | undefined>>({})
 const savingConclusionId = ref<number | null>(null)
+
+function snapshotFromProject(p: MeetingProject | null | undefined): ProjectReportDraft {
+  return {
+    progress: p?.report?.progress || '',
+    risk: p?.report?.risk || '',
+    plans: p?.report?.plans || '',
+    conclusion: p?.report?.conclusion || ''
+  }
+}
+
+function ensureProjectDraft(p: MeetingProject): ProjectReportDraft {
+  if (!reportDrafts[p.id]) {
+    const snap = snapshotFromProject(p)
+    reportDrafts[p.id] = { ...snap }
+    reportBaseSnapshots[p.id] = { ...snap }
+  }
+  return reportDrafts[p.id]!
+}
+
+function markProjectDirty(projectId: number) {
+  dirtyMap[projectId] = true
+}
+
+// Active / selected agenda project for full report editing & AI draft preview
+const activeProjectId = ref<number | null>(
+  parsePositiveIntQuery(returnQuery.p) || props.meeting.current_project_id || null
+)
+
+watch(
+  [projects, () => props.meeting.current_project_id],
+  ([list, presentingId]) => {
+    if (!list.length) {
+      activeProjectId.value = null
+      return
+    }
+    if (activeProjectId.value && list.some((p) => p.id === activeProjectId.value)) {
+      return
+    }
+    if (presentingId && list.some((p) => p.id === presentingId)) {
+      activeProjectId.value = presentingId
+      return
+    }
+    activeProjectId.value = rankedProjects.value[0]?.id ?? list[0]?.id ?? null
+  },
+  { immediate: true }
+)
+
+const activeProject = computed<MeetingProject | null>(() => {
+  if (!projects.value.length) return null
+  return (
+    projects.value.find((p) => p.id === activeProjectId.value) ||
+    rankedProjects.value[0] ||
+    projects.value[0] ||
+    null
+  )
+})
+
+const activeReportDraft = computed<ProjectReportDraft | null>(() =>
+  activeProject.value ? ensureProjectDraft(activeProject.value) : null
+)
+
+const canEditCurrentReport = computed(() =>
+  Boolean(activeProject.value && canSaveConclusion(activeProject.value))
+)
+
+function selectActiveProject(nextPid: number, selectEl?: HTMLSelectElement) {
+  const cur = activeProject.value
+  if (!nextPid || nextPid === cur?.id) return
+  if (cur && dirtyMap[cur.id] && canSaveConclusion(cur)) {
+    const ok = window.confirm(
+      `「${cur.name}」有未保存的汇报或结论修改（切换后未保存草稿仍保留在本页，但尚未提交服务端），确认切换到其他项目吗？`
+    )
+    if (!ok) {
+      if (selectEl) selectEl.value = String(cur.id)
+      return
+    }
+  }
+  ++summaryImportReqSeq
+  summaryImportOpen.value = false
+  summaryImportLoading.value = false
+  activeProjectId.value = nextPid
+}
+
+function onApplyConclusionSummary(doc: WritingGenerateResponse, done: () => void) {
+  const draft = activeReportDraft.value
+  if (!draft || !canEditCurrentReport.value || isEnded.value) return
+  const parts: string[] = []
+  const plans = doc.sections?.find((s) => s.key === 'plans')?.text?.trim()
+  if (plans && !['—', '暂无可核实记录。', '暂无可核实记录'].includes(plans)) {
+    parts.push(plans)
+  } else if (doc.brief?.trim()) {
+    parts.push(doc.brief.trim())
+  }
+  const text = parts.join('\n').trim()
+  if (!text) {
+    store.toast('当前暂无可填入的结论内容', 'info')
+    return
+  }
+  const existing = (draft.conclusion || '').trim()
+  if (existing && !window.confirm('是否将提炼结果追加到当前会议结论？')) return
+  draft.conclusion = existing ? `${existing}\n${text}` : text
+  done()
+  store.toast('已填入会议结论，核对后请保存', 'success')
+}
+
+function onActiveProjectDropdown(event: Event) {
+  const el = event.target as HTMLSelectElement
+  const nextPid = Number(el.value)
+  selectActiveProject(nextPid, el)
+}
+
+// Import / copy from pre-meeting ProjectSummary (/api/projects/{id}/summaries)
+const summaryImportOpen = ref(false)
+const summaryImportLoading = ref(false)
+const summaryImportError = ref('')
+const projectSummaries = ref<ProjectSummary[]>([])
+const summaryImportPager = useClientPagination(projectSummaries, 6)
+let summaryImportReqSeq = 0
+let isUnmounted = false
+
+onBeforeUnmount(() => {
+  isUnmounted = true
+  ++summaryImportReqSeq
+})
+
+function isSummaryOverlappingMeeting(s: ProjectSummary): boolean {
+  return Boolean(
+    s.start_date <= props.meeting.end_date && s.end_date >= props.meeting.start_date
+  )
+}
+
+async function openSummaryImportModal(targetProj?: MeetingProject | null) {
+  const proj = targetProj || activeProject.value
+  if (!proj || !canSaveConclusion(proj) || isEnded.value) return
+  if (activeProject.value?.id !== proj.id) {
+    activeProjectId.value = proj.id
+  }
+  summaryImportOpen.value = true
+  summaryImportError.value = ''
+  projectSummaries.value = []
+  summaryImportPager.resetPage()
+  const seq = ++summaryImportReqSeq
+  const targetPid = proj.id
+  summaryImportLoading.value = true
+  try {
+    const list = await api.listProjectSummaries(targetPid)
+    if (isUnmounted || seq !== summaryImportReqSeq || activeProject.value?.id !== targetPid) {
+      return
+    }
+    projectSummaries.value = Array.isArray(list) ? list : []
+  } catch (err) {
+    if (isUnmounted || seq !== summaryImportReqSeq) return
+    summaryImportError.value =
+      err instanceof Error && err.message ? err.message : '加载项目周期总结失败'
+    store.notifyError(err, '加载项目周期总结失败')
+  } finally {
+    if (seq === summaryImportReqSeq) {
+      summaryImportLoading.value = false
+    }
+  }
+}
+
+function applyProjectSummaryToActiveReport(s: ProjectSummary) {
+  const proj = activeProject.value
+  if (!proj || !canSaveConclusion(proj) || isEnded.value) return
+  const draft = ensureProjectDraft(proj)
+  const hasExisting = Boolean(
+    draft.progress.trim() || draft.risk.trim() || draft.plans.trim()
+  )
+  if (hasExisting) {
+    const ok = window.confirm(
+      '当前汇报编辑框已有内容，是否用所选项目总结覆盖进展、风险与后续计划？'
+    )
+    if (!ok) return
+  }
+  draft.progress = s.progress || ''
+  draft.risk = s.risk || ''
+  draft.plans = s.plans || ''
+  markProjectDirty(proj.id)
+  summaryImportOpen.value = false
+  store.toast(`已将项目周期总结复制至「${proj.name}」汇报编辑框，请核对后保存`, 'success')
+}
 
 interface PreservedConclusionDraft {
   projectId: number
   projectName: string
-  text: string
+  progress: string
+  risk: string
+  plans: string
+  conclusion: string
 }
 const preservedConclusionDrafts = ref<PreservedConclusionDraft[]>([])
 
@@ -267,10 +599,14 @@ function captureUnsavedConclusionDrafts() {
     if (!dirty) continue
     const pid = Number(pidStr)
     const proj = projects.value.find((p) => p.id === pid)
+    const draft = reportDrafts[pid]
     list.push({
       projectId: pid,
       projectName: proj?.name || `项目 #${pid}`,
-      text: conclusionDrafts[pid] ?? ''
+      progress: draft?.progress ?? '',
+      risk: draft?.risk ?? '',
+      plans: draft?.plans ?? '',
+      conclusion: draft?.conclusion ?? ''
     })
   }
   if (list.length > 0) {
@@ -292,7 +628,7 @@ function preserveDraftsBeforeMeetingUpdate(nextMeeting: Meeting) {
     })
     if (hadDirty) {
       captureUnsavedConclusionDrafts()
-      store.toast('会议已结束，您的未保存结论草稿已保留在顶部备份区供复制', 'info', 4200)
+      store.toast('会议已结束，您的未保存汇报与结论草稿已保留在顶部备份区供复制', 'info', 4200)
     }
   }
 }
@@ -304,16 +640,18 @@ function meetingPeriodKey(m: Meeting): string {
 function clearDraftState() {
   for (const k of Object.keys(dirtyMap)) delete dirtyMap[Number(k)]
   for (const k of Object.keys(conflictMap)) delete conflictMap[Number(k)]
-  for (const k of Object.keys(conclusionDrafts)) delete conclusionDrafts[Number(k)]
-  for (const k of Object.keys(conclusionBaseTexts)) delete conclusionBaseTexts[Number(k)]
+  for (const k of Object.keys(lastSubmittedMap)) delete lastSubmittedMap[Number(k)]
+  for (const k of Object.keys(reportDrafts)) delete reportDrafts[Number(k)]
+  for (const k of Object.keys(reportBaseSnapshots)) delete reportBaseSnapshots[Number(k)]
   for (const k of Object.keys(conclusionBasePeriods)) delete conclusionBasePeriods[Number(k)]
   for (const k of Object.keys(conclusionBaseMeetingIds)) delete conclusionBaseMeetingIds[Number(k)]
   for (const k of Object.keys(conclusionBaseVersions)) delete conclusionBaseVersions[Number(k)]
   for (const k of Object.keys(meetingBaseVersions)) delete meetingBaseVersions[Number(k)]
   const periodKey = meetingPeriodKey(props.meeting)
   for (const p of projects.value) {
-    conclusionDrafts[p.id] = p.report?.conclusion || ''
-    conclusionBaseTexts[p.id] = p.report?.conclusion || ''
+    const snap = snapshotFromProject(p)
+    reportDrafts[p.id] = { ...snap }
+    reportBaseSnapshots[p.id] = { ...snap }
     conclusionBasePeriods[p.id] = periodKey
     conclusionBaseMeetingIds[p.id] = props.meeting.id
     conclusionBaseVersions[p.id] = p.report?.version ?? 0
@@ -323,6 +661,9 @@ function clearDraftState() {
 
 watch(isEnded, (ended) => {
   if (ended) {
+    ++summaryImportReqSeq
+    summaryImportOpen.value = false
+    summaryImportLoading.value = false
     if (preservedConclusionDrafts.value.length === 0) {
       captureUnsavedConclusionDrafts()
     }
@@ -335,11 +676,12 @@ watch(
   ([list]) => {
     const latestPeriod = meetingPeriodKey(props.meeting)
     for (const p of list) {
-      const latestConclusion = p.report?.conclusion || ''
+      const latestSnap = snapshotFromProject(p)
       const latestReportVer = p.report?.version ?? 0
+      const baseSnap = reportBaseSnapshots[p.id]
       if (!dirtyMap[p.id]) {
-        conclusionDrafts[p.id] = latestConclusion
-        conclusionBaseTexts[p.id] = latestConclusion
+        reportDrafts[p.id] = { ...latestSnap }
+        reportBaseSnapshots[p.id] = { ...latestSnap }
         conclusionBasePeriods[p.id] = latestPeriod
         conclusionBaseMeetingIds[p.id] = props.meeting.id
         conclusionBaseVersions[p.id] = latestReportVer
@@ -349,7 +691,11 @@ watch(
         !conflictMap[p.id] &&
         conclusionBaseMeetingIds[p.id] === props.meeting.id &&
         latestReportVer === (conclusionBaseVersions[p.id] ?? 0) &&
-        latestConclusion === (conclusionBaseTexts[p.id] ?? '') &&
+        baseSnap &&
+        latestSnap.progress === baseSnap.progress &&
+        latestSnap.risk === baseSnap.risk &&
+        latestSnap.plans === baseSnap.plans &&
+        latestSnap.conclusion === baseSnap.conclusion &&
         latestPeriod === (conclusionBasePeriods[p.id] ?? '')
       ) {
         meetingBaseVersions[p.id] = props.meeting.version
@@ -363,19 +709,39 @@ function canSaveConclusion(p: MeetingProject): boolean {
   return store.canEditMeetingReport(props.meeting, p)
 }
 
-async function saveProjectConclusion(p: MeetingProject) {
+async function saveProjectConclusion(p: MeetingProject, explicitSubmitted?: boolean) {
   if (!canSaveConclusion(p) || savingConclusionId.value === p.id) return
+  const draft = ensureProjectDraft(p)
+  if (draft.progress.length > REPORT_TEXT_MAX_LEN) {
+    store.toast(`「${p.name}」本期进展不能超过 ${REPORT_TEXT_MAX_LEN} 字`, 'error')
+    return
+  }
+  if (draft.risk.length > REPORT_TEXT_MAX_LEN) {
+    store.toast(`「${p.name}」风险与需协调事项不能超过 ${REPORT_TEXT_MAX_LEN} 字`, 'error')
+    return
+  }
+  if (draft.plans.length > REPORT_TEXT_MAX_LEN) {
+    store.toast(`「${p.name}」后续计划不能超过 ${REPORT_TEXT_MAX_LEN} 字`, 'error')
+    return
+  }
+  lastSubmittedMap[p.id] = explicitSubmitted
   savingConclusionId.value = p.id
   try {
     const baseVer = conclusionBaseVersions[p.id] ?? p.report?.version ?? 0
     const updated = await api.submitReport(props.meeting.id, {
       project_id: p.id,
-      conclusion: (conclusionDrafts[p.id] ?? '').trim(),
+      progress: draft.progress,
+      risk: draft.risk,
+      plans: draft.plans,
+      conclusion: draft.conclusion.trim(),
+      ...(explicitSubmitted !== undefined ? { submitted: explicitSubmitted } : {}),
       version: meetingBaseVersions[p.id] ?? props.meeting.version,
       report_version: baseVer
     })
     const updatedProj = (updated.projects || []).find((x) => x.id === p.id)
-    conclusionBaseTexts[p.id] = updatedProj?.report?.conclusion ?? (conclusionDrafts[p.id] ?? '').trim()
+    const nextSnap = updatedProj ? snapshotFromProject(updatedProj) : { ...draft, conclusion: draft.conclusion.trim() }
+    reportDrafts[p.id] = { ...nextSnap }
+    reportBaseSnapshots[p.id] = { ...nextSnap }
     conclusionBasePeriods[p.id] = meetingPeriodKey(updated)
     conclusionBaseMeetingIds[p.id] = updated.id
     conclusionBaseVersions[p.id] = updatedProj?.report?.version ?? baseVer + 1
@@ -387,12 +753,31 @@ async function saveProjectConclusion(p: MeetingProject) {
       meetingId: props.meeting.id,
       projectId: p.id
     })
-    store.toast(`已保存「${p.name}」的会议结论`, 'success')
+    store.toast(
+      explicitSubmitted === true
+        ? `已提交「${p.name}」本期汇报（已就绪）`
+        : explicitSubmitted === false
+          ? `已保存「${p.name}」汇报草稿`
+          : `已保存「${p.name}」的汇报与会议结论`,
+      'success'
+    )
   } catch (err) {
     if (err instanceof ApiError && err.status === 409) {
-      // Strictly preserve unsaved conclusion draft
+      if (err.message && err.message.includes('解除执行任务关联')) {
+        dirtyMap[p.id] = true
+        store.notifyError(err, '请先解除执行任务关联，再清空会议结论')
+        return
+      }
+      // Strictly preserve unsaved report & plans draft
       dirtyMap[p.id] = true
-      let serverConclusion = p.report?.conclusion || ''
+      let serverReport: MeetingReport = p.report ?? {
+        progress: '',
+        risk: '',
+        plans: '',
+        conclusion: '',
+        submitted: false,
+        version: 0
+      }
       let serverVersion = p.report?.version ?? 0
       let meetingVersion: number
       try {
@@ -402,22 +787,22 @@ async function saveProjectConclusion(p: MeetingProject) {
           captureUnsavedConclusionDrafts()
           clearDraftState()
           emit('meeting-updated', latest)
-          store.toast('会议已结束，已加载结会快照，您的未保存结论草稿已保留在顶部备份区供复制', 'info', 4200)
+          store.toast('会议已结束，已加载结会快照，您的未保存草稿已保留在顶部备份区供复制', 'info', 4200)
           return
         }
         emit('meeting-updated', latest)
         const latestProj = (latest.projects || []).find((x) => x.id === p.id)
         if (latestProj) {
-          serverConclusion = latestProj.report?.conclusion || ''
+          serverReport = latestProj.report ?? serverReport
           serverVersion = latestProj.report?.version ?? 0
         }
       } catch (loadError) {
         delete conflictMap[p.id]
-        store.notifyError(loadError, '读取最新结论失败，草稿已保留，请稍后重试保存')
+        store.notifyError(loadError, '读取最新汇报失败，草稿已保留，请稍后重试保存')
         return
       }
       conflictMap[p.id] = {
-        serverConclusion,
+        serverReport,
         serverVersion,
         meetingVersion,
         message: err.message || '该项目汇报已有更新，您的草稿已保留'
@@ -425,7 +810,7 @@ async function saveProjectConclusion(p: MeetingProject) {
       store.toast(`「${p.name}」汇报存在版本冲突，草稿已保留，请核对最新版`, 'error', 4200)
       return
     }
-    store.notifyError(err, '保存项目结论失败')
+    store.notifyError(err, '保存项目汇报与结论失败')
   } finally {
     savingConclusionId.value = null
   }
@@ -435,28 +820,38 @@ async function resubmitConclusionOnLatest(p: MeetingProject) {
   const conflict = conflictMap[p.id]
   if (!conflict || savingConclusionId.value === p.id) return
   const latestProj = projects.value.find((x) => x.id === p.id) || p
-  conclusionBaseTexts[p.id] = conflict.serverConclusion
+  reportBaseSnapshots[p.id] = {
+    progress: conflict.serverReport.progress || '',
+    risk: conflict.serverReport.risk || '',
+    plans: conflict.serverReport.plans || '',
+    conclusion: conflict.serverReport.conclusion || ''
+  }
   conclusionBasePeriods[p.id] = meetingPeriodKey(props.meeting)
   conclusionBaseMeetingIds[p.id] = props.meeting.id
   conclusionBaseVersions[p.id] = conflict.serverVersion
   meetingBaseVersions[p.id] = conflict.meetingVersion
   delete conflictMap[p.id]
-  await saveProjectConclusion(latestProj)
+  await saveProjectConclusion(latestProj, lastSubmittedMap[p.id])
 }
 
 function adoptLatestConclusion(p: MeetingProject) {
   const conflict = conflictMap[p.id]
   if (!conflict) return
-  const latestProj = projects.value.find((x) => x.id === p.id) || p
-  conclusionDrafts[p.id] = conflict.serverConclusion
-  conclusionBaseTexts[p.id] = conflict.serverConclusion
+  const snap: ProjectReportDraft = {
+    progress: conflict.serverReport.progress || '',
+    risk: conflict.serverReport.risk || '',
+    plans: conflict.serverReport.plans || '',
+    conclusion: conflict.serverReport.conclusion || ''
+  }
+  reportDrafts[p.id] = { ...snap }
+  reportBaseSnapshots[p.id] = { ...snap }
   conclusionBasePeriods[p.id] = meetingPeriodKey(props.meeting)
   conclusionBaseMeetingIds[p.id] = props.meeting.id
   meetingBaseVersions[p.id] = conflict.meetingVersion
   conclusionBaseVersions[p.id] = conflict.serverVersion
   dirtyMap[p.id] = false
   delete conflictMap[p.id]
-  store.toast(`已加载「${p.name}」服务端最新结论`, 'info')
+  store.toast(`已加载「${p.name}」服务端最新汇报与结论`, 'info')
 }
 
 defineExpose({
@@ -478,7 +873,7 @@ defineExpose({
       <div class="flex items-center justify-between gap-2 mb-2" style="flex-wrap: wrap">
         <div class="t-sm">
           <b>结论草稿已自动备份：</b>
-          <span>会议已结束并冻结快照，以下为您的未保存会议结论草稿，可复制保存。</span>
+          <span>会议已结束，记录已冻结。请复制下方未保存的草稿。</span>
         </div>
         <button type="button" class="btn btn-sm" @click="dismissPreservedConclusionDrafts">
           关闭草稿备份
@@ -486,8 +881,11 @@ defineExpose({
       </div>
       <div class="preserved-conclusion-list">
         <div v-for="item in preservedConclusionDrafts" :key="item.projectId" class="preserved-conclusion-item t-xs">
-          <b class="t-1">{{ item.projectName }}：</b>
-          <span class="t-1" style="white-space: pre-wrap">{{ item.text || '（空）' }}</span>
+          <b class="t-1">{{ item.projectName }}</b>
+          <div v-if="item.progress"><span class="t-3">进展：</span><span class="t-1" style="white-space: pre-wrap">{{ item.progress }}</span></div>
+          <div v-if="item.risk"><span class="t-3">风险：</span><span class="t-1" style="white-space: pre-wrap">{{ item.risk }}</span></div>
+          <div v-if="item.plans"><span class="t-3">后续计划：</span><span class="t-1" style="white-space: pre-wrap">{{ item.plans }}</span></div>
+          <div><span class="t-3">会议结论：</span><span class="t-1" style="white-space: pre-wrap">{{ item.conclusion || '（空）' }}</span></div>
         </div>
       </div>
     </div>
@@ -541,11 +939,11 @@ defineExpose({
 
       <template v-else>
         <div class="table-wrap">
-          <table class="table">
+          <ResponsiveTable :stack-below="590">
             <thead>
               <tr>
-                <th style="width: 12em">所属项目</th>
-                <th>待办标题</th>
+                <th data-full style="width: 12em">所属项目</th>
+                <th data-full>待办标题</th>
                 <th style="width: 6.5em">跟进人</th>
                 <th>阻塞原因</th>
                 <th style="width: 7.5em">截止日期</th>
@@ -570,7 +968,7 @@ defineExpose({
                 </td>
               </tr>
             </tbody>
-          </table>
+          </ResponsiveTable>
         </div>
         <div class="panel-pg-footer">
           <CompactPagination
@@ -600,11 +998,11 @@ defineExpose({
 
       <template v-else>
         <div class="table-wrap">
-          <table class="table">
+          <ResponsiveTable :stack-below="590">
             <thead>
               <tr>
-                <th style="width: 12em">所属项目</th>
-                <th>待办标题</th>
+                <th data-full style="width: 12em">所属项目</th>
+                <th data-full>待办标题</th>
                 <th style="width: 6.5em">跟进人</th>
                 <th style="width: 5.5em">优先级</th>
                 <th style="width: 7.5em">截止日期</th>
@@ -640,7 +1038,7 @@ defineExpose({
                 </td>
               </tr>
             </tbody>
-          </table>
+          </ResponsiveTable>
         </div>
         <div class="panel-pg-footer">
           <CompactPagination
@@ -656,99 +1054,432 @@ defineExpose({
     </div>
 
     <!-- 上期遗留回顾（可展开，分页） -->
-    <div v-if="hasPreviousMeeting && reviewItems.length > 0" class="panel mb-4" style="padding: 0; overflow: hidden">
+    <div
+      v-if="(hasPreviousMeeting && reviewItems.length > 0) || conclusionReviewTasks.length > 0"
+      class="panel mb-4"
+      style="padding: 0; overflow: hidden"
+    >
       <div class="warn-hd clickable-hd" @click="reviewExpanded = !reviewExpanded">
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-2" style="flex-wrap: wrap">
           <span class="t-sm t-3">{{ reviewExpanded ? '▾' : '▸' }}</span>
-          <h3 class="t-h3">上期遗留回顾（{{ reviewItems.length }}）</h3>
+          <h3 class="t-h3">
+            {{
+              conclusionReviewTasks.length > 0
+                ? `上次会议结论与遗留回顾（结论 ${conclusionReviewTasks.length}${reviewItems.length > 0 ? ` · 待办 ${reviewItems.length}` : ''}）`
+                : `上期遗留回顾（${reviewItems.length}）`
+            }}
+          </h3>
         </div>
-        <div v-if="reviewExpanded" class="chip-group" @click.stop>
-          <button
-            type="button"
-            class="chip"
-            :class="{ active: reviewFilter === 'all' }"
-            @click="reviewFilter = 'all'"
+        <div v-if="reviewExpanded" class="flex items-center gap-2" style="flex-wrap: wrap" @click.stop>
+          <div
+            v-if="conclusionReviewTasks.length > 0 && reviewItems.length > 0"
+            class="chip-group"
           >
-            全部
-          </button>
-          <button
-            type="button"
-            class="chip"
-            :class="{ active: reviewFilter === 'open' }"
-            @click="reviewFilter = 'open'"
-          >
-            仍未完成
-          </button>
-          <button
-            type="button"
-            class="chip"
-            :class="{ active: reviewFilter === 'overdue' }"
-            @click="reviewFilter = 'overdue'"
-          >
-            其中逾期
-          </button>
-          <button
-            type="button"
-            class="chip"
-            :class="{ active: reviewFilter === 'done' }"
-            @click="reviewFilter = 'done'"
-          >
-            现已完成
-          </button>
+            <button
+              type="button"
+              class="chip"
+              :class="{ active: reviewMode === 'conclusions' }"
+              @click="reviewMode = 'conclusions'"
+            >
+              <span>上次结论跟踪</span>
+              <span class="cnt">{{ conclusionReviewTasks.length }}</span>
+            </button>
+            <button
+              type="button"
+              class="chip"
+              :class="{ active: reviewMode === 'todos' }"
+              @click="reviewMode = 'todos'"
+            >
+              <span>上期未完待办</span>
+              <span class="cnt">{{ reviewItems.length }}</span>
+            </button>
+          </div>
+
+          <div class="chip-group">
+            <button
+              type="button"
+              class="chip"
+              :class="{ active: reviewFilter === 'all' }"
+              @click="reviewFilter = 'all'"
+            >
+              全部
+            </button>
+            <button
+              type="button"
+              class="chip"
+              :class="{ active: reviewFilter === 'open' }"
+              @click="reviewFilter = 'open'"
+            >
+              仍未完成
+            </button>
+            <button
+              type="button"
+              class="chip"
+              :class="{ active: reviewFilter === 'overdue' }"
+              @click="reviewFilter = 'overdue'"
+            >
+              其中逾期
+            </button>
+            <button
+              type="button"
+              class="chip"
+              :class="{ active: reviewFilter === 'done' }"
+              @click="reviewFilter = 'done'"
+            >
+              现已完成
+            </button>
+          </div>
         </div>
       </div>
 
       <div v-show="reviewExpanded">
-        <div v-if="filteredReviewItems.length === 0" class="t-sm t-3" style="padding: var(--sp-4) var(--sp-5)">
-          当前筛选条件下暂无上期遗留待办
-        </div>
-        <template v-else>
-          <div class="table-wrap">
-            <table class="table">
-              <thead>
-                <tr>
-                  <th style="width: 12em">所属项目</th>
-                  <th>待办标题</th>
-                  <th style="width: 6.5em">跟进人</th>
-                  <th style="width: 7.5em">截止日期</th>
-                  <th style="width: 6.5em">现状态</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr v-for="it in reviewPager.items.value" :key="it.id">
-                  <td style="font-weight: 500">
-                    <RouterLink :to="projectDetailLocationFor(it.project_id)">
-                      {{ reviewProjectName(it.project_id) }}
-                    </RouterLink>
-                  </td>
-                  <td>
-                    <div>{{ it.title }}</div>
-                    <div v-if="it.block_reason && it.current_status !== 'done'" class="t-xs t-error mt-1">
-                      阻塞：{{ it.block_reason }}
-                    </div>
-                  </td>
-                  <td>{{ store.personName(it.assignee) }}</td>
-                  <td class="t-num t-sm">{{ shortDate(it.end_date) }}</td>
-                  <td>
-                    <span class="tag" :class="reviewStatusBadge(it).cls">
-                      {{ reviewStatusBadge(it).label }}
-                    </span>
-                  </td>
-                </tr>
-              </tbody>
-            </table>
+        <template v-if="reviewMode === 'conclusions' && conclusionReviewTasks.length > 0">
+          <div
+            v-if="filteredConclusionTasks.length === 0"
+            class="t-sm t-3"
+            style="padding: var(--sp-4) var(--sp-5)"
+          >
+            当前筛选条件下暂无上次会议关联结论任务
           </div>
-          <div class="panel-pg-footer">
-            <CompactPagination
-              v-model:page="reviewPager.page.value"
-              v-model:page-size="reviewPager.pageSize.value"
-              :total="reviewPager.total.value"
-              :page-sizes="[8, 15, 30]"
-              unit="条"
-              compact
+          <template v-else>
+            <div class="table-wrap">
+              <ResponsiveTable :stack-below="590">
+                <thead>
+                  <tr>
+                    <th data-full>上次会议要求</th>
+                    <th style="width: 11em">所属项目</th>
+                    <th style="width: 6.5em">跟进人</th>
+                    <th style="width: 6.5em">当前状态</th>
+                    <th style="width: 11em">执行情况</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr
+                    v-for="task in conclusionReviewPager.items.value"
+                    :key="`${task.item_kind}-${task.todo_id ?? task.id}`"
+                  >
+                    <td>
+                      <div class="flex items-center gap-1" style="flex-wrap: wrap">
+                        <span
+                          class="tag overview-mini-tag"
+                          :class="conclusionKindTagClass(task.item_kind)"
+                        >
+                          {{ conclusionKindLabel(task.item_kind) }}
+                        </span>
+                        <RouterLink
+                          v-if="task.status !== 'deleted'"
+                          :to="conclusionTaskLocationFor(task)"
+                          class="t-1"
+                          style="font-weight: 500"
+                        >
+                          {{ task.title }}
+                        </RouterLink>
+                        <span v-else class="t-3" style="text-decoration: line-through">
+                          {{ task.title }}
+                        </span>
+                        <span
+                          v-if="task.jira_key"
+                          class="tag tag-default overview-mini-tag t-num"
+                        >
+                          {{ task.jira_key }}
+                        </span>
+                      </div>
+                      <div
+                        v-if="task.conclusion && task.conclusion.trim() !== task.title.trim()"
+                        class="t-xs t-3 mt-1"
+                      >
+                        上次结论：{{ task.conclusion }}
+                      </div>
+                    </td>
+                    <td style="font-weight: 500">
+                      <RouterLink :to="projectDetailLocationFor(task.project_id)">
+                        {{ task.project_name || reviewProjectName(task.project_id) }}
+                      </RouterLink>
+                    </td>
+                    <td>{{ task.assignee_name || store.personName(task.assignee) }}</td>
+                    <td>
+                      <span class="tag" :class="conclusionStatusBadge(task).cls">
+                        {{ conclusionStatusBadge(task).label }}
+                      </span>
+                    </td>
+                    <td
+                      class="t-sm t-num"
+                      :class="{ 't-error': isConclusionTaskOverdue(task) }"
+                      :style="{ fontWeight: isConclusionTaskOverdue(task) ? 600 : 400 }"
+                    >
+                      {{ formatConclusionExecution(task) }}
+                    </td>
+                  </tr>
+                </tbody>
+              </ResponsiveTable>
+            </div>
+            <div class="panel-pg-footer">
+              <CompactPagination
+                v-model:page="conclusionReviewPager.page.value"
+                v-model:page-size="conclusionReviewPager.pageSize.value"
+                :total="conclusionReviewPager.total.value"
+                :page-sizes="[8, 15, 30]"
+                unit="条"
+                compact
+              />
+            </div>
+          </template>
+        </template>
+
+        <template v-else>
+          <div v-if="filteredReviewItems.length === 0" class="t-sm t-3" style="padding: var(--sp-4) var(--sp-5)">
+            当前筛选条件下暂无上期遗留待办
+          </div>
+          <template v-else>
+            <div class="table-wrap">
+              <ResponsiveTable :stack-below="590">
+                <thead>
+                  <tr>
+                    <th data-full style="width: 12em">所属项目</th>
+                    <th data-full>待办标题</th>
+                    <th style="width: 6.5em">跟进人</th>
+                    <th style="width: 7.5em">截止日期</th>
+                    <th style="width: 6.5em">现状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="it in reviewPager.items.value" :key="it.id">
+                    <td style="font-weight: 500">
+                      <RouterLink :to="projectDetailLocationFor(it.project_id)">
+                        {{ reviewProjectName(it.project_id) }}
+                      </RouterLink>
+                    </td>
+                    <td>
+                      <div>{{ it.title }}</div>
+                      <div v-if="it.block_reason && it.current_status !== 'done'" class="t-xs t-error mt-1">
+                        阻塞：{{ it.block_reason }}
+                      </div>
+                    </td>
+                    <td>{{ store.personName(it.assignee) }}</td>
+                    <td class="t-num t-sm">{{ shortDate(it.end_date) }}</td>
+                    <td>
+                      <span class="tag" :class="reviewStatusBadge(it).cls">
+                        {{ reviewStatusBadge(it).label }}
+                      </span>
+                    </td>
+                  </tr>
+                </tbody>
+              </ResponsiveTable>
+            </div>
+            <div class="panel-pg-footer">
+              <CompactPagination
+                v-model:page="reviewPager.page.value"
+                v-model:page-size="reviewPager.pageSize.value"
+                :total="reviewPager.total.value"
+                :page-sizes="[8, 15, 30]"
+                unit="条"
+                compact
+              />
+            </div>
+          </template>
+        </template>
+      </div>
+    </div>
+
+    <!-- 当前议程项目的汇报、后续计划与结论提炼 -->
+    <div v-if="activeProject && activeReportDraft" class="panel mb-4">
+      <div class="flex items-center justify-between gap-2 mb-3" style="flex-wrap: wrap">
+        <div class="flex items-center gap-2" style="flex-wrap: wrap; min-width: 0">
+          <h3 class="t-h3" style="margin: 0">项目汇报与结论编辑</h3>
+          <select
+            class="select active-proj-select"
+            :value="activeProject.id"
+            aria-label="选择议程项目"
+            @change="onActiveProjectDropdown($event)"
+          >
+            <option v-for="(proj, idx) in projects" :key="proj.id" :value="proj.id">
+              {{ idx + 1 }}. {{ proj.name }}（{{ store.personName(proj.reporter) }}）
+            </option>
+          </select>
+          <span v-if="activeProject.report?.submitted" class="tag tag-success">已就绪</span>
+          <span v-else class="tag tag-default">未提交</span>
+          <span v-if="dirtyMap[activeProject.id]" class="tag tag-warning">有未保存修改</span>
+        </div>
+
+        <div class="flex items-center gap-2" style="flex-wrap: wrap">
+          <AiSummaryTrigger
+            scene="conclusion"
+            button-label="提炼结论与行动项"
+            modal-title="提炼结论与行动项"
+            :meeting-id="meeting.id"
+            :project-id="activeProject.id"
+            :context-ready="Boolean(meeting?.id && activeProject?.id)"
+            :apply-label="canEditCurrentReport && !isEnded ? '填入会议结论' : ''"
+            note="请分别核对已记录的结论、已关联的执行任务和普通待办。"
+            @apply="onApplyConclusionSummary"
+          />
+          <button
+            v-if="canEditCurrentReport && !isEnded"
+            type="button"
+            class="btn btn-sm"
+            @click="openSummaryImportModal(activeProject)"
+          >
+            从项目总结导入
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            @click="emit('select-project', activeProject.id, 'reporter')"
+          >
+            单项目汇报视角 ›
+          </button>
+        </div>
+      </div>
+
+      <div
+        v-if="conflictMap[activeProject.id]"
+        class="overview-conflict-box mb-3"
+        role="alert"
+      >
+        <div class="flex items-center justify-between gap-2 mb-2" style="flex-wrap: wrap">
+          <div class="t-xs t-error">
+            <b>版本冲突（最新 v{{ conflictMap[activeProject.id]?.serverVersion }}）：</b>
+            {{ conflictMap[activeProject.id]?.message }}
+          </div>
+          <div class="flex items-center gap-2">
+            <button
+              type="button"
+              class="btn btn-sm"
+              :disabled="savingConclusionId === activeProject.id"
+              @click="adoptLatestConclusion(activeProject)"
+            >
+              加载最新版覆盖草稿
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="savingConclusionId === activeProject.id"
+              @click="resubmitConclusionOnLatest(activeProject)"
+            >
+              用草稿重提
+            </button>
+          </div>
+        </div>
+        <div class="overview-conflict-preview t-xs">
+          <div><span class="t-3">最新版 · 本期进展：</span><span class="t-1">{{ conflictMap[activeProject.id]?.serverReport.progress || '（空）' }}</span></div>
+          <div><span class="t-3">最新版 · 风险与需协调：</span><span class="t-1">{{ conflictMap[activeProject.id]?.serverReport.risk || '（空）' }}</span></div>
+          <div><span class="t-3">最新版 · 后续计划：</span><span class="t-1">{{ conflictMap[activeProject.id]?.serverReport.plans || '（空）' }}</span></div>
+          <div><span class="t-3">最新版 · 会议结论：</span><span class="t-1">{{ conflictMap[activeProject.id]?.serverReport.conclusion || '（空）' }}</span></div>
+        </div>
+      </div>
+
+      <template v-if="canEditCurrentReport">
+        <div class="leader-report-grid">
+          <div>
+            <div class="leader-label-row">
+              <label class="form-label" style="margin-bottom: 0">本期进展</label>
+              <span
+                class="t-xs t-num"
+                :class="activeReportDraft.progress.length > REPORT_TEXT_MAX_LEN ? 't-error' : 't-3'"
+              >
+                {{ activeReportDraft.progress.length }} / {{ REPORT_TEXT_MAX_LEN }}
+              </span>
+            </div>
+            <textarea
+              v-model="activeReportDraft.progress"
+              class="textarea"
+              rows="3"
+              :maxlength="REPORT_TEXT_MAX_LEN"
+              placeholder="本期完成了什么？还有哪些工作在进行？"
+              @input="markProjectDirty(activeProject.id)"
             />
           </div>
-        </template>
+          <div>
+            <div class="leader-label-row">
+              <label class="form-label" style="margin-bottom: 0">风险与需协调事项</label>
+              <span
+                class="t-xs t-num"
+                :class="activeReportDraft.risk.length > REPORT_TEXT_MAX_LEN ? 't-error' : 't-3'"
+              >
+                {{ activeReportDraft.risk.length }} / {{ REPORT_TEXT_MAX_LEN }}
+              </span>
+            </div>
+            <textarea
+              v-model="activeReportDraft.risk"
+              class="textarea"
+              rows="3"
+              :maxlength="REPORT_TEXT_MAX_LEN"
+              placeholder="有哪些风险？需要谁协助？"
+              @input="markProjectDirty(activeProject.id)"
+            />
+          </div>
+          <div style="grid-column: 1 / -1">
+            <div class="leader-label-row">
+              <label class="form-label" style="margin-bottom: 0">后续计划</label>
+              <span
+                class="t-xs t-num"
+                :class="activeReportDraft.plans.length > REPORT_TEXT_MAX_LEN ? 't-error' : 't-3'"
+              >
+                {{ activeReportDraft.plans.length }} / {{ REPORT_TEXT_MAX_LEN }}
+              </span>
+            </div>
+            <textarea
+              v-model="activeReportDraft.plans"
+              class="textarea"
+              rows="2"
+              :maxlength="REPORT_TEXT_MAX_LEN"
+              placeholder="下一步做什么，何时完成？（选填）"
+              @input="markProjectDirty(activeProject.id)"
+            />
+          </div>
+          <div style="grid-column: 1 / -1">
+            <label class="form-label">本项目会议结论</label>
+            <textarea
+              v-model="activeReportDraft.conclusion"
+              class="textarea"
+              rows="2"
+              placeholder="会议结论或下一步要求，会自动写入纪要"
+              @input="markProjectDirty(activeProject.id)"
+            />
+          </div>
+        </div>
+        <div class="flex justify-end gap-2 mt-3">
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="savingConclusionId === activeProject.id"
+            @click="saveProjectConclusion(activeProject, false)"
+          >
+            {{ savingConclusionId === activeProject.id ? '保存中…' : '保存草稿' }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            :disabled="savingConclusionId === activeProject.id"
+            @click="saveProjectConclusion(activeProject, true)"
+          >
+            {{ savingConclusionId === activeProject.id ? '提交中…' : '提交汇报' }}
+          </button>
+        </div>
+      </template>
+
+      <div v-else class="leader-readonly-grid">
+        <div class="leader-readonly-card">
+          <div class="t-xs t-3 mb-1">本期进展</div>
+          <div class="t-sm t-1 leader-prewrap">{{ activeProject.report?.progress || '—' }}</div>
+        </div>
+        <div class="leader-readonly-card">
+          <div class="t-xs t-3 mb-1">风险与需协调事项</div>
+          <div
+            class="t-sm leader-prewrap"
+            :class="activeProject.report?.risk || activeProject.risk ? 't-error' : 't-3'"
+          >
+            {{ activeProject.report?.risk || activeProject.risk || '—' }}
+          </div>
+        </div>
+        <div class="leader-readonly-card">
+          <div class="t-xs t-3 mb-1">后续计划</div>
+          <div class="t-sm t-1 leader-prewrap">{{ activeProject.report?.plans || '—' }}</div>
+        </div>
+        <div class="leader-readonly-card">
+          <div class="t-xs t-3 mb-1">本项目会议结论</div>
+          <div class="t-sm t-1 leader-prewrap">{{ activeProject.report?.conclusion || '—' }}</div>
+        </div>
       </div>
     </div>
 
@@ -778,18 +1509,18 @@ defineExpose({
 
       <template v-else>
         <div class="table-wrap">
-          <table class="table overview-table">
+          <ResponsiveTable :stack-below="1010" class="overview-table">
             <thead>
               <tr>
-                <th style="width: 11.5em">项目名称</th>
+                <th data-full style="width: 11.5em">项目名称</th>
                 <th style="width: 5.5em">汇报人</th>
                 <th style="width: 8.5em">完成率</th>
                 <th style="width: 4.8em; text-align: right">已完成</th>
                 <th style="width: 3.6em; text-align: right">逾期</th>
                 <th style="width: 3.6em; text-align: right">阻塞</th>
-                <th class="col-summary">进展与风险</th>
-                <th style="width: 15.5em">会议结论</th>
-                <th class="col-op" style="width: 8.5em">操作</th>
+                <th data-full class="col-summary">进展、风险与计划</th>
+                <th data-full style="width: 19em">会议结论与执行跟踪</th>
+                <th class="col-op" style="width: 10.5em">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -832,23 +1563,39 @@ defineExpose({
                     {{ p.stats.blocked }}
                   </td>
                   <td class="t-sm">
-                    <div v-if="p.report?.progress" class="t-1 summary-clamp">
-                      {{ p.report.progress }}
+                    <div v-if="p.report?.progress" class="t-1 summary-clamp" :title="p.report.progress">
+                      进展：{{ p.report.progress }}
                     </div>
-                    <div v-else class="t-3">—</div>
-                    <div v-if="p.report?.risk || p.risk" class="t-xs t-error mt-1 summary-clamp">
+                    <div
+                      v-if="p.report?.risk || p.risk"
+                      class="t-xs t-error mt-1 summary-clamp"
+                      :title="p.report?.risk || p.risk"
+                    >
                       风险：{{ p.report?.risk || p.risk }}
+                    </div>
+                    <div
+                      v-if="p.report?.plans"
+                      class="t-xs t-2 mt-1 summary-clamp"
+                      :title="p.report.plans"
+                    >
+                      后续计划：{{ p.report.plans }}
+                    </div>
+                    <div
+                      v-if="!p.report?.progress && !p.report?.risk && !p.risk && !p.report?.plans"
+                      class="t-3"
+                    >
+                      —
                     </div>
                   </td>
                   <td>
                     <template v-if="canSaveConclusion(p)">
                       <div class="flex gap-1 items-center">
                         <input
-                          v-model="conclusionDrafts[p.id]"
+                          v-model="ensureProjectDraft(p).conclusion"
                           type="text"
                           class="input conclusion-input"
                           placeholder="填写本项目会议结论…"
-                          @input="dirtyMap[p.id] = true"
+                          @input="markProjectDirty(p.id)"
                           @keydown.enter.prevent="saveProjectConclusion(p)"
                         />
                         <button
@@ -862,7 +1609,10 @@ defineExpose({
                       </div>
                       <div v-if="conflictMap[p.id]" class="overview-conflict-tip mt-1">
                         <div class="t-xs t-error">
-                          冲突(v{{ conflictMap[p.id]?.serverVersion }})：服务端最新「{{ conflictMap[p.id]?.serverConclusion || '空' }}」
+                          冲突(v{{ conflictMap[p.id]?.serverVersion }})：最新结论「{{ conflictMap[p.id]?.serverReport.conclusion || '空' }}」
+                          <template v-if="conflictMap[p.id]?.serverReport.plans">
+                            · 计划「{{ conflictMap[p.id]?.serverReport.plans }}」
+                          </template>
                         </div>
                         <div class="flex gap-2 mt-1">
                           <a class="link t-xs" @click.prevent="resubmitConclusionOnLatest(p)">
@@ -881,8 +1631,28 @@ defineExpose({
                     <div v-else class="t-sm t-2">
                       {{ p.report?.conclusion || '—' }}
                     </div>
+
+                    <MeetingConclusionTasksBar
+                      :meeting="meeting"
+                      :project="p"
+                      :conclusion-dirty="Boolean(dirtyMap[p.id])"
+                      compact
+                      from-view="overview"
+                      @meeting-updated="(u) => emit('meeting-updated', u)"
+                      @refresh-meeting="reloadLatestMeeting"
+                    />
                   </td>
                   <td class="col-op">
+                    <a
+                      v-if="activeProject?.id !== p.id"
+                      class="link"
+                      @click.prevent="selectActiveProject(p.id)"
+                    >
+                      编辑/草稿
+                    </a>
+                    <span v-else class="t-xs t-primary" style="margin-right: 8px; font-weight: 600">
+                      当前编辑
+                    </span>
                     <a
                       v-if="p.meeting_events?.length || (p.todos || []).length > 0"
                       class="link"
@@ -912,10 +1682,10 @@ defineExpose({
                         该项目在本周期暂无待办
                       </div>
                       <template v-else-if="p.todos?.length">
-                        <table class="table expand-sub-table">
+                        <ResponsiveTable :stack-below="545" class="expand-sub-table">
                           <thead>
                             <tr>
-                              <th>待办事项</th>
+                              <th data-full>待办事项</th>
                               <th style="width: 6.8em">跟进人</th>
                               <th style="width: 5.5em">优先级</th>
                               <th style="width: 7.5em">截止日期</th>
@@ -956,7 +1726,7 @@ defineExpose({
                               </td>
                             </tr>
                           </tbody>
-                        </table>
+                        </ResponsiveTable>
 
                         <CompactPagination
                           :page="projectTodoPager.getPage(p.id, (p.todos || []).length)"
@@ -972,7 +1742,7 @@ defineExpose({
                 </tr>
               </template>
             </tbody>
-          </table>
+          </ResponsiveTable>
         </div>
 
         <div class="panel-pg-footer">
@@ -986,6 +1756,79 @@ defineExpose({
         </div>
       </template>
     </div>
+
+    <!-- 从项目周期总结导入弹窗 -->
+    <AppModal
+      :open="summaryImportOpen"
+      :title="`从项目总结导入 · ${activeProject?.name || ''}`"
+      width="640px"
+      @close="summaryImportOpen = false"
+    >
+      <div class="t-xs t-3 mb-3">
+        导入只复制进展、风险和后续计划，不改动原总结，也不会自动提交。
+      </div>
+
+      <div v-if="summaryImportLoading" class="t-sm t-3" style="padding: var(--sp-4) 0">
+        正在加载该项目的周期总结…
+      </div>
+      <div v-else-if="summaryImportError" class="t-sm t-error" style="padding: var(--sp-3) 0">
+        {{ summaryImportError }}
+      </div>
+      <div v-else-if="projectSummaries.length === 0" class="empty" style="padding: var(--sp-6)">
+        <p style="margin-bottom: 0">暂无可导入的项目总结</p>
+      </div>
+      <template v-else>
+        <div class="summary-import-list">
+          <div
+            v-for="s in summaryImportPager.items.value"
+            :key="s.id"
+            class="summary-import-card"
+          >
+            <div class="flex items-center justify-between gap-2 mb-1" style="flex-wrap: wrap">
+              <div class="flex items-center gap-2">
+                <b class="t-sm t-num">{{ s.start_date }} ~ {{ s.end_date }}</b>
+                <span
+                  v-if="isSummaryOverlappingMeeting(s)"
+                  class="tag tag-processing overview-mini-tag"
+                >
+                  与本期有重叠
+                </span>
+              </div>
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                @click="applyProjectSummaryToActiveReport(s)"
+              >
+                复制到汇报编辑框
+              </button>
+            </div>
+            <div v-if="s.progress" class="t-xs t-2 summary-import-line">
+              <b>进展：</b>{{ s.progress }}
+            </div>
+            <div v-if="s.risk" class="t-xs t-error summary-import-line">
+              <b>风险：</b>{{ s.risk }}
+            </div>
+            <div v-if="s.plans" class="t-xs t-2 summary-import-line">
+              <b>后续计划：</b>{{ s.plans }}
+            </div>
+            <div v-if="!s.progress && !s.risk && !s.plans" class="t-xs t-3">（无正文内容）</div>
+          </div>
+        </div>
+        <div class="mt-2">
+          <CompactPagination
+            v-model:page="summaryImportPager.page.value"
+            :page-size="summaryImportPager.pageSize.value"
+            :total="summaryImportPager.total.value"
+            unit="份"
+            compact
+          />
+        </div>
+      </template>
+
+      <template #footer>
+        <button type="button" class="btn" @click="summaryImportOpen = false">关闭</button>
+      </template>
+    </AppModal>
   </div>
 </template>
 
@@ -1142,5 +1985,103 @@ defineExpose({
   border: 1px solid var(--error-border);
   border-radius: var(--radius-sm);
   padding: 4px 6px;
+}
+
+.overview-mini-tag {
+  font-size: calc(var(--fs-xs) * 0.92);
+  min-height: var(--ctl-xs);
+  height: auto;
+  padding: 0.1em 5px;
+  line-height: 1.25;
+}
+
+.active-proj-select {
+  width: clamp(200px, 20vw, 360px);
+  max-width: 100%;
+  font-weight: 600;
+}
+
+.leader-report-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: var(--sp-3);
+}
+
+@media (max-width: 860px) {
+  .leader-report-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.leader-label-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  margin-bottom: 4px;
+}
+
+.leader-readonly-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: var(--sp-3);
+}
+
+@media (max-width: 860px) {
+  .leader-readonly-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.leader-readonly-card {
+  padding: var(--sp-3);
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius);
+  background: var(--bg-page);
+}
+
+.leader-prewrap {
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.55;
+}
+
+.overview-conflict-box {
+  background: var(--error-bg);
+  border: 1px solid var(--error-border);
+  border-radius: var(--radius);
+  padding: var(--sp-3);
+}
+
+.overview-conflict-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: var(--sp-2) var(--sp-3);
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  border: 1px solid var(--border-2);
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.summary-import-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
+.summary-import-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: var(--sp-3);
+  background: var(--bg-page);
+}
+
+.summary-import-line {
+  margin-top: 4px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.5;
 }
 </style>

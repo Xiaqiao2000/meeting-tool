@@ -48,6 +48,7 @@ interface TimelineNode {
   periodText: string
   progress: string
   risk: string
+  plans: string
   conclusion: string
   author: string
   stats?: StatsSummary
@@ -81,7 +82,7 @@ async function loadTimeline(silent = false) {
     const nodes: TimelineNode[] = []
     for (const detail of details) {
       const mp = detail.project
-      const rep = mp.report || { progress: '', risk: '', conclusion: '', submitted: false }
+      const rep = mp.report || { progress: '', risk: '', plans: '', conclusion: '', submitted: false }
       const nodeDate = shortDate(detail.end_date || detail.start_date)
       const sortBase = detail.scheduled_at || `${nodeDate}T00:00:00`
       const kLabel = meetingKindLabel(detail.kind)
@@ -99,6 +100,7 @@ async function loadTimeline(silent = false) {
           periodText,
           progress: rep.progress || '',
           risk: rep.risk || '',
+          plans: rep.plans?.trim() || '',
           conclusion: rep.conclusion.trim(),
           author: store.personName(detail.host || mp.reporter),
           stats: mp.stats
@@ -116,6 +118,7 @@ async function loadTimeline(silent = false) {
         periodText,
         progress: rep.progress?.trim() || '',
         risk: rep.risk?.trim() || '',
+        plans: rep.plans?.trim() || '',
         conclusion: rep.conclusion?.trim() || '',
         author: mp.reporter_name || store.personName(mp.reporter),
         stats: mp.stats
@@ -296,6 +299,10 @@ onBeforeUnmount(() => {
             <div v-if="node.risk" class="mt-2" style="color: var(--warning-text)">
               <b>风险与需协调：</b>
               <span>{{ node.risk }}</span>
+            </div>
+            <div v-if="node.plans" class="mt-2">
+              <b class="t-1">后续计划：</b>
+              <span>{{ node.plans }}</span>
             </div>
             <div v-if="typeFilter === 'report' && node.conclusion" class="mt-2">
               <b class="t-success">会议结论：</b>

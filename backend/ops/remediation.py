@@ -6,8 +6,8 @@ from django.utils import timezone
 
 from .events import event_json
 from .http import audit, boolean, choice, date_field, endpoint, local_date_bounds, permit, person, require, stamp, text_field, version
-from .jira_create_api import gateway_enabled
-from .models import EventRemediation, Incident, Person, Project, ProjectEvent, RemediationDay, RemediationTask
+from .jira_create_api import READBACK_FAILED, gateway_enabled
+from .models import EventRemediation, Incident, Person, Project, ProjectEvent, RemediationDay, RemediationJira, RemediationTask
 from .projects import project_manager
 
 
@@ -94,6 +94,16 @@ def task_view(user, task, manage):
             "sync_state": job.state if job else "unlinked", "sync_error": job.detail if job else ""}
 
 
+def meeting_task_json(task):
+    row = task_json(task)
+    job = getattr(task, "jira", None)
+    if job and job.jira_key:
+        # Meeting snapshots need the linked status, not the request or account details.
+        row.update(jira_key=job.jira_key, jira_status=job.jira_status, sync_state=job.state,
+                   sync_error=READBACK_FAILED if job.detail == READBACK_FAILED else "")
+    return row
+
+
 def source_and_case(project_id, pk, *, write):
     # Same project -> incident lock order as the collector. Two project links may share one case.
     if write:
@@ -150,9 +160,13 @@ def detail_json(user, event, case):
     links = events_query().filter(incident_id=event.incident_id) if event.incident_id else events_query().filter(pk=event.pk)
     projects = [{"id": pid, "name": name, "event_id": eid} for pid, name, eid in
                 links.order_by("project_id").values_list("project_id", "project__name", "pk")]
-    rows = case.tasks.select_related("assignee", "jira").order_by("pk") if case else []
+    from .work_items import remediation_times
+
+    rows = list(case.tasks.select_related("assignee", "jira").order_by("pk")) if case else []
+    created, completed = remediation_times([task.pk for task in rows])
     return {**state(event, case), "event": event_json(event), "projects": projects, "can_manage": manage,
-            "tasks": [task_view(user, t, manage) for t in rows]}
+            "tasks": [{**task_view(user, t, manage), "created_at": created.get(t.pk),
+                       "completed_at": completed.get(t.pk)} for t in rows]}
 
 
 @endpoint("GET PATCH")
@@ -195,8 +209,12 @@ def detail(request, data, project_id, pk):
 
 
 @endpoint("POST PATCH DELETE")
-@transaction.atomic
 def tasks(request, data, project_id, pk, task_id=None):
+    return write_task(request, data, project_id, pk, task_id)
+
+
+@transaction.atomic
+def write_task(request, data, project_id, pk, task_id=None):
     create = request.method == "POST"
     require(create == (task_id is None), "无效路径", 405)
     require(task_id is None or task_id <= 2**63 - 1, "待办不存在", 404)
@@ -221,7 +239,8 @@ def tasks(request, data, project_id, pk, task_id=None):
         version(task, data)
         before = task_json(task)
     if request.method == "DELETE":
-        job = getattr(task, "jira", None)
+        # See submissions committed through another project after our initial snapshot.
+        job = RemediationJira.objects.select_for_update().filter(task=task).first()
         if job:
             require(job.state == "failed" and not job.jira_key and not job.verify_only,
                     "待办已提交 Jira，不能删除", 409)
@@ -257,10 +276,8 @@ def tasks(request, data, project_id, pk, task_id=None):
     return task_view(request.user, task, manage), 201 if create else 200
 
 
-def meeting_events(project_ids, start, end):
-    result = defaultdict(list)
-    if not project_ids:
-        return result
+def meeting_event_query(project_ids, start, end):
+    """Shared by the agenda and the lightweight workbench report check."""
     begin, until = local_date_bounds(start, end)
     active_cases = RemediationDay.objects.filter(day__range=(start, end)).values("remediation_id")
     today = timezone.localdate()
@@ -268,13 +285,23 @@ def meeting_events(project_ids, start, end):
     match = Q(occurred_at__gte=begin, occurred_at__lt=until)
     for cases in (active_cases, overdue_cases):
         match |= Q(incident__remediation__in=cases) | Q(private_remediation__in=cases)
-    events = list(events_query().filter(project_id__in=project_ids).filter(match)
-                  .filter(Q(occurred_at__lt=until) | Q(occurred_at__isnull=True))
-                  .order_by("-occurred_at", "pk"))
+    return events_query().filter(project_id__in=project_ids).filter(match).filter(
+        Q(occurred_at__lt=until) | Q(occurred_at__isnull=True)
+    )
+
+
+def meeting_events(project_ids, start, end):
+    result = defaultdict(list)
+    if not project_ids:
+        return result
+    begin, until = local_date_bounds(start, end)
+    active_cases = RemediationDay.objects.filter(day__range=(start, end)).values("remediation_id")
+    today = timezone.localdate()
+    events = list(meeting_event_query(project_ids, start, end).order_by("-occurred_at", "pk"))
     ids = {c.pk for e in events if (c := case_of(e))}
     changed_ids = set(active_cases.filter(remediation_id__in=ids).values_list("remediation_id", flat=True))
     by_case = defaultdict(list)
-    for t in RemediationTask.objects.filter(remediation_id__in=ids).select_related("assignee").order_by("pk"):
+    for t in RemediationTask.objects.filter(remediation_id__in=ids).select_related("assignee", "jira").order_by("pk"):
         by_case[t.remediation_id].append(t)
     for event in events:
         case = case_of(event)
@@ -292,6 +319,6 @@ def meeting_events(project_ids, start, end):
                 **event_json(event), **{k: v for k, v in state(event, case).items()
                                        if k not in ("version", "recovered", "recovered_at")},
                 "reasons": reasons, "total": len(tasks), "done": sum(t.done for t in tasks), "overdue": overdue,
-                "tasks": [task_json(t) for t in tasks],
+                "tasks": [meeting_task_json(t) for t in tasks],
             })
     return result

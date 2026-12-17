@@ -1,3 +1,4 @@
+from collections import defaultdict
 import json
 import os
 from pathlib import Path
@@ -7,9 +8,10 @@ from uuid import uuid4
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Prefetch, Q
+from django.db.models import Exists, OuterRef, Prefetch, Q
 from django.http import HttpResponse
 from django.utils import timezone
+from django.views.decorators.cache import never_cache
 
 from .http import (
     Problem,
@@ -26,7 +28,10 @@ from .http import (
     text_field,
     version,
 )
-from .models import Project, ProjectNote, ProjectNoteAttachment
+from .models import (
+    Person, Project, ProjectEvent, ProjectNote, ProjectNoteAttachment, ProjectNoteMetadata,
+    RemediationTask, Todo,
+)
 
 
 NOTE_CATEGORIES = ("architecture", "release", "troubleshooting", "onboarding", "other")
@@ -37,6 +42,7 @@ NOTE_CATEGORY_LABELS = {
     "onboarding": "交接必读",
     "other": "其他",
 }
+LINK_FIELDS = ("event_ids", "remediation_ids", "jira_keys")
 
 IMAGE_MIME = {
     ".png": "image/png",
@@ -116,6 +122,11 @@ def can_edit_note(user, project, note):
     return can_pin_note(user, project) or note.author_id == user.pk
 
 
+def verify_note_actor(user):
+    # The account may have been disabled or demoted while waiting for the project lock.
+    permit(Person.objects.filter(pk=user.pk, username=user.username, role=user.role, is_active=True).exists())
+
+
 def attachment_json(att):
     return {
         "id": att.pk,
@@ -129,6 +140,164 @@ def attachment_json(att):
     }
 
 
+def available_links(project_ids, requested=None):
+    """Collect current, project-local targets. Shared incidents have one event ID per project."""
+    choices = {pid: {"event_ids": {}, "remediation_ids": {}, "jira_keys": set()} for pid in project_ids}
+    if not choices:
+        return choices
+    events = ProjectEvent.objects.filter(
+        project_id__in=choices, project__deleted_at__isnull=True, project__group__kind="events"
+    )
+    tasks = RemediationTask.objects.all()
+    linked = Todo.objects.filter(
+        deleted=False, milestone__deleted=False, milestone__project_id__in=choices,
+        milestone__project__deleted_at__isnull=True, jira_key__isnull=False,
+    ).exclude(jira_key="")
+    if requested is not None:
+        # A search result page needs only the links on those notes. The picker requests all targets.
+        ids = {key: {value for item in requested for value in item.get(key, [])} for key in LINK_FIELDS}
+        if not any(ids.values()):
+            return choices
+        tasks = tasks.filter(Q(pk__in=ids["remediation_ids"]) | Q(jira__jira_key__in=ids["jira_keys"]))
+        target_cases = tasks.values("remediation_id")
+        events = events.filter(
+            Q(pk__in=ids["event_ids"]) | Q(incident__jira_key__in=ids["jira_keys"])
+            | Q(incident__remediation__pk__in=target_cases) | Q(private_remediation__pk__in=target_cases)
+        )
+        linked = linked.filter(jira_key__in=ids["jira_keys"])
+    cases = defaultdict(list)
+    for event in events.values("id", "project_id", "title", "occurred_at", "incident__jira_key",
+                               "incident__remediation__id", "private_remediation__id"):
+        pid = event["project_id"]
+        targets = choices[pid]
+        targets["event_ids"][event["id"]] = {"id": event["id"], "title": event["title"]}
+        if requested is not None:
+            targets["event_ids"][event["id"]]["occurred_at"] = stamp(event["occurred_at"])
+        if event["incident__jira_key"]:
+            targets["jira_keys"].add(event["incident__jira_key"])
+        case_id = event["incident__remediation__id"] or event["private_remediation__id"]
+        if case_id:
+            cases[case_id].append((pid, event["id"]))
+    tasks = tasks.filter(remediation_id__in=cases).order_by("pk").values(
+        "id", "title", "plan", "remediation_id", "jira__jira_key"
+    )
+    for task in tasks:
+        for pid, event_id in cases[task["remediation_id"]]:
+            targets = choices[pid]
+            targets["remediation_ids"][task["id"]] = {
+                "id": task["id"], "title": task["title"], "plan": task["plan"], "event_id": event_id,
+            }
+            if task["jira__jira_key"]:
+                targets["jira_keys"].add(task["jira__jira_key"])
+    for pid, key in linked.values_list("milestone__project_id", "jira_key"):
+        choices[pid]["jira_keys"].add(key)
+    return choices
+
+
+def note_metadata(note):
+    metadata = getattr(note, "metadata", None)
+    return {key: getattr(metadata, key, []) for key in ("tags", *LINK_FIELDS)}
+
+
+def visible_links(values, choices):
+    # Deleted targets and links from a former event group must not leak through history.
+    return {key: [value for value in values.get(key, []) if value in choices.get(key, ())]
+            for key in LINK_FIELDS}
+
+
+def save_metadata(note, data):
+    changes = {}
+    for key in ("tags", *LINK_FIELDS):
+        if key not in data:
+            continue
+        raw = data[key]
+        limit = 10 if key == "tags" else 20
+        require(isinstance(raw, list) and len(raw) <= limit, f"{key} 应为最多 {limit} 项的数组")
+        if key in ("tags", "jira_keys"):
+            length = 24 if key == "tags" else 100
+            values = [text_field({key: item}, key, limit=length, required=True) for item in raw]
+            require(all(value.isprintable() for value in values), f"{key} 含无效字符")
+        else:
+            values = [integer(value, key) for value in raw]
+        changes[key] = list(dict.fromkeys(values))
+    if not changes:
+        return
+    if any(changes.get(key) for key in LINK_FIELDS):
+        choices = available_links([note.project_id], [changes])[note.project_id]
+        for key in LINK_FIELDS:
+            require(all(value in choices[key] for value in changes.get(key, [])),
+                    "请选择本项目当前可见的事件、整改待办或 Jira 工单")
+        # A shared task can be deleted through another project's view after our snapshot read.
+        if changes.get("remediation_ids"):
+            locked = list(RemediationTask.objects.select_for_update().filter(
+                pk__in=changes["remediation_ids"]
+            ).order_by("pk").values_list("pk", flat=True))
+            require(len(locked) == len(changes["remediation_ids"]), "整改待办已删除，请刷新后重试", 409)
+    metadata = getattr(note, "metadata", None) or ProjectNoteMetadata(note=note)
+    for key, values in changes.items():
+        setattr(metadata, key, values)
+    metadata.save()
+
+
+def note_rows(user):
+    favorites = ProjectNote.objects.filter(pk=OuterRef("pk"), favorites=user)
+    return (
+        ProjectNote.objects.filter(deleted_at__isnull=True, project__deleted_at__isnull=True)
+        .select_related("project", "author", "updated_by", "metadata")
+        .annotate(is_favorite=Exists(favorites))
+        .prefetch_related(Prefetch(
+            "attachments",
+            queryset=ProjectNoteAttachment.objects.select_related("uploader").order_by("created_at", "pk"),
+        ))
+        .order_by("-pinned", "-updated_at", "-pk")
+    )
+
+
+def matching_jira_notes(rows, keyword):
+    # A stale JSON entry must not make a note searchable by a no-longer-visible ticket.
+    candidates = rows.filter(metadata__jira_keys__icontains=keyword).order_by().values_list(
+        "pk", "project_id", "metadata__jira_keys"
+    )
+    matches = {}
+    term = keyword.casefold()
+    for pk, pid, keys in candidates:
+        selected = [key for key in keys if term in key.casefold()]
+        if selected:
+            matches[pk] = (pid, selected)
+    if not matches:
+        return []
+    choices = available_links(
+        {pid for pid, _ in matches.values()}, [{"jira_keys": keys} for _, keys in matches.values()]
+    )
+    return [pk for pk, (pid, keys) in matches.items() if not choices[pid]["jira_keys"].isdisjoint(keys)]
+
+
+def filter_notes(rows, params, *, cross_project=False):
+    category = params.get("category", "").strip()
+    if category:
+        require(category in NOTE_CATEGORIES, "category 取值无效")
+        rows = rows.filter(category=category)
+    tag = params.get("tag", "").strip()
+    if tag:
+        require(len(tag) <= 24, "标签最多 24 个字符")
+        rows = rows.filter(metadata__tags__contains=[tag])
+    if params.get("favorite") == "1":
+        rows = rows.filter(is_favorite=True)
+    if params.get("pinned") == "1":
+        rows = rows.filter(pinned=True)
+    keyword = params.get("q", "").strip()
+    if keyword:
+        require(len(keyword) <= 200, "搜索内容最多 200 个字符")
+        matching_files = ProjectNoteAttachment.objects.filter(note_id=OuterRef("pk"), filename__icontains=keyword)
+        query = Q(title__icontains=keyword) | Q(content__icontains=keyword)
+        query |= Q(metadata__tags__icontains=keyword) | Exists(matching_files)
+        query |= Q(pk__in=matching_jira_notes(rows, keyword))
+        if cross_project:
+            query |= Q(project__name__icontains=keyword)
+        rows = rows.filter(query)
+    return rows
+
+
 def note_audit_data(note):
     return {
         "id": note.pk,
@@ -139,17 +308,36 @@ def note_audit_data(note):
         "pinned": note.pinned,
         "author": note.author.username,
         "updated_by": note.updated_by.username if note.updated_by_id else "",
+        "updated_at": stamp(note.updated_at),
         "version": note.version,
+        "attachments": [att.filename for att in note.attachments.all()],
+        **note_metadata(note),
     }
 
 
-def note_json(note, user, project, *, attachments=None):
+def note_list(rows, user):
+    items = list(rows)
+    choices = available_links({note.project_id for note in items}, [note_metadata(note) for note in items])
+    return [note_json(note, user, note.project, choices=choices[note.project_id]) for note in items]
+
+
+def note_json(note, user, project, *, attachments=None, choices=None):
     can_pin = can_pin_note(user, project)
     can_edit = can_pin or note.author_id == user.pk
     att_rows = attachments if attachments is not None else note.attachments.all()
+    metadata = note_metadata(note)
+    if choices is None:
+        choices = available_links([project.pk], [metadata])[project.pk]
+    links = visible_links(metadata, choices)
     return {
         "id": note.pk,
         "project_id": note.project_id,
+        "project_name": project.name,
+        "tags": metadata["tags"],
+        "favorite": getattr(note, "is_favorite", False),
+        **links,
+        "events": [choices["event_ids"][eid] for eid in links["event_ids"]],
+        "remediations": [choices["remediation_ids"][tid] for tid in links["remediation_ids"]],
         "title": note.title,
         "category": note.category,
         "content": note.content,
@@ -168,6 +356,7 @@ def note_json(note, user, project, *, attachments=None):
     }
 
 
+@never_cache
 @endpoint("GET POST PATCH DELETE")
 @transaction.atomic
 def notes(request, data, project_id, pk=None):
@@ -178,29 +367,12 @@ def _notes(request, data, project_id, pk, method, *, with_files=False):
     permit(request.user.is_active)
     projects = Project.objects if method == "GET" else Project.objects.select_for_update()
     project = projects.get(pk=project_id)
-    att_prefetch = Prefetch(
-        "attachments",
-        queryset=ProjectNoteAttachment.objects.select_related("uploader").order_by("created_at", "pk"),
-    )
-    rows = (
-        ProjectNote.objects.filter(project=project, deleted_at__isnull=True)
-        .select_related("author", "updated_by")
-        .prefetch_related(att_prefetch)
-        .order_by("-pinned", "-updated_at", "-pk")
-    )
+    verify_note_actor(request.user)
+    rows = note_rows(request.user).filter(project=project)
     if method == "GET":
         if pk is not None:
             return note_json(rows.get(pk=pk), request.user, project)
-        keyword = request.GET.get("q", "").strip()
-        if keyword:
-            rows = rows.filter(Q(title__icontains=keyword) | Q(content__icontains=keyword))
-        category = request.GET.get("category", "").strip()
-        if category:
-            require(category in NOTE_CATEGORIES, "category 取值无效")
-            rows = rows.filter(category=category)
-        if request.GET.get("pinned") == "1":
-            rows = rows.filter(pinned=True)
-        return [note_json(row, request.user, project) for row in rows]
+        return note_list(filter_notes(rows, request.GET), request.user)
 
     require((method == "POST") == (pk is None), "无效路径", 405)
     can_pin = can_pin_note(request.user, project)
@@ -219,10 +391,10 @@ def _notes(request, data, project_id, pk, method, *, with_files=False):
             updated_by=request.user,
         )
         note.save()
-        after = note_audit_data(note)
-        audit(request.user, "create", note, after=after)
+        save_metadata(note, data)
         if with_files:
-            return note
+            return note, None
+        audit(request.user, "create", note, after=note_audit_data(note))
         return note_json(note, request.user, project, attachments=[]), 201
 
     if with_files:
@@ -260,13 +432,14 @@ def _notes(request, data, project_id, pk, method, *, with_files=False):
     note.content = text_field(data, "content", note.content, limit=10000, required=True)
     note.updated_by = request.user
     save_change(note)
-    after = note_audit_data(note)
-    audit(request.user, "update", note, before=before, after=after)
+    save_metadata(note, data)
     if with_files:
-        return note
+        return note, before
+    audit(request.user, "update", note, before=before, after=note_audit_data(note))
     return note_json(note, request.user, project)
 
 
+@never_cache
 @endpoint("GET POST DELETE", json_body=False)
 @transaction.atomic
 def attachments(request, data, project_id, note_id, att_id=None):
@@ -281,6 +454,7 @@ def attachments(request, data, project_id, note_id, att_id=None):
     project = projects.get(pk=project_id)
     notes_qs = ProjectNote.objects if method == "GET" else ProjectNote.objects.select_for_update()
     note = notes_qs.get(pk=note_id, project=project, deleted_at__isnull=True)
+    verify_note_actor(request.user)
 
     if method == "GET":
         att = ProjectNoteAttachment.objects.select_related("uploader").get(pk=att_id, note=note)
@@ -296,17 +470,24 @@ def attachments(request, data, project_id, note_id, att_id=None):
 
     permit(can_edit_note(request.user, project, note))
 
+    before = note_audit_data(note)
     if method == "DELETE":
         _delete_file(request, project, note, att_id)
         note.updated_by = request.user
         save_change(note)
+        audit(request.user, "update", note, before=before, after=note_audit_data(note))
         return None, 204
 
     files = request.FILES.getlist("file")
     require(len(files) == 1, "请选择一个上传文件")
     att = _add_file(request, project, note, files[0])
-    note.updated_by = request.user
-    save_change(note)
+    try:
+        note.updated_by = request.user
+        save_change(note)
+        audit(request.user, "update", note, before=before, after=note_audit_data(note))
+    except Exception:
+        remove_stored_file(att.storage_key)
+        raise
     return attachment_json(att), 201
 
 
@@ -389,6 +570,7 @@ def _add_file(request, project, note, uploaded):
     return att
 
 
+@never_cache
 @endpoint("POST", json_body=False)
 def save_with_attachments(request, data, project_id):
     """Save the text and the attachment delta together, after the version check."""
@@ -407,12 +589,13 @@ def save_with_attachments(request, data, project_id):
     stored = []
     try:
         with transaction.atomic():
-            note = _notes(request, payload, project_id, pk, "PATCH" if pk else "POST", with_files=True)
+            note, before = _notes(request, payload, project_id, pk, "PATCH" if pk else "POST", with_files=True)
             for att_id in sorted(removed):
                 _delete_file(request, note.project, note, att_id)
             for uploaded in files:
                 att = _add_file(request, note.project, note, uploaded)
                 stored.append(att.storage_key)
+            audit(request.user, "update" if pk else "create", note, before=before, after=note_audit_data(note))
             return note_json(note, request.user, note.project), 200 if pk else 201
     except Exception:
         # Database rollback cannot remove files already written by earlier parts.

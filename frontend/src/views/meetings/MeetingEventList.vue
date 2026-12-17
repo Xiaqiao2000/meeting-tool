@@ -1,15 +1,19 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import CompactPagination from '@/components/CompactPagination.vue'
+import JiraStatus from '@/components/JiraStatus.vue'
 import { useClientPagination } from '@/composables/useClientPagination'
 import type { MeetingEvent } from '@/api/types'
-import { formatDateTime } from '@/utils/format'
+import { formatDateTime, jiraFields } from '@/utils/format'
 
 const props = defineProps<{ events?: MeetingEvent[] }>()
 const page = useClientPagination(computed(() => props.events ?? []), 8)
 const openId = ref<number | null>(null)
 const selected = computed(() => page.items.value.find(e => e.id === openId.value))
-const taskPage = useClientPagination(computed(() => selected.value?.tasks ?? []), 8)
+const tasks = computed(() =>
+  (selected.value?.tasks ?? []).map(task => ({ ...task, ...jiraFields(task) }))
+)
+const taskPage = useClientPagination(tasks, 8)
 watch([openId, page.page], () => taskPage.resetPage())
 </script>
 
@@ -37,6 +41,9 @@ watch([openId, page.page], () => taskPage.resetPage())
           <span class="t-3">{{ t.plan === 'short' ? '短期' : '长期' }}</span>
           {{ t.title }} · {{ t.assignee_name }} · {{ t.done ? '已完成' : '未完成' }}<span v-if="t.due_date"> · 截止 {{ t.due_date }}</span>
           <span v-if="t.block_reason && !t.done"> · 阻塞 {{ t.block_reason }}</span>
+          <div v-if="t.jira_key" class="mt-1">
+            <JiraStatus :item="t" />
+          </div>
         </li></ul>
         <CompactPagination v-model:page="taskPage.page.value" :page-size="taskPage.pageSize.value" :total="ev.tasks.length" unit="条待办" />
       </div>

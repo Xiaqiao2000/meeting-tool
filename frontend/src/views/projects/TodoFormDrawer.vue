@@ -43,6 +43,26 @@ const form = reactive({
   start_date: '',
   end_date: '',
   description: '',
+  progress: '',
+  outcome: '',
+  impact: '',
+  next_steps: '',
+  block_reason: ''
+})
+
+const initialSnapshot = reactive({
+  title: '',
+  milestone_id: 0 as number,
+  assignee: '',
+  priority: 'medium' as TodoPriority,
+  status: 'open' as TodoStatus,
+  start_date: '',
+  end_date: '',
+  description: '',
+  progress: '',
+  outcome: '',
+  impact: '',
+  next_steps: '',
   block_reason: ''
 })
 
@@ -52,8 +72,59 @@ const errors = reactive({
   assignee: '',
   date: '',
   description: '',
+  progress: '',
+  outcome: '',
+  impact: '',
+  next_steps: '',
   block_reason: ''
 })
+
+const extendedOpen = ref(false)
+
+const filledExtendedCount = computed(
+  () =>
+    [form.progress, form.outcome, form.impact, form.next_steps].filter((v) => Boolean(v.trim()))
+      .length
+)
+
+const hasExtendedFields = computed(() => filledExtendedCount.value > 0)
+
+const isDirty = computed(
+  () =>
+    form.title.trim() !== initialSnapshot.title ||
+    Number(form.milestone_id) !== initialSnapshot.milestone_id ||
+    form.assignee !== initialSnapshot.assignee ||
+    form.priority !== initialSnapshot.priority ||
+    form.status !== initialSnapshot.status ||
+    form.start_date !== initialSnapshot.start_date ||
+    form.end_date !== initialSnapshot.end_date ||
+    form.description.trim() !== initialSnapshot.description ||
+    form.progress.trim() !== initialSnapshot.progress ||
+    form.outcome.trim() !== initialSnapshot.outcome ||
+    form.impact.trim() !== initialSnapshot.impact ||
+    form.next_steps.trim() !== initialSnapshot.next_steps ||
+    form.block_reason.trim() !== initialSnapshot.block_reason
+)
+
+function syncInitialSnapshot() {
+  initialSnapshot.title = form.title.trim()
+  initialSnapshot.milestone_id = Number(form.milestone_id)
+  initialSnapshot.assignee = form.assignee
+  initialSnapshot.priority = form.priority
+  initialSnapshot.status = form.status
+  initialSnapshot.start_date = form.start_date
+  initialSnapshot.end_date = form.end_date
+  initialSnapshot.description = form.description.trim()
+  initialSnapshot.progress = form.progress.trim()
+  initialSnapshot.outcome = form.outcome.trim()
+  initialSnapshot.impact = form.impact.trim()
+  initialSnapshot.next_steps = form.next_steps.trim()
+  initialSnapshot.block_reason = form.block_reason.trim()
+}
+
+function onExtendedToggle(event: Event) {
+  extendedOpen.value = (event.target as HTMLDetailsElement).open
+}
 
 const isEdit = computed(() => Boolean(props.todo?.id))
 
@@ -128,6 +199,15 @@ const canMarkDoneInForm = computed(() => {
   )
 })
 
+const isEventsGroupProject = computed(() => {
+  if (!props.project) return false
+  if (props.project.group_kind !== undefined) return props.project.group_kind === 'events'
+  if (props.project.group_id !== null && props.project.group_id !== undefined) {
+    return store.state.groups.find((g) => g.id === props.project?.group_id)?.kind === 'events'
+  }
+  return false
+})
+
 const statusSelectOptions = computed(() => {
   if (!props.todo) {
     return [
@@ -136,14 +216,16 @@ const statusSelectOptions = computed(() => {
     ]
   }
   if (props.todo.status === 'done') {
-    const canReopen = canMarkDoneInForm.value
+    const canReopen = canMarkDoneInForm.value && !isEventsGroupProject.value
     return [
       { value: 'done' as TodoStatus, label: '已完成', disabled: false },
       {
         value: 'open' as TodoStatus,
-        label: canReopen
-          ? '未开始（取消完成）'
-          : '未开始（无权或已改派）',
+        label: isEventsGroupProject.value
+          ? '未开始（项目已切入事件维护，不可重开）'
+          : canReopen
+            ? '未开始（取消完成）'
+            : '未开始（无权或已改派）',
         disabled: !canReopen
       }
     ]
@@ -167,12 +249,16 @@ function resetErrors() {
   errors.assignee = ''
   errors.date = ''
   errors.description = ''
+  errors.progress = ''
+  errors.outcome = ''
+  errors.impact = ''
+  errors.next_steps = ''
   errors.block_reason = ''
 }
 
 watch(
-  () => props.open,
-  (val) => {
+  [() => props.open, () => props.todo?.id],
+  ([val]) => {
     if (!val) return
     resetErrors()
     if (props.todo) {
@@ -184,7 +270,12 @@ watch(
       form.start_date = props.todo.start_date || ''
       form.end_date = props.todo.end_date || ''
       form.description = props.todo.description || ''
+      form.progress = props.todo.progress || ''
+      form.outcome = props.todo.outcome || ''
+      form.impact = props.todo.impact || ''
+      form.next_steps = props.todo.next_steps || ''
       form.block_reason = props.todo.block_reason || ''
+      extendedOpen.value = hasExtendedFields.value
     } else {
       const defaultMs =
         props.defaultMilestoneId && props.milestones.some((m) => m.id === props.defaultMilestoneId)
@@ -205,8 +296,14 @@ watch(
       form.start_date = todayStr()
       form.end_date = ''
       form.description = ''
+      form.progress = ''
+      form.outcome = ''
+      form.impact = ''
+      form.next_steps = ''
       form.block_reason = ''
+      extendedOpen.value = false
     }
+    syncInitialSnapshot()
   }
 )
 
@@ -282,9 +379,39 @@ function validate(): boolean {
     ok = false
   }
 
+  let hasExtendedError = false
+  if (form.progress.trim().length > 2000 || form.progress.length > 2000) {
+    errors.progress = '当前进展不能超过 2000 字'
+    ok = false
+    hasExtendedError = true
+  }
+  if (form.outcome.trim().length > 2000 || form.outcome.length > 2000) {
+    errors.outcome = '交付成果不能超过 2000 字'
+    ok = false
+    hasExtendedError = true
+  }
+  if (form.impact.trim().length > 2000 || form.impact.length > 2000) {
+    errors.impact = '影响评估不能超过 2000 字'
+    ok = false
+    hasExtendedError = true
+  }
+  if (form.next_steps.trim().length > 2000 || form.next_steps.length > 2000) {
+    errors.next_steps = '后续推进不能超过 2000 字'
+    ok = false
+    hasExtendedError = true
+  }
+  if (hasExtendedError) {
+    extendedOpen.value = true
+  }
+
   if (form.block_reason.trim().length > 200) {
     errors.block_reason = '阻塞原因不能超过 200 字'
     ok = false
+  }
+
+  if (props.todo?.status === 'done' && form.status !== 'done' && isEventsGroupProject.value) {
+    store.toast('项目已切入事件维护分组，历史普通待办不支持重新打开', 'error')
+    return false
   }
 
   return ok
@@ -312,6 +439,10 @@ async function handleSave(andJira = false) {
       start_date: form.start_date ? form.start_date : null,
       end_date: form.end_date ? form.end_date : null,
       description: form.description.trim(),
+      progress: form.progress.trim(),
+      outcome: form.outcome.trim(),
+      impact: form.impact.trim(),
+      next_steps: form.next_steps.trim(),
       block_reason: form.block_reason.trim(),
       ...meetingExtra
     }
@@ -353,8 +484,9 @@ async function handleSave(andJira = false) {
 <template>
   <AppDrawer :open="open" :title="isEdit ? '编辑待办' : '新增待办'" width="640px" @close="emit('close')">
     <form @submit.prevent="handleSave(false)">
-      <div v-if="project" class="mb-3 t-xs t-3 project-meta-line">
-        所属项目：<b class="t-1">{{ project.name }}</b>
+      <div v-if="project" class="mb-3 t-xs t-3 project-meta-line flex items-center justify-between gap-2">
+        <span>所属项目：<b class="t-1">{{ project.name }}</b></span>
+        <span v-if="isEdit && isDirty" class="tag tag-warning">未保存修改</span>
       </div>
 
       <div class="form-item">
@@ -491,6 +623,88 @@ async function handleSave(andJira = false) {
         </div>
       </div>
 
+      <details
+        class="form-item extended-details"
+        :open="extendedOpen"
+        @toggle="onExtendedToggle"
+      >
+        <summary class="extended-summary">
+          <span class="extended-summary-title">进展、成果与影响补充（可选）</span>
+          <span v-if="filledExtendedCount > 0" class="tag tag-processing extended-count-tag t-num">
+            已填 {{ filledExtendedCount }}/4
+          </span>
+        </summary>
+        <div class="extended-grid">
+          <div class="extended-field">
+            <label class="form-label">当前进展</label>
+            <textarea
+              v-model="form.progress"
+              rows="2"
+              maxlength="2000"
+              class="textarea extended-textarea"
+              :class="{ 'input-error': errors.progress }"
+              placeholder="推进节点、已完成动作或阶段进展（选填）"
+              @input="errors.progress = ''"
+            />
+            <div class="flex justify-between items-center">
+              <div class="form-error" :class="{ show: Boolean(errors.progress) }">{{ errors.progress }}</div>
+              <div class="form-tip tip-count t-num">{{ form.progress.length }}/2000</div>
+            </div>
+          </div>
+
+          <div class="extended-field">
+            <label class="form-label">交付成果</label>
+            <textarea
+              v-model="form.outcome"
+              rows="2"
+              maxlength="2000"
+              class="textarea extended-textarea"
+              :class="{ 'input-error': errors.outcome }"
+              placeholder="产出文档、上线变更、脚本或结论（选填）"
+              @input="errors.outcome = ''"
+            />
+            <div class="flex justify-between items-center">
+              <div class="form-error" :class="{ show: Boolean(errors.outcome) }">{{ errors.outcome }}</div>
+              <div class="form-tip tip-count t-num">{{ form.outcome.length }}/2000</div>
+            </div>
+          </div>
+
+          <div class="extended-field">
+            <label class="form-label">影响评估</label>
+            <textarea
+              v-model="form.impact"
+              rows="2"
+              maxlength="2000"
+              class="textarea extended-textarea"
+              :class="{ 'input-error': errors.impact }"
+              placeholder="业务/系统影响范围、收益或风险变化（选填）"
+              @input="errors.impact = ''"
+            />
+            <div class="flex justify-between items-center">
+              <div class="form-error" :class="{ show: Boolean(errors.impact) }">{{ errors.impact }}</div>
+              <div class="form-tip tip-count t-num">{{ form.impact.length }}/2000</div>
+            </div>
+          </div>
+
+          <div class="extended-field">
+            <label class="form-label">后续推进</label>
+            <textarea
+              v-model="form.next_steps"
+              rows="2"
+              maxlength="2000"
+              class="textarea extended-textarea"
+              :class="{ 'input-error': errors.next_steps }"
+              placeholder="下一步计划、待协同事项或跟进时间点（选填）"
+              @input="errors.next_steps = ''"
+            />
+            <div class="flex justify-between items-center">
+              <div class="form-error" :class="{ show: Boolean(errors.next_steps) }">{{ errors.next_steps }}</div>
+              <div class="form-tip tip-count t-num">{{ form.next_steps.length }}/2000</div>
+            </div>
+          </div>
+        </div>
+      </details>
+
       <div class="form-item form-item-last">
         <label class="form-label">阻塞原因</label>
         <textarea
@@ -541,6 +755,67 @@ async function handleSave(andJira = false) {
 }
 .block-textarea {
   min-height: clamp(64px, 4.5em, 96px);
+}
+.extended-details {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-subtle, #f8fafc);
+  padding: var(--sp-2) var(--sp-3);
+}
+.extended-details[open] {
+  border-color: var(--primary-border);
+  background: var(--bg-card);
+}
+.extended-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  cursor: pointer;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-1);
+  user-select: none;
+  list-style: none;
+}
+.extended-summary::-webkit-details-marker {
+  display: none;
+}
+.extended-summary-title::before {
+  content: '▸';
+  display: inline-block;
+  margin-right: 6px;
+  color: var(--text-2);
+  transition: transform 0.14s ease;
+}
+.extended-details[open] .extended-summary-title::before {
+  transform: rotate(90deg);
+  color: var(--primary);
+}
+.extended-count-tag {
+  flex-shrink: 0;
+}
+.extended-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-3);
+  margin-top: var(--sp-3);
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--border-2);
+}
+.extended-field {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.extended-textarea {
+  min-height: 60px;
+  resize: vertical;
+}
+@media (max-width: 560px) {
+  .extended-grid {
+    grid-template-columns: 1fr;
+  }
 }
 .tip-count {
   margin-left: auto;

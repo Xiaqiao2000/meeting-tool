@@ -66,7 +66,7 @@ ul,ol{list-style:none}
 .btn-lg{min-height:var(--ctl-lg);padding:0.3em var(--sp-6);font-size:var(--fs-h3);border-radius:var(--radius)}
 .btn-sm{min-height:var(--ctl-sm);padding:0.18em var(--sp-2);font-size:var(--fs-xs)}
 .btn-block{width:100%}
-.btn[disabled]{background:var(--border-2);border-color:var(--border);color:var(--text-4);cursor:not-allowed}
+.btn[disabled]{background:var(--fill-muted);border-color:var(--border);color:var(--text-4);cursor:not-allowed}
 
 /* ============================================================
    二、表单
@@ -107,7 +107,7 @@ ul,ol{list-style:none}
 .tag{display:inline-flex;align-items:center;min-height:var(--ctl-xs);height:auto;
   padding:0.15em var(--sp-2);border-radius:var(--radius-sm);font-size:var(--fs-xs);
   line-height:1.25;font-weight:400;white-space:nowrap}
-.tag-default{background:var(--border-2);color:var(--text-2)}
+.tag-default{background:var(--fill-muted);color:var(--text-2)}
 .tag-processing{background:var(--info-bg);color:var(--info-text)}
 .tag-event-group{background:var(--primary-active);color:var(--bg-card);font-weight:600;flex:none}
 .tag-success{background:var(--success-bg);color:var(--success-text)}
@@ -123,10 +123,16 @@ ul,ol{list-style:none}
    ============================================================ */
 .table-wrap{overflow-x:auto}
 .table{width:100%;border-collapse:collapse;font-size:var(--fs-body)}
-.table th{background:var(--bg-hover);color:var(--text-2);font-weight:600;text-align:left;
-  padding:var(--sp-3) var(--sp-4);border-bottom:1px solid var(--border);white-space:nowrap}
+.table th{background:var(--table-head-bg,var(--bg-hover));color:var(--text-2);font-weight:600;text-align:left;
+  padding:var(--sp-3) var(--sp-4);border-bottom:1px solid var(--table-head-line,var(--border));white-space:nowrap}
 .table td{padding:var(--sp-3) var(--sp-4);border-bottom:1px solid var(--border-2);color:var(--text-1);overflow-wrap:break-word}
-.table tbody tr:hover{background:var(--bg-hover)}
+/* 只给长表添加淡色隔行底纹。零优先级保留各页面的选中、异常和展开状态。 */
+@media screen {
+  :where(.table, .breakdown-table) > :where(tbody:has(> tr:nth-child(5))) > :where(tr:nth-child(even)) {
+    background-color:var(--table-band,transparent);
+  }
+}
+.table tbody tr:hover{background:var(--table-hover,var(--bg-hover))}
 .table tbody tr.selected{background:var(--primary-bg)}
 .table .col-op{text-align:right;white-space:nowrap}
 .table .link{color:var(--primary);cursor:pointer;margin-right:var(--sp-3)}
@@ -218,7 +224,7 @@ ul,ol{list-style:none}
 .tabs .tab{min-height:var(--ctl-lg);height:auto;padding-block:0.35em;display:flex;align-items:center;font-size:var(--fs-body);
   color:var(--text-2);cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px}
 .tabs .tab.active{color:var(--primary);border-bottom-color:var(--primary);font-weight:500}
-.tabs-pill{display:inline-flex;background:var(--border-2);border-radius:var(--radius);padding:2px}
+.tabs-pill{display:inline-flex;background:var(--fill-muted);border-radius:var(--radius);padding:2px}
 .tabs-pill .tab{padding:0.15em var(--sp-3);min-height:var(--ctl-sm);height:auto;display:flex;align-items:center;
   border-radius:var(--radius-sm);font-size:var(--fs-sm);color:var(--text-2);cursor:pointer}
 .tabs-pill .tab.active{background:var(--bg-card);color:var(--text-1);box-shadow:var(--shadow-1)}
@@ -271,7 +277,7 @@ ul,ol{list-style:none}
 .empty{text-align:center;padding:var(--sp-10) var(--sp-5);color:var(--text-3)}
 .empty .ico{font-size:44px;margin-bottom:var(--sp-3);opacity:.6}
 .empty p{font-size:var(--fs-body);margin-bottom:var(--sp-4)}
-.skeleton{background:var(--border-2);border-radius:var(--radius-sm);
+.skeleton{background:var(--fill-muted);border-radius:var(--radius-sm);
   height:14px;margin-bottom:var(--sp-3);animation:sk 1.2s infinite}
 @keyframes sk{50%{opacity:.45}}
 .result{text-align:center;padding:var(--sp-10) var(--sp-5)}

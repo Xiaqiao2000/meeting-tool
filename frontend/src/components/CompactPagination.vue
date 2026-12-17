@@ -11,6 +11,7 @@ const props = withDefaults(
     compact?: boolean
     hideSinglePage?: boolean
     showTotal?: boolean
+    sliderLabel?: string
   }>(),
   {
     unit: '条',
@@ -80,6 +81,19 @@ function handlePageSizeChange(event: Event) {
       </span>
     </div>
 
+    <input
+      v-if="sliderLabel && totalPages > 1"
+      class="cpg-slider"
+      type="range"
+      min="1"
+      :max="totalPages"
+      step="1"
+      :value="currentPage"
+      :aria-label="sliderLabel"
+      :aria-valuetext="`第 ${currentPage} 页，共 ${totalPages} 页`"
+      @input="goTo(($event.target as HTMLInputElement).valueAsNumber)"
+    />
+
     <div class="cpg-controls">
       <select
         v-if="pageSizes && pageSizes.length > 0"
@@ -147,6 +161,15 @@ function handlePageSizeChange(event: Event) {
 
 .cpg-page-stat {
   margin-left: 2px;
+}
+
+.cpg-slider {
+  width: clamp(9rem, 26%, 22rem);
+  max-width: 100%;
+  height: var(--ctl-sm);
+  margin: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
 }
 
 .cpg-controls {

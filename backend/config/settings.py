@@ -22,8 +22,8 @@ MIDDLEWARE = [
 ]
 DATABASES = {
     "default": {
-        "ENGINE": ("config.mysql_relations" if os.environ.get("OPS_DB_APPLICATION_RELATIONS") == "true"
-                   else "mysql.connector.django"),
+        # Every installation, including an empty database, uses application-managed relations.
+        "ENGINE": "config.mysql_relations",
         "NAME": os.environ["OPS_DB_NAME"],
         "USER": os.environ["OPS_DB_USER"],
         "PASSWORD": os.environ["OPS_DB_PASSWORD"],

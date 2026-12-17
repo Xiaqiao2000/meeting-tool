@@ -18,6 +18,9 @@ from .http import (
     endpoint,
     integer,
     permit,
+    person,
+    save_change,
+    version,
     positive_query_int,
     require,
     text_field,
@@ -27,8 +30,10 @@ from .login_encryption import issue_challenge, open_password
 from .runtime_log import event
 from .public_login import LoginLimit
 from .jira_permissions import jira_account
-from .models import Audit, Person, ProjectGroup, Todo
-from .read import group_json, person_json, project_list, project_list_query
+from .audit_retention import visible_audits
+from .models import Person, Project, ProjectGroup, Todo
+from .projects import project_manager, write_todo
+from .read import group_json, person_json, project_json, project_list, project_list_query
 from .remediation import visible_tasks
 
 
@@ -57,8 +62,10 @@ def session_data(request):
         result["people"] = directory_rows(request.user)
         result["groups"] = [group_json(g) for g in ProjectGroup.objects.all()]
         if request.GET.get("view") == "projects":
+            from .analytics import add_health
+
             with transaction.atomic():
-                result["projects"] = project_list(project_list_query())
+                result["projects"] = add_health(project_list(project_list_query()), request.user)
     return result
 
 
@@ -132,6 +139,56 @@ def authorize_person_change(actor, target, fields, *, importing=False):
                 "请保留当前账号的角色和启用状态")
 
 
+def unfinished_todos(user):
+    return Todo.objects.filter(assignee=user, deleted=False, milestone__project__deleted_at__isnull=True).exclude(
+        status="done"
+    )
+
+
+def pending_remediation(user):
+    return visible_tasks().filter(assignee=user, done=False).exists()
+
+
+def transfer_todos(request, target, rows):
+    require(isinstance(rows, list), "请提供待办转交清单")
+    require(not pending_remediation(target), "请先转交未完成的整改待办", 409)
+    plan = {}
+    for row in rows:
+        require(isinstance(row, dict), "转交清单格式错误")
+        pk = integer(row.get("id"), "id")
+        require(pk not in plan, "转交清单包含重复待办")
+        plan[pk] = row
+    tasks = list(unfinished_todos(target).select_related("milestone").order_by("milestone__project_id", "pk"))
+    require(plan.keys() == {t.pk for t in tasks}, "待办清单已变更，请重新发起停用", 409)
+    grouped = {}
+    for task in tasks:
+        version(task, plan[task.pk])
+        grouped.setdefault(task.milestone.project_id, []).append(task)
+    # Lock projects in a stable order. Never replace the current followers
+    # with a list from the browser.
+    for pid, group in grouped.items():
+        project = Project.objects.select_for_update().get(pk=pid)
+        permit(project_manager(request.user, project))
+        before = project_json(project)
+        recipients = {}
+        for task in group:
+            name = plan[task.pk].get("assignee")
+            require(isinstance(name, str) and name, "请选择接收人")
+            if name not in recipients:
+                user = person(name)
+                require(user.pk != target.pk, "接收人不能是被停用人员")
+                permit(request.user.effective_role == "admin" or user.username.casefold() != "admin")
+                recipients[name] = user
+        additions = [u for u in recipients.values() if u.username not in before["followers"]]
+        if additions:
+            project.followers.add(*additions)
+            save_change(project)
+            audit(request.user, "update", project, before=before, after=project_json(project))
+        for task in group:
+            row = plan[task.pk]
+            write_todo(request, {"version": row["version"], "assignee": row["assignee"]}, task.pk, task.milestone)
+
+
 def set_person_fields(u, data):
     u.first_name = text_field(data, "name", u.first_name, 150)
     u.department = text_field(data, "dept", u.department, 30)
@@ -144,14 +201,8 @@ def set_person_fields(u, data):
         u.role = choice(data, "role", u.role, ("sre", "member"))
     active = boolean(data.get("active", u.is_active), "active")
     if not active and u.pk:
-        require(
-            not Todo.objects.filter(assignee=u, deleted=False, milestone__project__deleted_at__isnull=True)
-            .exclude(status="done")
-            .exists(),
-            "请先转交未完成待办",
-            409,
-        )
-        require(not visible_tasks().filter(assignee=u, done=False).exists(), "请先转交未完成的整改待办", 409)
+        require(not unfinished_todos(u).exists(), "请先转交未完成待办", 409)
+        require(not pending_remediation(u), "请先转交未完成的整改待办", 409)
     u.is_active = active
 
 
@@ -186,15 +237,22 @@ def people_import(request, data):
     return {"count": len(rows)}
 
 
-@endpoint("PATCH")
+@endpoint("GET PATCH")
 @transaction.atomic
 def person_update(request, data, username):
     permit(manager(request.user))
+    if request.method == "GET":
+        target = Person.objects.get(username=username)
+        authorize_person_change(request.user, target, {"active": False})
+        return {"pending_remediation": pending_remediation(target)}
     u = Person.objects.select_for_update().get(username=username)
     authorize_person_change(request.user, u, data)
     if "mobile" in data and "previous_mobile" in data:
         require(data["previous_mobile"] == u.push_mobile, "手机号已变更，请刷新后重试", 409)
     before = person_json(u, include_mobile=True)
+    if "transfers" in data:
+        require(data.get("active") is False, "仅停用人员时可批量转交待办")
+        transfer_todos(request, u, data["transfers"])
     set_person_fields(u, data)
     u.save()
     after = person_json(u, include_mobile=True)
@@ -227,10 +285,11 @@ def groups(request, data, pk=None):
     return group_json(g), 200 if pk else 201
 
 
+@never_cache
 @endpoint("GET")
 def audit_log(request, data):
     permit(manager(request.user))
-    rows = Audit.objects.order_by("-pk")
+    rows = visible_audits().order_by("-pk")
     limit = positive_query_int(request.GET.get("limit", "500"), "limit")
     require(limit <= 500, "每次最多读取 500 条审计记录")
     if "before_id" in request.GET:

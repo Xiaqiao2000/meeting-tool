@@ -1,16 +1,27 @@
 <script setup lang="ts">
+import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ApiError } from '@/api/client'
 import AppModal from '@/components/AppModal.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import PushRuleEditor from './PushRuleEditor.vue'
-import { push, scheduleText, type PushContact, type PushPreview, type PushRule, type PushRun } from '@/api/push'
+import {
+  push,
+  scheduleText,
+  type PushContact,
+  type PushOverdueItem,
+  type PushPreview,
+  type PushRule,
+  type PushRuleKind,
+  type PushRun
+} from '@/api/push'
 import { useAppStore } from '@/stores/app'
 import { roleLabel } from '@/utils/format'
 
 const store = useAppStore()
 type Tab = 'rules' | 'runs' | 'contacts'
 type ContactScope = 'all' | 'sre'
+type RunFilter = 'all' | 'abnormal' | 'failed' | 'unknown' | 'skipped'
 
 const tabs: { key: Tab; label: string }[] = [
   { key: 'rules', label: '推送任务' },
@@ -23,6 +34,8 @@ const total = ref(0)
 const query = ref('')
 const search = ref('')
 const contactScope = ref<ContactScope>('all')
+const contactMissingOnly = ref(false)
+const runFilter = ref<RunFilter>('all')
 const rules = ref<PushRule[]>([])
 const runs = ref<PushRun[]>([])
 const contacts = ref<PushContact[]>([])
@@ -38,6 +51,7 @@ const refreshingConflict = ref(false)
 const busy = ref(false)
 const editing = ref<PushRule | null>(null)
 const editorOpen = ref(false)
+const savedWarningRule = ref<PushRule | null>(null)
 const deleting = ref<PushRule | null>(null)
 const contact = ref<PushContact | null>(null)
 const mobile = ref('')
@@ -74,27 +88,146 @@ function isOverdueRule(rule: Pick<PushRule, 'kind'> | null | undefined): boolean
   return rule?.kind === 'overdue_todo'
 }
 
+function isDueSoonRule(rule: Pick<PushRule, 'kind'> | null | undefined): boolean {
+  return rule?.kind === 'due_soon_todo'
+}
+
+function isTaskRule(rule: Pick<PushRule, 'kind'> | null | undefined): boolean {
+  return isOverdueRule(rule) || isDueSoonRule(rule)
+}
+
 function ruleKindLabel(rule: Pick<PushRule, 'kind'>): string {
-  return isOverdueRule(rule) ? '逾期提醒' : '总结提醒'
+  if (isDueSoonRule(rule)) return '临期提醒'
+  if (isOverdueRule(rule)) return '逾期提醒'
+  return '总结提醒'
+}
+
+function ruleKindTagClass(rule: Pick<PushRule, 'kind'>): string {
+  if (isDueSoonRule(rule)) return 'tag-warning'
+  if (isOverdueRule(rule)) return 'tag-error'
+  return 'tag-processing'
+}
+
+function ruleWarningsOf(rule: PushRule | null | undefined): string[] {
+  return Array.isArray(rule?.warnings) ? rule!.warnings.filter((w) => Boolean(w && w.trim())) : []
 }
 
 function ruleScopeSummary(rule: PushRule): { primary: string; secondary: string } {
-  if (!isOverdueRule(rule)) {
-    return { primary: `最近 ${rule.lookback_days} 天`, secondary: '未归档项目 SRE' }
-  }
   const gids = Array.isArray(rule.project_group_ids) ? rule.project_group_ids : []
+  if (!isTaskRule(rule)) {
+    const groupDesc = gids.length
+      ? `${gids.map((id) => store.groupName(id)).join('、')} · 未归档项目`
+      : '全部未归档项目'
+    return { primary: `最近 ${rule.lookback_days} 天`, secondary: groupDesc }
+  }
   const primary = gids.length
     ? gids.map((id) => store.groupName(id)).join('、')
     : '全部活跃项目'
+  if (isDueSoonRule(rule)) {
+    const secondary = rule.include_remediation
+      ? '今天至未来 3 天 · 含普通与整改待办'
+      : '今天至未来 3 天 · 仅普通待办'
+    return { primary, secondary }
+  }
   const secondary = rule.include_remediation ? '含普通待办与事件整改待办' : '仅普通待办'
   return { primary, secondary }
 }
 
-const isOverduePreview = computed(() => {
-  return preview.value?.kind === 'overdue_todo' || isOverdueRule(selected.value)
+const previewKind = computed<PushRuleKind>(() => {
+  const k = preview.value?.kind || selected.value?.kind
+  if (k === 'overdue_todo' || k === 'due_soon_todo') return k
+  return 'summary'
 })
 
-const previewOverdueItems = computed(() => preview.value?.overdue_items || [])
+const previewRuleId = computed<number | null>(() => {
+  const id = selected.value?.id
+  return typeof id === 'number' && id > 0 ? id : null
+})
+
+const isDueSoonPreview = computed(() => previewKind.value === 'due_soon_todo')
+const isOverduePreview = computed(() => previewKind.value === 'overdue_todo')
+const isTaskPreview = computed(() => isOverduePreview.value || isDueSoonPreview.value)
+
+const previewModalTitle = computed(() => {
+  if (isDueSoonPreview.value) return '待办临期提醒预览'
+  if (isOverduePreview.value) return '待办逾期提醒预览'
+  return '推送预览'
+})
+
+const previewLoadingText = computed(() => {
+  if (isDueSoonPreview.value) return '正在扫描今天至未来 3 天内到期的待办和责任人…'
+  if (isOverduePreview.value) return '正在扫描逾期待办和责任人…'
+  return '正在读取当前项目和收件人…'
+})
+
+const previewWarnings = computed(() => {
+  const list = preview.value?.warnings
+  return Array.isArray(list) ? list.filter((w) => Boolean(w && w.trim())) : []
+})
+
+const previewTaskItems = computed<PushOverdueItem[]>(() => {
+  const p = preview.value
+  if (!p) return []
+  if (Array.isArray(p.task_items) && p.task_items.length > 0) {
+    return p.task_items
+  }
+  const overdue = Array.isArray(p.overdue_items) ? p.overdue_items : []
+  const dueSoon = Array.isArray(p.due_soon_items) ? p.due_soon_items : []
+  if (overdue.length || dueSoon.length) {
+    return [...overdue, ...dueSoon]
+  }
+  return []
+})
+
+const previewDueSoonCount = computed(() => {
+  if (Array.isArray(preview.value?.due_soon_items)) return preview.value!.due_soon_items.length
+  return previewTaskItems.value.filter((item) => (item.days_left ?? -1) >= 0 && item.overdue_days <= 0).length
+})
+
+const previewOverdueCount = computed(() => {
+  if (Array.isArray(preview.value?.overdue_items)) return preview.value!.overdue_items.length
+  return previewTaskItems.value.filter((item) => item.overdue_days > 0 || (item.days_left ?? 0) < 0).length
+})
+
+function taskItemKindMeta(item: PushOverdueItem): { label: string; tagClass: string } {
+  if (item.kind === 'short') return { label: '短期整改', tagClass: 'tag-warning' }
+  if (item.kind === 'long') return { label: '长期整改', tagClass: 'tag-processing' }
+  if (item.kind === 'todo') return { label: '普通', tagClass: 'tag-default' }
+  if (item.task_type === 'remediation') return { label: '短期整改', tagClass: 'tag-warning' }
+  return { label: '普通', tagClass: 'tag-default' }
+}
+
+function taskItemTimingMeta(item: PushOverdueItem): { text: string; cls: string } {
+  if (item.overdue_days > 0 || (typeof item.days_left === 'number' && item.days_left < 0)) {
+    const days = item.overdue_days > 0 ? item.overdue_days : Math.abs(item.days_left || 0)
+    return { text: `逾期 ${days} 天`, cls: 't-error' }
+  }
+  if (item.days_left === 0) {
+    return { text: '今天到期（0 天）', cls: 't-due-today' }
+  }
+  if (typeof item.days_left === 'number' && item.days_left > 0) {
+    return { text: `剩余 ${item.days_left} 天`, cls: 't-primary' }
+  }
+  return { text: `${item.overdue_days} 天`, cls: item.overdue_days > 0 ? 't-error' : 't-2' }
+}
+
+function formatCountSummary(counts: {
+  due_soon_count?: number
+  overdue_count?: number
+  task_count?: number
+}): string {
+  const parts: string[] = []
+  if (counts.overdue_count && counts.overdue_count > 0) {
+    parts.push(`逾期 ${counts.overdue_count}`)
+  }
+  if (counts.due_soon_count && counts.due_soon_count > 0) {
+    parts.push(`临期 ${counts.due_soon_count}`)
+  }
+  if (!parts.length && counts.task_count && counts.task_count > 0) {
+    parts.push(`${counts.task_count} 项`)
+  }
+  return parts.join(' / ')
+}
 
 const previewMissingRecipients = computed(() => {
   return (preview.value?.recipients || []).filter((p) => !p.has_mobile)
@@ -110,18 +243,49 @@ const previewAllMissingMobile = computed(() => {
 })
 
 const previewPartialMissingMobile = computed(() => {
-  return isOverduePreview.value && previewMissingRecipients.value.length > 0 && previewHasAnyMobile.value
+  return isTaskPreview.value && previewMissingRecipients.value.length > 0 && previewHasAnyMobile.value
 })
 
 const canSendPreview = computed(() => {
   if (busy.value || refreshingConflict.value || sendConflict.value) return false
   if (!preview.value || !preview.value.gateway_configured) return false
-  if (!preview.value.recipients.length) return false
-  if (isOverduePreview.value) {
-    return previewHasAnyMobile.value
-  }
-  return previewMissingRecipients.value.length === 0
+  return previewHasAnyMobile.value
 })
+
+// Runs abnormal summary & client filter
+const runStats = computed(() => {
+  let failed = 0
+  let unknown = 0
+  let skipped = 0
+  let sent = 0
+  for (const r of runs.value) {
+    if (r.status === 'failed') failed += 1
+    else if (r.status === 'unknown') unknown += 1
+    else if (r.status === 'skipped') skipped += 1
+    else if (r.status === 'sent') sent += 1
+  }
+  return {
+    failed,
+    unknown,
+    skipped,
+    sent,
+    abnormal: failed + unknown + skipped
+  }
+})
+
+const displayedRuns = computed(() => {
+  if (runFilter.value === 'all') return runs.value
+  if (runFilter.value === 'abnormal') {
+    return runs.value.filter(
+      (r) => r.status === 'failed' || r.status === 'unknown' || r.status === 'skipped'
+    )
+  }
+  return runs.value.filter((r) => r.status === runFilter.value)
+})
+
+function setRunFilter(next: RunFilter) {
+  runFilter.value = runFilter.value === next && next !== 'all' ? 'all' : next
+}
 
 async function load() {
   const token = ++listToken
@@ -142,7 +306,12 @@ async function load() {
       runs.value = data.items
       count = data.total
     } else {
-      const data = await push.contacts(page.value, search.value, contactScope.value)
+      const data = await push.contacts(
+        page.value,
+        search.value,
+        contactScope.value,
+        contactMissingOnly.value
+      )
       if (token !== listToken) return
       contacts.value = data.items
       count = data.total
@@ -156,15 +325,24 @@ async function load() {
     if (token === listToken) loading.value = false
   }
 }
-watch([tab, page, search, contactScope], load, { immediate: true })
+watch([tab, page, search, contactScope, contactMissingOnly], load, { immediate: true })
 function changeTab(next: Tab) {
   page.value = 1
+  if (next !== 'runs') runFilter.value = 'all'
   tab.value = next
 }
 function changeContactScope(next: ContactScope) {
   if (contactScope.value === next) return
   page.value = 1
   contactScope.value = next
+}
+function toggleContactMissingOnly() {
+  const next = !contactMissingOnly.value
+  contactMissingOnly.value = next
+  if (next && contactScope.value !== 'all') {
+    contactScope.value = 'all'
+  }
+  page.value = 1
 }
 function searchContacts() {
   page.value = 1
@@ -174,10 +352,21 @@ function edit(rule: PushRule | null) {
   editing.value = rule
   editorOpen.value = true
 }
-function afterSave() {
+function afterSave(savedRule?: PushRule) {
   editorOpen.value = false
-  store.toast('任务已保存', 'success')
+  if (savedRule && ruleWarningsOf(savedRule).length > 0) {
+    savedWarningRule.value = savedRule
+    store.toast('任务已保存（存在跨规则重叠提示，请留意核对）', 'info', 3800)
+  } else {
+    savedWarningRule.value = null
+    store.toast('任务已保存', 'success')
+  }
   void load()
+}
+function reopenSavedWarningRule() {
+  if (!savedWarningRule.value) return
+  const latest = rules.value.find((r) => r.id === savedWarningRule.value?.id) || savedWarningRule.value
+  edit(latest)
 }
 function closePreviewModal() {
   if (busy.value || refreshingConflict.value) return
@@ -325,7 +514,11 @@ async function remove() {
   modalNotice.value = ''
   deleteConflict.value = false
   try {
+    const removedId = deleting.value.id
     await push.remove(deleting.value)
+    if (savedWarningRule.value?.id === removedId) {
+      savedWarningRule.value = null
+    }
     deleting.value = null
     await load()
   } catch (e) {
@@ -470,7 +663,7 @@ onBeforeUnmount(() => {
     <header class="page-hd">
       <div>
         <h1 class="t-h1">消息推送</h1>
-        <p class="t-sm t-2">通过企业微信机器人定时提醒项目总结填写或待办任务逾期跟进。</p>
+        <p class="t-sm t-2">通过企业微信机器人提醒项目总结、临期和逾期待办。</p>
       </div>
       <button v-if="tab === 'rules'" class="btn btn-primary" @click="edit(null)">新建推送任务</button>
     </header>
@@ -495,6 +688,90 @@ onBeforeUnmount(() => {
         企业微信网关待配置。请在安装目录的 config/app.env 填写 OPS_ROBOT_URL，重启服务后生效。
       </div>
 
+      <!-- 保存规则后返回的跨规则重叠黄色提示条 -->
+      <div
+        v-if="tab === 'rules' && savedWarningRule && ruleWarningsOf(savedWarningRule).length > 0"
+        class="push-warning-banner"
+        role="status"
+      >
+        <div class="push-warning-banner-main">
+          <strong><span class="dot dot-warning" aria-hidden="true" />规则冲突提示（{{ savedWarningRule.name }}）：</strong>
+          <span>{{ ruleWarningsOf(savedWarningRule).join(' ') }}</span>
+        </div>
+        <div class="flex items-center gap-2">
+          <button type="button" class="btn btn-sm" @click="reopenSavedWarningRule">
+            调整该规则
+          </button>
+          <button type="button" class="btn btn-text btn-sm" @click="savedWarningRule = null">
+            收起
+          </button>
+        </div>
+      </div>
+
+      <!-- 推送记录：推送异常汇总统计条 -->
+      <div v-if="tab === 'runs' && !loading && !loadError && runs.length > 0" class="runs-summary-bar">
+        <div class="runs-summary-left">
+          <span class="runs-summary-title">推送异常汇总</span>
+          <span class="t-xs t-3">（当前页 {{ runs.length }} 条记录）</span>
+        </div>
+        <div class="runs-summary-pills" role="group" aria-label="推送异常筛选">
+          <button
+            type="button"
+            class="run-stat-pill"
+            :class="{ active: runFilter === 'all' }"
+            :aria-pressed="runFilter === 'all'"
+            @click="setRunFilter('all')"
+          >
+            全部 <b class="t-num">{{ runs.length }}</b>
+          </button>
+          <button
+            type="button"
+            class="run-stat-pill is-abnormal"
+            :class="{ active: runFilter === 'abnormal', 'has-count': runStats.abnormal > 0 }"
+            :aria-pressed="runFilter === 'abnormal'"
+            @click="setRunFilter('abnormal')"
+          >
+            仅看异常 <b class="t-num">{{ runStats.abnormal }}</b>
+          </button>
+          <button
+            type="button"
+            class="run-stat-pill is-failed"
+            :class="{ active: runFilter === 'failed', 'has-count': runStats.failed > 0 }"
+            :aria-pressed="runFilter === 'failed'"
+            @click="setRunFilter('failed')"
+          >
+            失败 <b class="t-num">{{ runStats.failed }}</b>
+          </button>
+          <button
+            type="button"
+            class="run-stat-pill is-unknown"
+            :class="{ active: runFilter === 'unknown', 'has-count': runStats.unknown > 0 }"
+            :aria-pressed="runFilter === 'unknown'"
+            @click="setRunFilter('unknown')"
+          >
+            回执未知 <b class="t-num">{{ runStats.unknown }}</b>
+          </button>
+          <button
+            type="button"
+            class="run-stat-pill is-skipped"
+            :class="{ active: runFilter === 'skipped', 'has-count': runStats.skipped > 0 }"
+            :aria-pressed="runFilter === 'skipped'"
+            @click="setRunFilter('skipped')"
+          >
+            已跳过 <b class="t-num">{{ runStats.skipped }}</b>
+          </button>
+          <button
+            v-if="runFilter !== 'all'"
+            type="button"
+            class="btn btn-text btn-sm"
+            @click="runFilter = 'all'"
+          >
+            重置筛选
+          </button>
+        </div>
+      </div>
+
+      <!-- 提醒联系人筛选栏 -->
       <div v-if="tab === 'contacts'" class="contact-bar">
         <form class="contact-search" @submit.prevent="searchContacts">
           <input
@@ -506,7 +783,7 @@ onBeforeUnmount(() => {
           />
           <button class="btn btn-sm">查询</button>
         </form>
-        <div class="scope-switcher" role="group" aria-label="联系人角色筛选">
+        <div class="scope-switcher" role="group" aria-label="联系人筛选">
           <button
             type="button"
             class="scope-pill"
@@ -525,6 +802,15 @@ onBeforeUnmount(() => {
           >
             仅 SRE
           </button>
+          <button
+            type="button"
+            class="scope-pill missing-pill"
+            :class="{ active: contactMissingOnly }"
+            :aria-pressed="contactMissingOnly"
+            @click="toggleContactMissingOnly"
+          >
+            {{ contactMissingOnly ? '✓ 仅看缺手机号' : '仅看缺手机号' }}
+          </button>
         </div>
       </div>
 
@@ -532,28 +818,42 @@ onBeforeUnmount(() => {
       <div v-else-if="loading" class="empty">加载中…</div>
       <template v-else>
         <div v-if="tab === 'rules' && rules.length" class="table-wrap">
-          <table class="table">
+          <ResponsiveTable :stack-below="790">
             <thead>
               <tr>
-                <th>任务 / 机器人 ID</th>
+                <th data-full>任务 / 机器人 ID</th>
                 <th>类型</th>
                 <th>提醒范围</th>
                 <th>定时计划 · 北京时间</th>
                 <th>下次推送</th>
-                <th>操作</th>
+                <th data-full>操作</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="rule in rules" :key="rule.id">
+              <tr
+                v-for="rule in rules"
+                :key="rule.id"
+                :class="{ 'has-rule-warning': ruleWarningsOf(rule).length > 0 }"
+              >
                 <td>
-                  <strong>{{ rule.name }}</strong>
+                  <div class="rule-name-line">
+                    <strong>{{ rule.name }}</strong>
+                    <span
+                      v-if="ruleWarningsOf(rule).length > 0"
+                      class="tag tag-warning rule-conflict-badge"
+                    >
+                      <span class="dot dot-warning" aria-hidden="true" />规则冲突
+                    </span>
+                  </div>
                   <small>{{ rule.group_id }}</small>
+                  <div v-if="ruleWarningsOf(rule).length > 0" class="rule-inline-warnings">
+                    <div v-for="(warn, wIdx) in ruleWarningsOf(rule)" :key="wIdx">
+                      {{ warn }}
+                    </div>
+                  </div>
                 </td>
                 <td>
-                  <span
-                    class="tag"
-                    :class="isOverdueRule(rule) ? 'tag-warning' : 'tag-processing'"
-                  >
+                  <span class="tag" :class="ruleKindTagClass(rule)">
                     {{ ruleKindLabel(rule) }}
                   </span>
                 </td>
@@ -572,46 +872,54 @@ onBeforeUnmount(() => {
                 </td>
               </tr>
             </tbody>
-          </table>
+          </ResponsiveTable>
         </div>
 
-        <div v-else-if="tab === 'runs' && runs.length" class="table-wrap">
-          <table class="table">
-            <thead>
-              <tr>
-                <th>发送时间 · 北京时间</th>
-                <th>任务</th>
-                <th>触发方式</th>
-                <th>提醒范围</th>
-                <th>结果</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="run in runs" :key="run.id">
-                <td>{{ stamp(run.created_at) }}</td>
-                <td>{{ run.rule_name }}</td>
-                <td>{{ run.source === 'manual' ? '手动' : '定时' }}</td>
-                <td>{{ run.project_count }} 个项目 · {{ run.recipient_count }} 人</td>
-                <td>
-                  <span class="tag" :class="'tag-' + statuses[run.status][1]">
-                    {{ statuses[run.status][0] }}
-                  </span>
-                  <small v-if="run.detail">{{ run.detail }}</small>
-                </td>
-              </tr>
-            </tbody>
-          </table>
+        <div v-else-if="tab === 'runs' && runs.length">
+          <div v-if="displayedRuns.length" class="table-wrap">
+            <ResponsiveTable :stack-below="650">
+              <thead>
+                <tr>
+                  <th>发送时间 · 北京时间</th>
+                  <th>任务</th>
+                  <th>触发方式</th>
+                  <th>提醒范围</th>
+                  <th>结果</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="run in displayedRuns" :key="run.id">
+                  <td>{{ stamp(run.created_at) }}</td>
+                  <td>{{ run.rule_name }}</td>
+                  <td>{{ run.source === 'manual' ? '手动' : '定时' }}</td>
+                  <td>{{ run.project_count }} 个项目 · {{ run.recipient_count }} 人</td>
+                  <td>
+                    <span class="tag" :class="'tag-' + statuses[run.status][1]">
+                      {{ statuses[run.status][0] }}
+                    </span>
+                    <small v-if="run.detail">{{ run.detail }}</small>
+                  </td>
+                </tr>
+              </tbody>
+            </ResponsiveTable>
+          </div>
+          <div v-else class="empty">
+            <p>当前页没有匹配的异常推送记录</p>
+            <button type="button" class="btn btn-sm mt-2" @click="runFilter = 'all'">
+              查看当前页全部记录
+            </button>
+          </div>
         </div>
 
         <div v-else-if="tab === 'contacts' && contacts.length" class="table-wrap">
-          <table class="table">
+          <ResponsiveTable :stack-below="530">
             <thead>
               <tr>
                 <th>姓名</th>
                 <th>账号</th>
                 <th>角色</th>
                 <th>群内 @ 手机号</th>
-                <th>操作</th>
+                <th data-full>操作</th>
               </tr>
             </thead>
             <tbody>
@@ -626,17 +934,28 @@ onBeforeUnmount(() => {
                     {{ roleLabel(person.role || 'sre') }}
                   </span>
                 </td>
-                <td>{{ person.mobile || '待填写' }}</td>
+                <td>
+                  <span v-if="person.mobile" class="t-num">{{ person.mobile }}</span>
+                  <span v-else class="tag tag-warning">待填写</span>
+                </td>
                 <td>
                   <button class="btn btn-sm" @click="editMobile(person)">编辑手机号</button>
                 </td>
               </tr>
             </tbody>
-          </table>
+          </ResponsiveTable>
         </div>
 
         <div v-else class="empty">
-          {{ tab === 'rules' ? '暂无推送任务' : tab === 'runs' ? '暂无推送记录' : '没有匹配的联系人' }}
+          {{
+            tab === 'rules'
+              ? '暂无推送任务'
+              : tab === 'runs'
+                ? '暂无推送记录'
+                : contactMissingOnly
+                  ? '当前没有缺少手机号的联系人'
+                  : '没有匹配的联系人'
+          }}
         </div>
         <CompactPagination v-model:page="page" :page-size="10" :total="total" />
       </template>
@@ -652,56 +971,93 @@ onBeforeUnmount(() => {
 
     <AppModal
       :open="!!selected"
-      :title="isOverduePreview ? '待办逾期提醒预览' : '推送预览'"
-      :width="isOverduePreview ? '780px' : '650px'"
+      :title="previewModalTitle"
+      :width="isTaskPreview ? '800px' : '650px'"
       :dismissible="!busy && !refreshingConflict"
       @close="closePreviewModal"
     >
       <div v-if="previewLoading" class="empty">
-        {{ isOverduePreview ? '正在扫描逾期待办和责任人…' : '正在读取当前项目和收件人…' }}
+        {{ previewLoadingText }}
       </div>
 
       <template v-if="preview">
-        <template v-if="isOverduePreview">
+        <!-- 预览跨规则冲突或去重合并提示 -->
+        <div v-if="previewWarnings.length > 0" class="push-preview-warnings" role="status">
+          <div class="preview-warning-title">
+            <span class="dot dot-warning" aria-hidden="true" />规则重叠与去重提示
+          </div>
+          <ul class="preview-warning-list">
+            <li v-for="(warn, wIdx) in previewWarnings" :key="wIdx">{{ warn }}</li>
+          </ul>
+        </div>
+
+        <template v-if="isTaskPreview">
           <p class="preview-period">
-            截至 {{ preview.end_date }} · {{ previewOverdueItems.length }} 条逾期待办 ·
-            {{ preview.projects.length }} 个项目 · {{ preview.recipients.length }} 位提醒成员
+            <template v-if="isDueSoonPreview">
+              {{ preview.start_date }} 至 {{ preview.end_date }} · {{ previewTaskItems.length }} 条待办
+            </template>
+            <template v-else>
+              截至 {{ preview.end_date }} · {{ previewTaskItems.length }} 条待办
+            </template>
+            <template v-if="previewDueSoonCount > 0 && previewOverdueCount > 0">
+              （临期 {{ previewDueSoonCount }} 条 / 逾期 {{ previewOverdueCount }} 条）
+            </template>
+            · {{ preview.projects.length }} 个项目 · {{ preview.recipients.length }} 位提醒成员
           </p>
           <p class="t-sm t-2">机器人 ID {{ preview.group_id }}</p>
 
-          <p v-if="!preview.recipients.length && !previewOverdueItems.length" class="push-note">
-            今天没有待提醒的逾期待办，已提醒的成员不会重复推送。
+          <p v-if="!preview.recipients.length && !previewTaskItems.length" class="push-note">
+            {{
+              isDueSoonPreview
+                ? '今天至未来 3 天内没有需要提醒的待办。'
+                : '今天没有需要提醒的逾期待办。'
+            }}
           </p>
 
           <template v-else>
-            <div v-if="previewOverdueItems.length" class="overdue-table-wrap">
-              <table class="table overdue-table">
+            <!-- 项目统计胶囊 -->
+            <div v-if="preview.projects.length > 0" class="preview-projects-bar">
+              <span class="t-xs t-3">涉及项目：</span>
+              <span
+                v-for="proj in preview.projects"
+                :key="proj.id"
+                class="tag tag-outline"
+              >
+                {{ proj.name }}
+                <template v-if="formatCountSummary(proj)">
+                  （{{ formatCountSummary(proj) }}）
+                </template>
+              </span>
+            </div>
+
+            <div v-if="previewTaskItems.length" class="overdue-table-wrap">
+              <ResponsiveTable :stack-below="680" class="overdue-table">
                 <thead>
                   <tr>
-                    <th>待办标题</th>
+                    <th data-full>待办标题</th>
                     <th>所属项目</th>
                     <th>跟进人</th>
-                    <th>逾期</th>
+                    <th>{{ isDueSoonPreview && previewOverdueCount === 0 ? '剩余天数' : '剩余 / 逾期' }}</th>
                     <th>类型</th>
                   </tr>
                 </thead>
                 <tbody>
-                  <tr v-for="item in previewOverdueItems" :key="`${item.task_type}-${item.id}`">
+                  <tr v-for="item in previewTaskItems" :key="`${item.task_type}-${item.kind || ''}-${item.id}`">
                     <td class="col-overdue-title">{{ item.title }}</td>
                     <td>{{ item.project_name }}</td>
                     <td>{{ item.assignee_name || item.assignee }}</td>
-                    <td class="t-num t-error" style="white-space: nowrap">{{ item.overdue_days }} 天</td>
+                    <td class="t-num" :class="taskItemTimingMeta(item).cls" style="white-space: nowrap">
+                      {{ taskItemTimingMeta(item).text }}
+                      <small v-if="item.due_date" class="due-date-sub">{{ item.due_date }}</small>
+                    </td>
                     <td style="white-space: nowrap">
-                      <span
-                        class="tag"
-                        :class="item.task_type === 'remediation' ? 'tag-warning' : 'tag-default'"
-                      >
-                        {{ item.task_type === 'remediation' ? '整改待办' : '普通待办' }}
+                      <span class="tag" :class="taskItemKindMeta(item).tagClass">
+                        {{ taskItemKindMeta(item).label }}
                       </span>
                     </td>
                   </tr>
                 </tbody>
-              </table>
+              </ResponsiveTable>
             </div>
 
             <div class="recipient-section">
@@ -713,7 +1069,7 @@ onBeforeUnmount(() => {
                   class="tag"
                   :class="p.has_mobile ? 'tag-success' : 'tag-warning'"
                 >
-                  {{ p.name }}（{{ p.username }}）{{ p.has_mobile ? ' · 可 @' : ' · 缺手机号' }}
+                  {{ p.name }}（{{ p.username }}）<template v-if="formatCountSummary(p)"> · {{ formatCountSummary(p) }}</template>{{ p.has_mobile ? ' · 可 @' : ' · 缺手机号' }}
                 </span>
               </div>
             </div>
@@ -721,7 +1077,7 @@ onBeforeUnmount(() => {
             <pre class="push-content">{{ preview.content }}</pre>
 
             <div v-if="previewAllMissingMobile" class="push-missing-error" role="alert">
-              <p class="missing-title">所有命中的逾期责任人均未填写企业微信手机号，暂时无法发送。</p>
+              <p class="missing-title">所有跟进人都缺少企业微信手机号，无法发送。</p>
               <div class="missing-mobiles">
                 <span v-for="p in previewMissingRecipients" :key="p.username">
                   {{ p.name }}（{{ p.username }}）
@@ -731,7 +1087,7 @@ onBeforeUnmount(() => {
 
             <div v-else-if="previewPartialMissingMobile" class="push-partial-warning" role="status">
               <p class="missing-title">
-                部分成员缺少手机号：本次将正常发送并 @ 已填写手机号的成员，以下 {{ previewMissingRecipients.length }} 人仅在消息正文展示姓名、暂无法 @（可稍后在「提醒联系人」补齐）：
+                以下 {{ previewMissingRecipients.length }} 人缺手机号，无法 @，其余成员照常提醒。可在「提醒联系人」补齐。
               </p>
               <div class="missing-mobiles">
                 <span v-for="p in previewMissingRecipients" :key="p.username">
@@ -745,13 +1101,16 @@ onBeforeUnmount(() => {
         <template v-else>
           <p class="preview-period">
             {{ preview.start_date }} 至 {{ preview.end_date }} · {{ preview.projects.length }} 个项目 ·
-            {{ preview.recipients.length }} 位 SRE
+            {{ preview.recipients.length }} 位提醒成员
           </p>
           <p class="t-sm t-2">机器人 ID {{ preview.group_id }}</p>
-          <p v-if="!preview.recipients.length" class="push-note">本期没有符合条件的 SRE。</p>
+          <p v-if="!preview.recipients.length" class="push-note">本期没有符合条件的提醒成员。</p>
           <pre v-else class="push-content">{{ preview.content }}</pre>
-          <p v-if="previewMissingRecipients.length" class="form-tip">
-            请先在「提醒联系人」中补齐以下人员的手机号，再发送本次提醒。
+          <p v-if="previewAllMissingMobile" class="push-missing-error" role="alert">
+            所有人都缺少企业微信手机号，无法发送。请在「提醒联系人」补齐。
+          </p>
+          <p v-else-if="previewMissingRecipients.length" class="push-partial-warning" role="status">
+            以下 {{ previewMissingRecipients.length }} 人缺手机号，无法 @，其余成员照常提醒。可在「提醒联系人」补齐。
           </p>
           <div v-if="previewMissingRecipients.length" class="missing-mobiles">
             <span v-for="p in previewMissingRecipients" :key="p.username">
@@ -762,6 +1121,18 @@ onBeforeUnmount(() => {
 
         <p v-if="!preview.gateway_configured" class="push-note">网关地址待配置。</p>
       </template>
+
+      <div v-if="selected" class="push-ai-preview-tip t-xs t-2">
+        <span>编辑规则时可用 AI 润色正文。</span>
+        <button
+          type="button"
+          class="btn btn-sm btn-text"
+          :disabled="busy || refreshingConflict"
+          @click="const rule = selected; closePreviewModal(); if (rule) edit(rule)"
+        >
+          去编辑规则文案 →
+        </button>
+      </div>
 
       <p v-if="modalNotice" class="push-conflict-notice" role="status">{{ modalNotice }}</p>
       <div v-if="modalError" class="form-error show push-modal-error" role="alert">
@@ -879,9 +1250,128 @@ onBeforeUnmount(() => {
 .push-toolbar .tabs { margin:0 }
 .push-toolbar .tabs .tab { margin-bottom:0 }
 td small { display:block; color:var(--text-2); margin-top:4px; overflow-wrap:anywhere }
+
+/* 规则冲突黄色提示条 */
+.push-warning-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--warning-border);
+  border-radius: var(--radius);
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  font-size: var(--fs-xs);
+}
+.push-warning-banner-main {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.has-rule-warning {
+  background: linear-gradient(90deg, var(--warning-bg) 0%, var(--bg-card) 14%);
+}
+.rule-name-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.rule-conflict-badge {
+  font-weight: 600;
+}
+.rule-inline-warnings {
+  margin-top: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--warning-border);
+  border-radius: var(--radius-sm);
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+}
+
+/* 推送记录异常汇总统计条 */
+.runs-summary-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-hover);
+}
+.runs-summary-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.runs-summary-title {
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--text-1);
+}
+.runs-summary-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.run-stat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  background: var(--bg-card);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+.run-stat-pill:hover {
+  border-color: var(--primary-border);
+  color: var(--primary);
+}
+.run-stat-pill.active {
+  border-color: var(--primary);
+  background: var(--primary-bg);
+  color: var(--primary);
+  font-weight: 600;
+}
+.run-stat-pill.is-failed.has-count {
+  border-color: var(--error-border);
+  color: var(--error-text);
+}
+.run-stat-pill.is-failed.active {
+  border-color: var(--error);
+  background: var(--error-bg);
+  color: var(--error-text);
+}
+.run-stat-pill.is-unknown.has-count,
+.run-stat-pill.is-abnormal.has-count {
+  border-color: var(--warning-border);
+  color: var(--warning-text);
+}
+.run-stat-pill.is-unknown.active,
+.run-stat-pill.is-abnormal.active {
+  border-color: var(--warning);
+  background: var(--warning-bg);
+  color: var(--warning-text);
+}
+
+/* 提醒联系人 */
 .contact-bar { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:10px; margin-bottom:12px }
 .contact-search .input { max-width:275px }
-.scope-switcher { display:flex; align-items:center; gap:6px }
+.scope-switcher { display:flex; align-items:center; flex-wrap:wrap; gap:6px }
 .scope-pill {
   padding:4px 12px;
   border:1px solid var(--border);
@@ -890,6 +1380,7 @@ td small { display:block; color:var(--text-2); margin-top:4px; overflow-wrap:any
   color:var(--text-2);
   font-size:var(--fs-xs);
   cursor:pointer;
+  transition:border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
 }
 .scope-pill:hover { border-color:var(--primary-border); color:var(--primary) }
 .scope-pill.active {
@@ -897,6 +1388,40 @@ td small { display:block; color:var(--text-2); margin-top:4px; overflow-wrap:any
   background:var(--primary-bg);
   color:var(--primary);
   font-weight:600;
+}
+.scope-pill.missing-pill.active {
+  border-color:var(--warning-border);
+  background:var(--warning-bg);
+  color:var(--warning-text);
+}
+
+/* 预览弹窗 */
+.push-preview-warnings {
+  padding: 9px 12px;
+  margin-bottom: 10px;
+  border: 1px solid var(--warning-border);
+  border-radius: var(--radius);
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+}
+.preview-warning-title {
+  font-weight: 600;
+  margin-bottom: 3px;
+}
+.preview-warning-list {
+  display: grid;
+  gap: 2px;
+  padding-left: 16px;
+  list-style: disc;
+}
+.preview-projects-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0 6px;
 }
 .push-note,.push-content { background:var(--bg-hover); padding:10px 12px; border-radius:var(--radius); margin:8px 0 14px }
 .preview-period { margin:0; font-weight:600 }
@@ -910,6 +1435,8 @@ td small { display:block; color:var(--text-2); margin-top:4px; overflow-wrap:any
 }
 .overdue-table th, .overdue-table td { padding:8px 10px; font-size:var(--fs-xs) }
 .col-overdue-title { max-width:240px; overflow-wrap:anywhere }
+.due-date-sub { margin-top:2px; font-size:var(--fs-xs); color:var(--text-3) }
+.t-due-today { color:var(--warning-text); font-weight:600 }
 .recipient-section { margin:8px 0 10px }
 .recipient-chips { display:flex; flex-wrap:wrap; gap:6px; max-height:90px; overflow:auto }
 .push-partial-warning {
@@ -932,5 +1459,6 @@ td small { display:block; color:var(--text-2); margin-top:4px; overflow-wrap:any
 .missing-mobiles { display:flex; flex-wrap:wrap; gap:8px; max-height:110px; overflow:auto; font-size:var(--fs-sm) }
 .danger { color:var(--error) }
 .push-modal-error { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-top:8px }
+.push-ai-preview-tip { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-top:10px; padding:6px 10px; border-radius:var(--radius); background:var(--bg-page); border:1px solid var(--border-2) }
 .push-conflict-notice { background:var(--info-bg); border:1px solid var(--primary-border); color:var(--text-1); padding:8px 10px; border-radius:var(--radius); font-size:var(--fs-xs); margin:8px 0 0 }
 </style>

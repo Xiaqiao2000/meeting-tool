@@ -4,8 +4,9 @@ from io import BytesIO
 
 from django.db import transaction
 from django.db.models import Count, Q
-from django.http import HttpResponse
+from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
+from django.utils.cache import get_conditional_response, set_response_etag
 from docx import Document
 
 from .http import (
@@ -119,7 +120,10 @@ def meeting_list(request):
 def meetings(request, data, pk=None):
     if request.method == "GET":
         if pk:
-            return meeting_detail(Meeting.objects.get(pk=pk, voided_at__isnull=True))
+            detail = meeting_detail(Meeting.objects.get(pk=pk, voided_at__isnull=True))
+            # 待办变更不会递增会议版本。按实际可见内容校验，未变化时免传整份议程。
+            response = set_response_etag(JsonResponse(detail, json_dumps_params={"ensure_ascii": False}))
+            return get_conditional_response(request, etag=response["ETag"], response=response)
         return meeting_list(request)
     require((request.method == "POST") == (pk is None), "无效路径", 405)
     if request.method == "DELETE":
@@ -212,11 +216,13 @@ def save_report(user, meeting, data):
     before = {
         "progress": report.progress if report else "",
         "risk": report.risk if report else "",
+        "plans": (report.plans or "") if report else "",
         "submitted": report.submitted if report else False,
     }
     after = {
-        "progress": text_field(data, "progress", before["progress"]),
-        "risk": text_field(data, "risk", before["risk"]),
+        "progress": text_field(data, "progress", before["progress"], limit=5000),
+        "risk": text_field(data, "risk", before["risk"], limit=5000),
+        "plans": text_field(data, "plans", before["plans"], limit=5000),
         "submitted": boolean(data.get("submitted", before["submitted"]), "submitted"),
     }
     if before != after:
@@ -225,6 +231,7 @@ def save_report(user, meeting, data):
         else:
             report.progress = after["progress"]
             report.risk = after["risk"]
+            report.plans = after["plans"]
             report.submitted = after["submitted"]
             save_change(report)
         if before["submitted"] or after["submitted"]:
@@ -235,6 +242,8 @@ def save_report(user, meeting, data):
         rows = Conclusion.objects.filter(project=project, meeting=meeting)
         previous = rows.values_list("text", flat=True).first() or ""
         if conclusion != previous:
+            require(conclusion or not rows.filter(links__isnull=False).exists(),
+                    "请先解除执行任务关联，再清空会议结论", 409)
             Conclusion.objects.update_or_create(project=project, meeting=meeting, defaults={"text": conclusion})
             audit(user, "conclusion", meeting, before={"project_id": project.pk, "conclusion": previous},
                   after={"project_id": project.pk, "conclusion": conclusion})
@@ -270,11 +279,15 @@ def action(request, data, pk, op):
         edit_agenda(m, data)
     elif op == "lock":
         require(m.status == "draft", "会议状态不支持锁定", 409)
+        locked_at = stamp(timezone.now())
         rows = meeting_projects(m)
         ids = [p["id"] for p in rows]
         require(len(list(Project.objects.select_for_update().filter(pk__in=ids))) == len(ids), "项目状态已变化，请刷新", 409)
         require(rows, "议程为空，请先加入项目")
-        m.agenda = [{"project_id": p["id"], "minutes": p["minutes"]} for p in rows]
+        m.agenda = [
+            {"project_id": p["id"], "minutes": p["minutes"], "locked_at": locked_at}
+            for p in rows
+        ]
         m.status, m.current_project_id = "locked", rows[0]["id"]
     elif op == "start":
         require(m.status == "locked", "请先锁定议程", 409)
@@ -288,7 +301,7 @@ def action(request, data, pk, op):
         save_report(request.user, m, data)
     elif op == "end":
         require(m.status == "live", "仅进行中的会议可结束", 409)
-        frozen = meeting_detail(m)
+        frozen = meeting_detail(m, include_execution=False)
         m.status, m.ended_at = "ended", timezone.now()
         frozen.update(
             status="ended", version=m.version + 1, ended_at=m.ended_at.isoformat()
@@ -305,7 +318,8 @@ def action(request, data, pk, op):
     return meeting_detail(m)
 
 
-def minutes_sections(detail, edition):
+def minutes_sections(detail, edition, *, by_stage=False):
+    """Use the frozen edition for both official minutes and the grouped writing view."""
     st = detail["stats"]
     items = [
         {
@@ -331,22 +345,30 @@ def minutes_sections(detail, edition):
     shared_tasks = set()
     for p in detail["projects"]:
         report = p["report"]
+        stages = {}
         lines = [
             label + content
             for label, content in (
                 ("进展　", report["progress"]),
                 ("风险　", report["risk"]),
+                ("后续计划　", report.get("plans", "")),
                 ("会议结论　", report["conclusion"]),
             )
             if content
         ]
-        for ev in p.get("meeting_events", []):
+        for index, ev in enumerate(p.get("meeting_events", [])):
             label = " · ".join(filter(None, [ev["jira_key"], ev["title"]]))
-            lines.append(" · ".join([label, "、".join(ev["reasons"]), f"整改待办 {ev['done']}/{ev['total']}"]))
+            event_lines = lines
+            description = " · ".join(["、".join(ev["reasons"]), f"整改待办 {ev['done']}/{ev['total']}"])
+            if by_stage:
+                event_lines = stages.setdefault(("event", index, ev["title"]), [])
+                event_lines.append(" ｜ ".join(filter(None, [ev["jira_key"], description])))
+            else:
+                event_lines.append(label + " · " + description)
             if edition == "km":
                 for key, heading in (("short_plan", "短期方案"), ("long_plan", "长期方案")):
                     if ev[key]:
-                        lines.append(f"{heading}　{ev[key]}")
+                        event_lines.append(f"{heading}　{ev[key]}")
             for task in ev["tasks"]:
                 plan = "短期" if task["plan"] == "short" else "长期"
                 status = "已完成" if task["done"] else "未完成"
@@ -355,11 +377,16 @@ def minutes_sections(detail, edition):
                     line += " · 截止 " + task["due_date"]
                 if task["block_reason"] and not task["done"]:
                     line += " · 阻塞：" + task["block_reason"]
-                if edition == "km":
-                    lines.append(line + " · " + task["assignee_name"])
+                if by_stage and (edition == "km" or task["id"] not in shared_tasks):
+                    tasks = event_lines if edition == "km" else stages.setdefault(("action", index, ev["title"]), [])
+                    tasks.append(line + " ｜ " + (task["assignee_name"] or task["assignee"]))
+                    shared_tasks.add(task["id"])
+                elif edition == "km":
+                    event_lines.append(line + " · " + task["assignee_name"])
                 elif task["id"] not in shared_tasks:
                     grouped[(task["assignee"], task["assignee_name"])].append(label + " · " + line)
                     shared_tasks.add(task["id"])
+        names = {str(m["id"]): m["title"] for m in p.get("milestones", [])} if by_stage else {}
         for t in p["todos"]:
             line = f"{t['title']} · {status_name(t['status'])}"
             if t["end_date"]:
@@ -369,11 +396,20 @@ def minutes_sections(detail, edition):
             if t["block_reason"] and t["status"] != "done":
                 line += " · 阻塞：" + t["block_reason"]
             name = t["assignee_name"] or t["assignee"]
+            if by_stage:
+                mid = str(t.get("milestone_id"))
+                stages.setdefault(("task", mid, names.get(mid, "项目待办")), []).append(line + " ｜ " + name)
+                continue
             grouped[(t["assignee"], name)].append(p["name"] + " · " + line)
             if edition == "km":
                 lines.append(line + " · " + name)
-        if lines or edition == "km":
+        if lines or (edition == "km" and not stages):
             items.append({"heading": p["name"], "lines": lines or ["本期无汇报"]})
+            if by_stage:
+                items[-1]["project_id"] = p["id"]
+        for (kind, pk, name), entries in stages.items():
+            items.append({"heading": p["name"], "stage": name, "project_id": p["id"], "stage_id": (kind, pk),
+                          "lines": entries, "execution": edition == "execution" and kind in ("task", "action")})
     if edition == "execution":
         items += [
             {"heading": name + "的待办", "lines": rows}
@@ -471,7 +507,7 @@ def minutes(request, data, pk):
     if stored:
         sections = revisions.values_list("sections", flat=True).get(revision=selected)
     else:
-        detail = meeting_detail(m)
+        detail = meeting_detail(m, include_execution=False)
         require(detail is not None, "未找到正式会议快照", 409)
         sections = minutes_sections(detail, edition)
     if "sections" in request.GET:

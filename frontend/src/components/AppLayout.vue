@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { loadRouteLocation, RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import AccountAvatar from '@/components/AccountAvatar.vue'
+import AiMark from '@/components/AiMark.vue'
 import ToolAssistantDrawer from '@/components/ToolAssistantDrawer.vue'
-import UserManualModal from '@/components/UserManualModal.vue'
+import { PRODUCT_NAME } from '@/content/product'
 import { formatServiceError, isServiceOrNetworkError, useAppStore } from '@/stores/app'
 import { parseSafeReturnPath, returnLabelForPath, warmPageLists } from '@/router/navigation'
 import { roleLabel } from '@/utils/format'
 
+const UserManualModal = defineAsyncComponent(() => import('@/components/UserManualModal.vue'))
 const store = useAppStore()
 const route = useRoute()
 const router = useRouter()
@@ -22,12 +24,16 @@ interface MenuItem {
 const menuGroups: Array<{ group: string; items: MenuItem[] }> = [
   {
     group: '工作',
-    items: [{ title: '工作台', to: '/workbench', matchPrefix: '/workbench' }]
+    items: [
+      { title: '工作台', to: '/workbench', matchPrefix: '/workbench' },
+      { title: '工作总结', to: '/work-summaries', matchPrefix: '/work-summaries' }
+    ]
   },
   {
     group: '项目',
     items: [
       { title: '项目管理', to: '/projects', matchPrefix: '/projects' },
+      { title: '经验知识库', to: '/knowledge', matchPrefix: '/knowledge' },
       { title: '归档管理', to: '/archives', matchPrefix: '/archives' },
       { title: '待办列表', to: '/todos', matchPrefix: '/todos' }
     ]
@@ -67,6 +73,7 @@ const currentCrumb = computed(() => (route.meta.title as string) || '工作台')
 const isScreen = computed(() => route.name === 'ops-screen')
 const presenting = ref(false)
 const manualOpen = ref(false)
+const manualTopic = ref('')
 const manualTriggerRef = ref<HTMLButtonElement | null>(null)
 const assistantOpen = ref(false)
 const assistantTriggerRef = ref<HTMLButtonElement | null>(null)
@@ -81,7 +88,8 @@ const feedbackUrl = computed(() => {
   }
 })
 
-function openManual() {
+function openManual(topic = '') {
+  manualTopic.value = topic
   manualOpen.value = true
 }
 
@@ -104,9 +112,9 @@ function closeAssistant() {
   })
 }
 
-function openManualFromAssistant() {
+function openManualFromAssistant(topic: string) {
   assistantOpen.value = false
-  openManual()
+  openManual(topic)
 }
 const entryMeeting = ref('')
 const meetingInUrl = computed(() => {
@@ -295,7 +303,7 @@ async function handleLogout() {
   <div v-else-if="store.state.user" class="layout" :class="{ 'screen-layout': isScreen, 'is-presenting': presenting }">
     <aside v-if="!presenting" class="sidebar">
       <div class="logo">
-        <span>项目主线</span>
+        <span>{{ PRODUCT_NAME }}</span>
       </div>
       <nav class="menu" aria-label="主导航">
         <template v-for="sec in visibleGroups" :key="sec.group">
@@ -317,13 +325,13 @@ async function handleLogout() {
     <div class="main">
       <header class="topbar">
         <div class="crumbs">
-          <span>项目主线</span>
+          <span>{{ PRODUCT_NAME }}</span>
           <span>/</span>
           <b>{{ currentCrumb }}</b>
         </div>
         <div class="topbar-right">
           <div v-if="isScreen" class="screen-actions">
-            <RouterLink class="btn" :to="screenReturnTo">
+            <RouterLink v-if="!presenting" class="btn" :to="screenReturnTo">
               {{ screenReturnLabel }}
             </RouterLink>
             <button type="button" class="btn btn-primary" :aria-pressed="presenting" @click="togglePresentation">
@@ -340,35 +348,18 @@ async function handleLogout() {
             :aria-expanded="assistantOpen"
             @click="openAssistant"
           >
-            <svg
-              class="manual-trigger-icon"
-              viewBox="0 0 20 20"
-              fill="none"
-              aria-hidden="true"
-              focusable="false"
-            >
-              <path
-                d="M4.2 3.25h11.6A2.2 2.2 0 0 1 18 5.45v6.6a2.2 2.2 0 0 1-2.2 2.2H9.6l-3.9 2.75v-2.75H4.2A2.2 2.2 0 0 1 2 12.05v-6.6a2.2 2.2 0 0 1 2.2-2.2Z"
-                fill="var(--bg-card)"
-                stroke="var(--primary)"
-                stroke-width="1.5"
-                stroke-linejoin="round"
-              />
-              <path
-                d="M10 6.1l.72 1.78 1.78.72-1.78.72-.72 1.78-.72-1.78-1.78-.72 1.78-.72.72-1.78Z"
-                fill="var(--primary)"
-              />
-            </svg>
+            <AiMark class="manual-trigger-icon" />
             <span class="manual-trigger-label">工具助手</span>
           </button>
           <button
+            v-if="!presenting"
             ref="manualTriggerRef"
             type="button"
             class="btn manual-trigger-btn"
             :class="isScreen ? '' : 'btn-sm'"
             aria-haspopup="dialog"
             :aria-expanded="manualOpen"
-            @click="openManual"
+            @click="openManual()"
           >
             <svg
               class="manual-trigger-icon"
@@ -413,6 +404,7 @@ async function handleLogout() {
             <span class="manual-trigger-label">使用手册</span>
           </button>
           <component
+            v-if="!presenting"
             :is="feedbackUrl ? 'a' : 'button'"
             class="btn manual-trigger-btn"
             :class="{ 'btn-sm': !isScreen }"
@@ -438,6 +430,14 @@ async function handleLogout() {
             <span class="manual-trigger-label">问题反馈</span>
           </component>
           <div v-if="store.state.user && !presenting" class="userbox" style="cursor: default; gap: 10px">
+            <RouterLink
+              to="/models"
+              class="btn btn-sm btn-ghost model-pref-link"
+              :class="{ active: route.path === '/models' }"
+              title="设置我的默认 AI 模型"
+            >
+              我的模型
+            </RouterLink>
             <span class="tag tag-processing">{{ roleLabel(store.state.user.role) }}</span>
             <AccountAvatar :key="store.state.user.id" :user-id="store.state.user.id" />
             <button type="button" class="btn btn-sm" :disabled="loggingOut" @click="handleLogout">
@@ -451,7 +451,9 @@ async function handleLogout() {
       </main>
     </div>
     <UserManualModal
+      v-if="manualOpen"
       :open="manualOpen"
+      :initial-topic="manualTopic"
       :screen-scale="isScreen && presenting"
       @close="closeManual"
     />
@@ -521,11 +523,11 @@ async function handleLogout() {
   row-gap: 6px;
 }
 .screen-layout.is-presenting {
-  --screen-shell-height: clamp(54px, 3.3vw, 84px);
+  --screen-shell-height: clamp(44px, 3vw, 74px);
 }
 .screen-layout.is-presenting .topbar {
   min-height: var(--screen-shell-height);
-  padding: 6px clamp(16px, 1.4vw, 36px);
+  padding: 4px clamp(16px, 1.4vw, 36px);
   font-size: clamp(0.875rem, 0.45rem + 0.55vw, 1.5rem);
 }
 .screen-layout.is-presenting .topbar .btn {
@@ -533,18 +535,29 @@ async function handleLogout() {
   min-height: clamp(32px, 2.2em, 56px);
   padding: 0.3em 0.9em;
 }
-.screen-layout.is-presenting .assistant-trigger-btn {
-  display: none;
-}
 .screen-layout .content {
   padding: 0;
   max-width: none;
 }
-.screen-layout .crumbs {
+.crumbs {
+  flex: none;
   white-space: nowrap;
+}
+@media (max-width: 900px) {
+  .sidebar .logo {
+    justify-content: center;
+    padding-inline: var(--sp-2);
+  }
+  .crumbs > span { display: none; }
+  .topbar { gap: var(--sp-2); }
 }
 .screen-layout .userbox {
   white-space: nowrap;
+}
+@media (max-width: 980px), (max-height: 600px) {
+  .screen-layout:not(.is-presenting) .topbar {
+    position: static;
+  }
 }
 .topbar-right {
   display: flex;

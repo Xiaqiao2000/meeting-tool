@@ -1,12 +1,15 @@
 <script setup lang="ts">
+import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import ConfirmedDateTime from '@/components/ConfirmedDateTime.vue'
 import { confirmLinkedCompletion } from '@/stores/jiraCompletion'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import AppModal from '@/components/AppModal.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
+import JiraStatus from '@/components/JiraStatus.vue'
 import JiraSyncModal from '@/components/JiraSyncModal.vue'
 import ProgressBar from '@/components/ProgressBar.vue'
+import UnifiedDateFilterBar from '@/components/UnifiedDateFilterBar.vue'
 import ProjectEventRemediationPanel from './ProjectEventRemediationPanel.vue'
 import ProjectFormDrawer from './ProjectFormDrawer.vue'
 import ProjectNotesPanel from './ProjectNotesPanel.vue'
@@ -20,10 +23,14 @@ import type {
   Meeting,
   Milestone,
   Project,
+  ProjectHealthLevel,
   StatsSummary,
-  Todo
+  Todo,
+  WorkItem
 } from '@/api/types'
 import { useClientPagination, useKeyedPagination } from '@/composables/useClientPagination'
+import { useLiveMeetingRefresh } from '@/composables/useLiveMeetingRefresh'
+import { useJiraStatusRefresh } from '@/composables/useJiraStatusRefresh'
 import {
   extractMeetingIdFromPath,
   parsePositiveIntQuery,
@@ -31,6 +38,15 @@ import {
   returnLabelForPath
 } from '@/router/navigation'
 import { useAppStore } from '@/stores/app'
+import {
+  defaultDateFilterState,
+  isCompletedDateFilterActive,
+  isDateFilterActive,
+  parseDateFilterFromQuery,
+  serializeDateFilterToQuery,
+  toWorkItemDateQuery,
+  type UnifiedDateFilterState
+} from '@/utils/dateRangeFilter'
 import {
   calcRate,
   formatDateTime,
@@ -40,7 +56,7 @@ import {
   projectStatusLabel,
   projectStatusTagClass,
   shortMd,
-  syncStateMeta,
+  mergeJiraFields,
   todoStatusMeta
 } from '@/utils/format'
 import {
@@ -108,6 +124,7 @@ const timelineLocation = computed(() => {
 
 const loading = ref(true)
 const notFound = ref(false)
+const projectError = ref('')
 const project = ref<Project | null>(null)
 let projectRequestSeq = 0
 
@@ -121,6 +138,22 @@ const selectedNoteId = computed<number | null>(() =>
   parsePositiveIntQuery(route.query.noteId)
 )
 
+const todoDateFilter = ref<UnifiedDateFilterState>(
+  parseDateFilterFromQuery(route.query as Record<string, unknown>)
+)
+const isTodoDateActive = computed(() => isDateFilterActive(todoDateFilter.value))
+const isTodoCompletedDateActive = computed(() =>
+  isCompletedDateFilterActive(todoDateFilter.value)
+)
+const todoDateQuerySignature = computed(() =>
+  JSON.stringify(toWorkItemDateQuery(todoDateFilter.value))
+)
+const todoDateLoading = ref(false)
+const todoDateError = ref('')
+const dateMatchedWorkItems = ref<WorkItem[] | null>(null)
+let todoDateReqSeq = 0
+let todoDateAbortCtrl: AbortController | null = null
+
 function buildProjectTabQuery(tab: DetailTab, eventId: number | null = null): Record<string, string> {
   const query: Record<string, string> = {}
   const safeFrom = parseSafeReturnPath(route.query.from)
@@ -128,8 +161,14 @@ function buildProjectTabQuery(tab: DetailTab, eventId: number | null = null): Re
   const mid = parsePositiveIntQuery(route.query.mid)
   if (mid) query.mid = String(mid)
   query.tab = tab
-  if (tab === 'events' && eventId) {
-    query.event = String(eventId)
+  if (tab === 'events') {
+    if (eventId) {
+      query.event = String(eventId)
+    }
+    const remParsed = parseDateFilterFromQuery(route.query as Record<string, unknown>, 'rem_')
+    Object.assign(query, serializeDateFilterToQuery(remParsed, 'rem_'))
+  } else if (tab === 'milestones') {
+    Object.assign(query, serializeDateFilterToQuery(todoDateFilter.value))
   }
   return query
 }
@@ -157,9 +196,12 @@ function onJumpProjectEvent(target: EventRemediationProjectRef) {
   })
 }
 
-const expandedMilestones = ref<Set<number>>(new Set())
-const initializedExpansion = ref(false)
-const archivedOpen = ref(false)
+const collapsedMilestones = reactive(new Set<number>())
+const todoScope = ref<'all' | 'open' | 'done'>('all')
+const todoKeyword = ref('')
+const recentCompletionId = ref<number | null>(null)
+let locatedTodoId: number | null = null
+let completionNoticeSeq = 0
 const highlightedMsId = ref<number | null>(null)
 
 const selectedTodoIds = ref<Set<number>>(new Set())
@@ -226,7 +268,7 @@ const blockModal = reactive({
 })
 
 const jiraModalOpen = ref(false)
-const jiraModalTodos = ref<Todo[]>([])
+const singleJiraTodo = ref<Todo | null>(null)
 const busyTodoIds = ref<Set<number>>(new Set())
 
 const projectId = computed(() => Number(route.params.id))
@@ -238,48 +280,290 @@ const milestones = computed<Milestone[]>(() => {
   return project.value.milestones.slice().sort((a, b) => a.order - b.order || a.id - b.id)
 })
 
-const allTodos = computed<Todo[]>(() => {
+const rawAllTodos = computed<Todo[]>(() => {
   return project.value?.todos || []
 })
 
-const activeTodos = computed<Todo[]>(() => {
-  return allTodos.value.filter((t) => t.status !== 'done')
+const allTodos = computed<Todo[]>(() => {
+  if (!isTodoDateActive.value) {
+    return rawAllTodos.value
+  }
+  if (!dateMatchedWorkItems.value) {
+    return []
+  }
+  const rawMap = new Map<number, Todo>()
+  for (const t of rawAllTodos.value) {
+    rawMap.set(t.id, t)
+  }
+  const merged: Todo[] = []
+  const seen = new Set<number>()
+  for (const wi of dateMatchedWorkItems.value) {
+    if (wi.item_kind !== 'todo' || seen.has(wi.id)) continue
+    seen.add(wi.id)
+    const base = rawMap.get(wi.id)
+    if (base) {
+      merged.push({
+        ...wi,
+        ...base,
+        progress: base.progress ?? wi.progress,
+        outcome: base.outcome ?? wi.outcome,
+        impact: base.impact ?? wi.impact,
+        next_steps: base.next_steps ?? wi.next_steps,
+        created_at: base.created_at ?? wi.created_at,
+        completed_at: base.completed_at ?? wi.completed_at
+      })
+    } else if (wi.project_id === projectId.value) {
+      merged.push(wi)
+    }
+  }
+  return merged
 })
 
-const archivedTodos = computed<Todo[]>(() => {
-  return allTodos.value
-    .filter((t) => t.status === 'done')
-    .slice()
-    .sort((a, b) => {
-      const ca = a.completed_at || ''
-      const cb = b.completed_at || ''
-      if (ca !== cb) return ca < cb ? 1 : -1
-      return b.id - a.id
+const TODO_EXTRA_FIELD_DEFS = [
+  { key: 'progress', label: '当前进展' },
+  { key: 'outcome', label: '交付成果' },
+  { key: 'impact', label: '影响评估' },
+  { key: 'next_steps', label: '后续推进' }
+] as const
+
+const expandedTodoExtraIds = ref<Set<number>>(new Set())
+
+function todoExtraEntries(todo: Todo): Array<{ key: string; label: string; value: string }> {
+  const out: Array<{ key: string; label: string; value: string }> = []
+  for (const def of TODO_EXTRA_FIELD_DEFS) {
+    const val = (todo[def.key] || '').trim()
+    if (val) out.push({ key: def.key, label: def.label, value: val })
+  }
+  return out
+}
+
+function todoExtraNeedsToggle(todo: Todo): boolean {
+  if (expandedTodoExtraIds.value.has(todo.id)) return true
+  const entries = todoExtraEntries(todo)
+  return entries.some((e) => e.value.length > 72 || /[\r\n]/.test(e.value))
+}
+
+function toggleTodoExtra(todoId: number) {
+  const next = new Set(expandedTodoExtraIds.value)
+  if (next.has(todoId)) next.delete(todoId)
+  else next.add(todoId)
+  expandedTodoExtraIds.value = next
+}
+
+function isTodoExtraExpanded(todoId: number): boolean {
+  return expandedTodoExtraIds.value.has(todoId)
+}
+
+const todoExportHref = computed(() => {
+  if (!project.value) return '#'
+  if (isTodoDateActive.value) {
+    return api.workItemsExportUrl({
+      scope: 'all',
+      project_id: project.value.id,
+      archived: store.isArchivedProject(project.value) ? 1 : undefined,
+      kind: 'todo',
+      ...toWorkItemDateQuery(todoDateFilter.value)
     })
+  }
+  return api.todosExportUrl({ project_id: project.value.id, include_done: true })
 })
 
+function cancelTodoDateRequest() {
+  todoDateReqSeq += 1
+  if (todoDateAbortCtrl) {
+    todoDateAbortCtrl.abort()
+    todoDateAbortCtrl = null
+  }
+  todoDateLoading.value = false
+}
+
+async function loadTodoDateMatches(silent = false) {
+  const proj = project.value
+  if (!isDateFilterActive(todoDateFilter.value) || !proj || proj.group_kind === 'events') {
+    cancelTodoDateRequest()
+    todoDateError.value = ''
+    dateMatchedWorkItems.value = null
+    return
+  }
+
+  if (todoDateAbortCtrl) {
+    todoDateAbortCtrl.abort()
+  }
+  const ctrl = new AbortController()
+  todoDateAbortCtrl = ctrl
+  const seq = ++todoDateReqSeq
+  const targetPid = proj.id
+
+  if (!silent) {
+    todoDateLoading.value = true
+    todoDateError.value = ''
+    dateMatchedWorkItems.value = null
+  }
+
+  try {
+    const rows = await api.listWorkItems(
+      {
+        scope: 'all',
+        project_id: targetPid,
+        archived: store.isArchivedProject(proj) ? 1 : undefined,
+        kind: 'todo',
+        ...toWorkItemDateQuery(todoDateFilter.value)
+      },
+      ctrl.signal
+    )
+    if (ctrl.signal.aborted || seq !== todoDateReqSeq || projectId.value !== targetPid) return
+    const items = (Array.isArray(rows) ? rows : []).filter((r) => r.item_kind === 'todo')
+    // 同步更新详情中的 Jira 字段，清除日期筛选后也保留这次回查结果。
+    if (project.value === proj && proj.todos) proj.todos = mergeJiraFields(proj.todos, items)
+    dateMatchedWorkItems.value = items
+    todoDateError.value = ''
+
+    if (!silent && (focusedTodo.value || route.query.ms)) applyRouteQueryBehavior()
+  } catch (err) {
+    if (ctrl.signal.aborted || seq !== todoDateReqSeq || projectId.value !== targetPid) return
+    if (!silent || (err instanceof ApiError && (err.status === 401 || err.status === 403))) {
+      dateMatchedWorkItems.value = null
+    }
+    todoDateError.value =
+      err instanceof ApiError && err.message
+        ? err.message
+        : err instanceof Error && err.message
+          ? err.message
+          : '按任务日期筛选项目待办失败，请重试'
+  } finally {
+    if (seq === todoDateReqSeq) {
+      todoDateLoading.value = false
+      todoDateAbortCtrl = null
+    }
+  }
+}
+
+function syncTodoDateToUrl() {
+  const nextQuery: Record<string, string> = {}
+  for (const [k, v] of Object.entries(route.query)) {
+    if (['date_by', 'date_preset', 'date_from', 'date_to', 'todo_id', 'ms'].includes(k)) continue
+    if (typeof v === 'string' && v !== '') nextQuery[k] = v
+    else if (Array.isArray(v) && typeof v[0] === 'string' && v[0] !== '') nextQuery[k] = v[0]
+  }
+  Object.assign(nextQuery, serializeDateFilterToQuery(todoDateFilter.value))
+  void router.replace({
+    path: `/projects/${projectId.value}`,
+    query: nextQuery
+  })
+}
+
+function onTodoDateFilterChange(next: UnifiedDateFilterState) {
+  todoDateFilter.value = next
+  syncTodoDateToUrl()
+}
+
+function resetTodoFilters() {
+  todoScope.value = 'all'
+  todoKeyword.value = ''
+  if (isTodoDateActive.value) onTodoDateFilterChange(defaultDateFilterState())
+}
+
+const focusedTodo = computed(() => {
+  const id = parsePositiveIntQuery(route.query.todo_id)
+  if (!id) return null
+  return rawAllTodos.value.find((todo) => todo.id === id) ?? null
+})
+
+const recentCompletion = computed(() =>
+  rawAllTodos.value.find(t => t.id === recentCompletionId.value && t.status === 'done')
+)
+const milestoneMap = computed(() => new Map(milestones.value.map(m => [m.id, m])))
+const keyword = computed(() => todoKeyword.value.trim().toLowerCase())
+const hasTodoFilters = computed(() => isTodoDateActive.value || !!keyword.value || todoScope.value !== 'all')
+const searchedTodos = computed(() => {
+  if (!keyword.value) return allTodos.value
+  return allTodos.value.filter(t => [
+    t.title, t.jira_key, t.assignee, store.personName(t.assignee), milestoneMap.value.get(t.milestone_id)?.title
+  ].some(value => value?.toLowerCase().includes(keyword.value)))
+})
+const todoScopes = computed(() => {
+  const total = searchedTodos.value.length
+  const done = searchedTodos.value.filter(t => t.status === 'done').length
+  return [
+    { key: 'all', label: '全部', count: total },
+    { key: 'open', label: '未完成', count: total - done },
+    { key: 'done', label: '已完成', count: done }
+  ] as const
+})
+const filteredTodos = computed(() => {
+  if (todoScope.value === 'all') return searchedTodos.value
+  return searchedTodos.value.filter(t => (t.status === 'done') === (todoScope.value === 'done'))
+})
+
+function compareTodos(a: Todo, b: Todo) {
+  if (a.status === 'done' && b.status === 'done') {
+    const ca = a.completed_at || ''
+    const cb = b.completed_at || ''
+    return ca === cb ? b.id - a.id : ca < cb ? 1 : -1
+  }
+  if (a.status === 'done') return 1
+  if (b.status === 'done') return -1
+  const priority = priorityWeight(a.priority) - priorityWeight(b.priority)
+  if (priority !== 0) return priority
+  const ea = a.end_date || '9999-99-99'
+  const eb = b.end_date || '9999-99-99'
+  return ea === eb ? a.id - b.id : ea < eb ? -1 : 1
+}
+
+// The table, pagination, direct links and Jira polling all use the same row order.
+const todosByMilestone = computed(() => {
+  const groups = new Map<number, Todo[]>()
+  for (const t of filteredTodos.value) {
+    const rows = groups.get(t.milestone_id)
+    if (rows) rows.push(t)
+    else groups.set(t.milestone_id, [t])
+  }
+  for (const rows of groups.values()) rows.sort(compareTodos)
+  return groups
+})
+
+function milestoneTodos(msId: number) {
+  return todosByMilestone.value.get(msId) ?? []
+}
+
+const visibleMilestones = computed(() => hasTodoFilters.value
+  ? milestones.value.filter(m => todosByMilestone.value.has(m.id))
+  : milestones.value)
 const MS_TODO_PAGE_SIZE = 10
-const msPagination = useClientPagination(milestones, 8)
+const msPagination = useClientPagination(visibleMilestones, 8)
 const msTodoPagination = useKeyedPagination(MS_TODO_PAGE_SIZE)
-const archivedPagination = useClientPagination(archivedTodos, 10)
 const overviewMsPagination = useClientPagination(milestones, 10)
 
+function visibleMilestoneTodos() {
+  return msPagination.items.value
+    .filter(m => !collapsedMilestones.has(m.id))
+    .flatMap(m => msTodoPagination.slice(m.id, milestoneTodos(m.id), MS_TODO_PAGE_SIZE))
+}
+
+useJiraStatusRefresh(() => {
+  if (loading.value || !store.state.user || project.value?.id !== projectId.value) return {}
+  if (activeTab.value === 'overview' && isEventsProject.value && focusedTodo.value?.status === 'done') {
+    return { todos: [focusedTodo.value] }
+  }
+  if (activeTab.value !== 'milestones' || isEventsProject.value) return {}
+  const visible = visibleMilestoneTodos()
+  // 日期筛选时表格使用合并后的副本，更新时需落到原始详情行。
+  const originals = isTodoDateActive.value ? new Map(rawAllTodos.value.map(t => [t.id, t])) : null
+  return {
+    todos: visible.filter(t => !busyTodoIds.value.has(t.id)).map(t => originals?.get(t.id) ?? t)
+  }
+}, () => projectRequestSeq + todoDateReqSeq)
+
 function locateMilestonePage(msId: number) {
-  const realIdx = milestones.value.findIndex((m) => m.id === msId)
+  const realIdx = visibleMilestones.value.findIndex((m) => m.id === msId)
   if (realIdx >= 0) {
     msPagination.goToIndex(realIdx)
   }
 }
 
-const milestoneMap = computed(() => {
-  const map = new Map<number, Milestone>()
-  for (const m of milestones.value) map.set(m.id, m)
-  return map
-})
-
 const projectStats = computed<StatsSummary>(() => {
   if (project.value?.stats) return project.value.stats
-  const list = allTodos.value
+  const list = rawAllTodos.value
   const total = list.length
   const done = list.filter((t) => t.status === 'done').length
   const open = total - done
@@ -289,6 +573,45 @@ const projectStats = computed<StatsSummary>(() => {
 })
 
 const projectRate = computed(() => calcRate(projectStats.value.done, projectStats.value.total))
+
+const healthReasonsOpen = ref(false)
+
+const DETAIL_HEALTH_LABELS: Record<ProjectHealthLevel, string> = {
+  normal: '正常',
+  attention: '关注',
+  risk: '风险',
+  severe: '严重'
+}
+
+function isDetailHealthLevel(raw: unknown): raw is ProjectHealthLevel {
+  return raw === 'normal' || raw === 'attention' || raw === 'risk' || raw === 'severe'
+}
+
+const projectHealth = computed(() => {
+  const proj = project.value
+  if (!proj || !isDetailHealthLevel(proj.health)) {
+    return null
+  }
+
+  const level = proj.health
+  const days = typeof proj.days_since_update === 'number' ? proj.days_since_update : null
+  const rawReasons = Array.isArray(proj.health_reasons)
+    ? proj.health_reasons.filter((r) => Boolean(r && r.trim()))
+    : []
+  const reasons =
+    rawReasons.length > 0
+      ? rawReasons.slice()
+      : level === 'normal'
+        ? ['进度正常，无明显异常']
+        : []
+
+  return {
+    level,
+    label: DETAIL_HEALTH_LABELS[level],
+    reasons,
+    daysSinceUpdate: days
+  }
+})
 
 const liveHostMeeting = computed<Meeting | null>(() =>
   contextMeeting.value &&
@@ -330,11 +653,11 @@ function canDeleteTodo(todo: Todo): boolean {
 }
 
 function canSelectTodoForBatch(todo: Todo): boolean {
-  return canOperateTodo(todo) || canInlineCreateJira(todo)
+  return todo.status !== 'done' && (canOperateTodo(todo) || canInlineCreateJira(todo))
 }
 
 function hasAnyBatchableTodoInMilestone(msId: number): boolean {
-  return activeTodosOfMilestone(msId).some((t) => canSelectTodoForBatch(t))
+  return milestoneTodos(msId).some((t) => canSelectTodoForBatch(t))
 }
 
 function hasAnyTodoAction(todo: Todo): boolean {
@@ -342,16 +665,8 @@ function hasAnyTodoAction(todo: Todo): boolean {
 }
 
 function hasAnyTodoActionInMilestone(msId: number): boolean {
-  return activeTodosOfMilestone(msId).some((t) => hasAnyTodoAction(t))
+  return milestoneTodos(msId).some((t) => hasAnyTodoAction(t))
 }
-
-function hasAnyArchivedTodoAction(todo: Todo): boolean {
-  return canCompleteTodo(todo) || canOperateTodo(todo) || canDeleteTodo(todo)
-}
-
-const showArchivedOpCol = computed(() =>
-  archivedTodos.value.some((t) => hasAnyArchivedTodoAction(t))
-)
 
 const milestoneAssigneeOptions = computed(() => {
   const followers = store.filterSelectableMemberIds(project.value?.followers || [])
@@ -394,30 +709,9 @@ function canRetryJira(todo: Todo): boolean {
   return canRetryJiraTodo(todo, store.canManageTodoJira(todo, project.value))
 }
 
-function todosOfMilestoneAll(msId: number): Todo[] {
-  return allTodos.value.filter((t) => t.milestone_id === msId)
-}
-
-function activeTodosOfMilestone(msId: number): Todo[] {
-  return activeTodos.value
-    .filter((t) => t.milestone_id === msId)
-    .slice()
-    .sort((a, b) => {
-      const pw = priorityWeight(a.priority) - priorityWeight(b.priority)
-      if (pw !== 0) return pw
-      const ea = a.end_date || '9999-99-99'
-      const eb = b.end_date || '9999-99-99'
-      if (ea !== eb) return ea < eb ? -1 : 1
-      return a.id - b.id
-    })
-}
-
-function doneCountOfMilestone(msId: number): number {
-  return allTodos.value.filter((t) => t.milestone_id === msId && t.status === 'done').length
-}
-
-function milestoneStats(m: Milestone): StatsSummary & { rate: number | null } {
-  const list = todosOfMilestoneAll(m.id)
+function milestoneStats(m: Milestone, useRaw = false): StatsSummary & { rate: number | null } {
+  const source = useRaw ? rawAllTodos.value : allTodos.value
+  const list = source.filter((t) => t.milestone_id === m.id)
   const total = list.length
   const done = list.filter((t) => t.status === 'done').length
   const open = total - done
@@ -433,29 +727,58 @@ function milestoneStats(m: Milestone): StatsSummary & { rate: number | null } {
   }
 }
 
+function showTodoPage(todo: Todo): boolean {
+  const rows = milestoneTodos(todo.milestone_id)
+  const index = rows.findIndex(t => t.id === todo.id)
+  if (index < 0) return false
+  locateMilestonePage(todo.milestone_id)
+  collapsedMilestones.delete(todo.milestone_id)
+  msTodoPagination.setPage(todo.milestone_id, Math.floor(index / MS_TODO_PAGE_SIZE) + 1, rows.length)
+  return true
+}
+
+async function locateRecentCompletion(todo: Todo) {
+  if (!showTodoPage(todo)) {
+    resetTodoFilters()
+    await nextTick()
+    if (!showTodoPage(todo)) return
+  }
+  locatedTodoId = todo.id
+  await nextTick()
+  const row = document.querySelector(`[data-todo-id="${todo.id}"]`)
+  row?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+}
+
 function applyRouteQueryBehavior(applyDefault = false) {
   if (project.value?.id !== projectId.value) return
+  locatedTodoId = null
   const isEvents = project.value.group_kind === 'events'
   const tabQ = route.query.tab
-  const msParam = route.query.ms
-  const msId =
-    msParam !== undefined && msParam !== null && String(msParam) !== '' ? Number(msParam) : NaN
-  const hasValidMs = !Number.isNaN(msId) && msId > 0
+  const todo = focusedTodo.value
+  const msId = todo?.milestone_id ?? parsePositiveIntQuery(route.query.ms)
 
-  if (isEvents && (tabQ === 'event_records' || tabQ === 'milestones' || hasValidMs)) {
+  if (isEvents && todo?.status === 'done') {
+    activeTab.value = 'overview'
+    return
+  }
+  if (isEvents && (tabQ === 'event_records' || tabQ === 'milestones' || msId)) {
     onSelectRemediationEvent(selectedRemediationEventId.value)
     return
   }
-  if (hasValidMs) {
+  if (msId) {
     activeTab.value = 'milestones'
-    locateMilestonePage(msId)
-    const next = new Set(expandedMilestones.value)
-    next.add(msId)
-    expandedMilestones.value = next
+    if (isTodoDateActive.value && !dateMatchedWorkItems.value) return
+    if (todo) {
+      if (!showTodoPage(todo)) return
+    } else {
+      locateMilestonePage(msId)
+      collapsedMilestones.delete(msId)
+    }
     highlightedMsId.value = msId
-    // If the targeted milestone only has archived todos, stay helpful
     scheduleTimer(() => {
-      const el = document.querySelector(`[data-ms-id="${msId}"]`)
+      const el = todo
+        ? document.querySelector(`[data-todo-id="${todo.id}"]`)
+        : document.querySelector(`[data-ms-id="${msId}"]`)
       if (el) el.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
     }, 80)
     return
@@ -489,9 +812,21 @@ function applyRouteQueryBehavior(applyDefault = false) {
   }
 }
 
+const readingContextMeeting = ref(false)
+useLiveMeetingRefresh(
+  () => !readingContextMeeting.value && store.state.user && contextMeeting.value?.id === contextMeetingId.value &&
+    contextMeeting.value?.projects?.some(p => p.id === projectId.value) ? contextMeeting.value : null,
+  updated => {
+    contextMeeting.value = updated
+    void loadProject(true)
+  },
+  () => { contextMeeting.value = null }
+)
+
 async function loadContextMeeting() {
   const seq = ++meetingRequestSeq
   const mid = contextMeetingId.value
+  readingContextMeeting.value = Boolean(mid)
   if (!mid) {
     contextMeeting.value = null
     return
@@ -504,12 +839,16 @@ async function loadContextMeeting() {
     if (seq === meetingRequestSeq) {
       contextMeeting.value = null
     }
+  } finally {
+    if (seq === meetingRequestSeq) readingContextMeeting.value = false
   }
 }
 
 async function loadProject(silent = false) {
   const seq = ++projectRequestSeq
   const id = projectId.value
+  if (project.value?.id !== id) project.value = null
+  projectError.value = ''
   if (!id || Number.isNaN(id)) {
     notFound.value = true
     loading.value = false
@@ -520,12 +859,21 @@ async function loadProject(silent = false) {
   try {
     const data = await api.getProject(id)
     if (seq !== projectRequestSeq || id !== projectId.value) return true
+    // 先检查用户是否还停留在目标行所在页，避免后台同步打断手动翻页、折叠或筛选。
+    const focusId = locatedTodoId ?? focusedTodo.value?.id ?? recentCompletion.value?.id
+    const follow = silent && focusId && activeTab.value === 'milestones' && data.group_kind !== 'events'
+      && visibleMilestoneTodos().some(t => t.id === focusId)
     project.value = data
+    if (follow && !visibleMilestoneTodos().some(t => t.id === focusId)) {
+      const fresh = rawAllTodos.value.find(t => t.id === focusId)
+      if (fresh) showTodoPage(fresh)
+    }
+    if (!recentCompletion.value) recentCompletionId.value = null
 
     // Clean up selected todo IDs that are no longer active or batch-operable
     const validIds = new Set(
       (data.todos || [])
-        .filter((t) => t.status !== 'done' && canSelectTodoForBatch(t))
+        .filter(canSelectTodoForBatch)
         .map((t) => t.id)
     )
     const nextSel = new Set<number>()
@@ -533,26 +881,6 @@ async function loadProject(silent = false) {
       if (validIds.has(id)) nextSel.add(id)
     })
     selectedTodoIds.value = nextSel
-
-    if (!initializedExpansion.value && data.group_kind !== 'events') {
-      const next = new Set<number>()
-      const msList = data.milestones || []
-      const msFromQuery = Number(route.query.ms)
-      if (!Number.isNaN(msFromQuery) && msFromQuery > 0) {
-        next.add(msFromQuery)
-      } else {
-        // Expand milestones that have active todos, or the first milestone by default
-        for (const m of msList) {
-          const hasOpen = (data.todos || []).some((t) => t.milestone_id === m.id && t.status !== 'done')
-          if (hasOpen) next.add(m.id)
-        }
-        if (next.size === 0 && msList[0]) {
-          next.add(msList[0].id)
-        }
-      }
-      expandedMilestones.value = next
-      initializedExpansion.value = true
-    }
 
     if (!initializedTab.value) {
       applyRouteQueryBehavior(true)
@@ -562,12 +890,19 @@ async function loadProject(silent = false) {
     } else if (data.group_kind !== 'events' && activeTab.value === 'events') {
       selectDetailTab('milestones')
     }
+    if (isDateFilterActive(todoDateFilter.value) && data.group_kind !== 'events') {
+      void loadTodoDateMatches(silent && dateMatchedWorkItems.value !== null)
+    }
     return true
   } catch (err) {
     if (seq !== projectRequestSeq || id !== projectId.value) return true
-    if (!silent || project.value?.id !== id) {
+    if (err instanceof ApiError && [401, 403, 404].includes(err.status)) {
+      project.value = null
       notFound.value = true
-      store.notifyError(err, '加载项目详情失败')
+    } else {
+      projectError.value = project.value?.id === id
+        ? '刷新项目详情失败，当前显示上次加载结果。'
+        : '加载项目详情失败。'
     }
     return false
   } finally {
@@ -621,22 +956,19 @@ async function confirmDeleteProject() {
 }
 
 function toggleMilestone(msId: number) {
-  const next = new Set(expandedMilestones.value)
-  if (next.has(msId)) next.delete(msId)
-  else next.add(msId)
-  expandedMilestones.value = next
+  if (collapsedMilestones.has(msId)) collapsedMilestones.delete(msId)
+  else collapsedMilestones.add(msId)
 }
 
 function jumpToMilestone(msId: number) {
+  if (!visibleMilestones.value.some(m => m.id === msId)) resetTodoFilters()
   activeTab.value = 'milestones'
   void router.replace({
     path: `/projects/${projectId.value}`,
     query: buildProjectTabQuery('milestones', null)
   })
   locateMilestonePage(msId)
-  const next = new Set(expandedMilestones.value)
-  next.add(msId)
-  expandedMilestones.value = next
+  collapsedMilestones.delete(msId)
   highlightedMsId.value = msId
   nextTick(() => {
     const el = document.querySelector(`[data-ms-id="${msId}"]`)
@@ -654,7 +986,7 @@ function followersDisplay(followers: string[]) {
 const followerWorkloads = computed(() => {
   const followers = project.value?.followers || []
   return followers.map((uid) => {
-    const list = allTodos.value.filter((t) => t.assignee === uid)
+    const list = rawAllTodos.value.filter((t) => t.assignee === uid)
     const done = list.filter((t) => t.status === 'done').length
     const open = list.length - done
     const overdue = list.filter((t) => t.overdue && t.status !== 'done').length
@@ -759,11 +1091,6 @@ async function saveMilestone() {
         order: Math.max(0, Math.floor(Number(msModal.order) || 0))
       })
       createdId = created.id
-      if (projectId.value === targetProjectId) {
-        const next = new Set(expandedMilestones.value)
-        next.add(created.id)
-        expandedMilestones.value = next
-      }
       store.toast('里程碑已创建', 'success')
     }
 
@@ -772,6 +1099,7 @@ async function saveMilestone() {
     msModal.open = false
     await loadProject(true)
     if (createdId !== null && projectId.value === targetProjectId) {
+      resetTodoFilters()
       locateMilestonePage(createdId)
     }
   } catch (err) {
@@ -784,10 +1112,10 @@ async function saveMilestone() {
 }
 
 function askDeleteMilestone(m: Milestone) {
-  const existingTodos = todosOfMilestoneAll(m.id)
+  const existingTodos = rawAllTodos.value.filter((t) => t.milestone_id === m.id)
   if (existingTodos.length > 0) {
     store.toast(
-      `该里程碑下仍有 ${existingTodos.length} 条待办（含已归档），请先移走或删除待办后再删除里程碑`,
+      `该里程碑下仍有 ${existingTodos.length} 条待办（含已完成），请先移走或删除待办后再删除里程碑`,
       'error'
     )
     return
@@ -806,9 +1134,7 @@ async function confirmDeleteMilestone() {
     store.emitLiveSync('project', { projectId: targetProjectId })
     if (unmounted || projectId.value !== targetProjectId) return
     deleteMsModal.open = false
-    const next = new Set(expandedMilestones.value)
-    next.delete(m.id)
-    expandedMilestones.value = next
+    collapsedMilestones.delete(m.id)
     store.toast('里程碑已删除', 'success')
     await loadProject(true)
   } catch (err) {
@@ -837,22 +1163,28 @@ function openEditTodo(todo: Todo) {
   todoDrawer.open = true
 }
 
-function onTodoSaved(saved: Todo) {
-  locateMilestonePage(saved.milestone_id)
-  const next = new Set(expandedMilestones.value)
-  next.add(saved.milestone_id)
-  expandedMilestones.value = next
-  loadProject(true)
+function notifyCompletion(id: number) {
+  const seq = ++completionNoticeSeq
+  recentCompletionId.value = id
+  scheduleTimer(() => {
+    if (seq === completionNoticeSeq) recentCompletionId.value = null
+  }, 12000)
+}
+
+async function onTodoSaved(saved: Todo) {
+  const targetProjectId = projectId.value
+  const completed = saved.status === 'done' && todoDrawer.todo?.status !== 'done'
+  if (!await loadProject(true) || unmounted || targetProjectId !== projectId.value) return
+  const fresh = rawAllTodos.value.find(t => t.id === saved.id)
+  if (!fresh) return
+  if (completed && fresh.status === 'done') notifyCompletion(saved.id)
+  else showTodoPage(fresh)
+  return fresh
 }
 
 async function onTodoSavedAndJira(saved: Todo) {
-  locateMilestonePage(saved.milestone_id)
-  const next = new Set(expandedMilestones.value)
-  next.add(saved.milestone_id)
-  expandedMilestones.value = next
-  await loadProject(true)
-  const fresh = allTodos.value.find((t) => t.id === saved.id) || saved
-  openSingleJira(fresh)
+  const fresh = await onTodoSaved(saved)
+  if (fresh) openSingleJira(fresh)
 }
 
 function markTodoBusy(id: number, busy: boolean) {
@@ -877,8 +1209,9 @@ async function handleCompleteTodo(todo: Todo) {
       version: todo.version,
       ...(liveHostMeeting.value ? { meeting_id: liveHostMeeting.value.id } : {})
     })
-    store.toast('已完成并归入已归档待办', 'success')
     store.emitLiveSync('todo', { projectId: targetProjectId })
+    if (unmounted || projectId.value !== targetProjectId) return
+    notifyCompletion(todo.id)
     await loadProject(true)
     if (saved.sync_state === 'queued' && projectId.value === targetProjectId) {
       scheduleTimer(() => {
@@ -906,13 +1239,13 @@ async function handleReopenTodo(todo: Todo) {
       version: todo.version,
       ...(liveHostMeeting.value ? { meeting_id: liveHostMeeting.value.id } : {})
     })
-    locateMilestonePage(todo.milestone_id)
-    const next = new Set(expandedMilestones.value)
-    next.add(todo.milestone_id)
-    expandedMilestones.value = next
-    store.toast('已取消完成，恢复至对应里程碑', 'success')
     store.emitLiveSync('todo', { projectId: targetProjectId })
+    if (unmounted || projectId.value !== targetProjectId) return
+    if (recentCompletionId.value === todo.id) recentCompletionId.value = null
+    store.toast('已取消完成', 'success')
     await loadProject(true)
+    if (unmounted || projectId.value !== targetProjectId) return
+    showTodoPage(todo)
     if (todo.jira_key && !todo.jira_gateway && projectId.value === targetProjectId) {
       scheduleTimer(() => {
         if (projectId.value === targetProjectId) loadProject(true)
@@ -1000,7 +1333,7 @@ async function confirmBlockModal() {
       blockModal.error = `${prefix}${reason}；刷新最新待办状态失败，请关闭弹窗并手动刷新页面后重试。`
     } else {
       const failed = new Set(failedTodos.map(t => t.id))
-      blockModal.todos = activeTodos.value.filter(
+      blockModal.todos = filteredTodos.value.filter(
         t => failed.has(t.id) && t.status !== 'done' && canOperateTodo(t)
       )
       blockModal.review = true
@@ -1091,20 +1424,20 @@ function toggleSelectTodo(todoId: number, checked: boolean) {
 }
 
 function isMilestoneAllSelected(msId: number): boolean {
-  const selectable = activeTodosOfMilestone(msId).filter((t) => canSelectTodoForBatch(t))
+  const selectable = milestoneTodos(msId).filter((t) => canSelectTodoForBatch(t))
   if (selectable.length === 0) return false
   return selectable.every((t) => selectedTodoIds.value.has(t.id))
 }
 
 function isMilestonePartiallySelected(msId: number): boolean {
-  const selectable = activeTodosOfMilestone(msId).filter((t) => canSelectTodoForBatch(t))
+  const selectable = milestoneTodos(msId).filter((t) => canSelectTodoForBatch(t))
   if (selectable.length === 0) return false
   const count = selectable.filter((t) => selectedTodoIds.value.has(t.id)).length
   return count > 0 && count < selectable.length
 }
 
 function toggleSelectMilestoneAll(msId: number, checked: boolean) {
-  const selectable = activeTodosOfMilestone(msId).filter((t) => canSelectTodoForBatch(t))
+  const selectable = milestoneTodos(msId).filter((t) => canSelectTodoForBatch(t))
   const next = new Set(selectedTodoIds.value)
   for (const t of selectable) {
     if (checked) next.add(t.id)
@@ -1118,7 +1451,7 @@ function clearSelection() {
 }
 
 const selectedTodos = computed<Todo[]>(() => {
-  return activeTodos.value.filter(
+  return filteredTodos.value.filter(
     (t) => selectedTodoIds.value.has(t.id) && canSelectTodoForBatch(t)
   )
 })
@@ -1142,7 +1475,7 @@ const selectedJiraButtonLabel = computed(() => {
 
 function openSingleJira(todo: Todo) {
   if (!canInlineCreateJira(todo) || busyTodoIds.value.has(todo.id) || jiraModalOpen.value) return
-  jiraModalTodos.value = [todo]
+  singleJiraTodo.value = todo
   jiraModalOpen.value = true
 }
 
@@ -1152,7 +1485,7 @@ function openSelectedJira() {
     store.toast('所选待办均已关联 Jira 或无建单权限', 'info')
     return
   }
-  jiraModalTodos.value = selectedJiraTodos.value.slice()
+  singleJiraTodo.value = null
   jiraModalOpen.value = true
 }
 
@@ -1197,11 +1530,43 @@ async function handleRetryJira(todo: Todo) {
   }
 }
 
+watch([todoScope, keyword, todoDateQuerySignature], () => {
+  locatedTodoId = null
+  msPagination.resetPage()
+  msTodoPagination.reset()
+  clearSelection()
+  if (hasTodoFilters.value) collapsedMilestones.clear()
+}, { flush: 'sync' })
+
+watch(
+  todoDateQuerySignature,
+  () => {
+    if (isTodoCompletedDateActive.value && todoScope.value === 'open') todoScope.value = 'all'
+    if (project.value && project.value.group_kind !== 'events') {
+      void loadTodoDateMatches(false)
+    } else if (!isDateFilterActive(todoDateFilter.value)) {
+      cancelTodoDateRequest()
+      todoDateError.value = ''
+      dateMatchedWorkItems.value = null
+    }
+  },
+  { immediate: true }
+)
+
 watch(
   () => route.params.id,
   () => {
     clearPendingTimers()
-    initializedExpansion.value = false
+    cancelTodoDateRequest()
+    todoDateError.value = ''
+    dateMatchedWorkItems.value = null
+    expandedTodoExtraIds.value = new Set()
+    todoDateFilter.value = parseDateFilterFromQuery(route.query as Record<string, unknown>)
+    collapsedMilestones.clear()
+    todoScope.value = 'all'
+    todoKeyword.value = ''
+    recentCompletionId.value = null
+    locatedTodoId = null
     initializedTab.value = false
     highlightedMsId.value = null
     selectedTodoIds.value = new Set()
@@ -1224,11 +1589,10 @@ watch(
     blockModal.reason = ''
     blockModal.error = ''
     jiraModalOpen.value = false
-    jiraModalTodos.value = []
-    archivedOpen.value = false
+    singleJiraTodo.value = null
+    healthReasonsOpen.value = false
     msPagination.resetPage()
     msTodoPagination.reset()
-    archivedPagination.resetPage()
     overviewMsPagination.resetPage()
     followerWorkloadsPagination.resetPage()
     loadProject()
@@ -1237,7 +1601,15 @@ watch(
 
 watch(
   () => route.query,
-  () => {
+  (q) => {
+    const parsedDate = parseDateFilterFromQuery(q as Record<string, unknown>)
+    if (isDateFilterActive(parsedDate) || isDateFilterActive(todoDateFilter.value)) {
+      const curSer = JSON.stringify(serializeDateFilterToQuery(todoDateFilter.value))
+      const nextSer = JSON.stringify(serializeDateFilterToQuery(parsedDate))
+      if (curSer !== nextSer) {
+        todoDateFilter.value = parsedDate
+      }
+    }
     applyRouteQueryBehavior(false)
   }
 )
@@ -1257,7 +1629,7 @@ onMounted(() => {
         loadContextMeeting()
       }
     }
-    if (ev.kind === 'todo' || ev.kind === 'project' || ev.kind === 'meeting' || ev.kind === 'event') {
+    if (ev.kind === 'todo' || ev.kind === 'project' || ev.kind === 'meeting' || ev.kind === 'event' || ev.kind === 'summary') {
       const isSharedEventSync = ev.kind === 'event' && project.value?.group_kind === 'events'
       if (isSharedEventSync || !ev.projectId || ev.projectId === projectId.value) {
         loadProject(true)
@@ -1266,9 +1638,20 @@ onMounted(() => {
   })
 })
 
+watch(
+  () => (project.value ? { id: project.value.id, name: project.value.name } : null),
+  (p) => {
+    ;(store as unknown as { setActiveEntityContext?: (ctx: Record<string, unknown>) => void })
+      .setActiveEntityContext?.({ project: p })
+  },
+  { immediate: true }
+)
+
 onBeforeUnmount(() => {
+  ;(store as unknown as { clearActiveEntityContext?: () => void }).clearActiveEntityContext?.()
   unmounted = true
   clearPendingTimers()
+  cancelTodoDateRequest()
   ++projectRequestSeq
   ++meetingRequestSeq
   if (offSync) offSync()
@@ -1277,6 +1660,10 @@ onBeforeUnmount(() => {
 
 <template>
   <div style="padding-bottom: 72px">
+    <div v-if="projectError" class="panel mb-3 flex items-center gap-2" role="alert">
+      <span>{{ projectError }}</span>
+      <button class="btn btn-sm" type="button" @click="loadProject()">重试</button>
+    </div>
     <!-- 加载态 -->
     <div v-if="loading" class="panel">
       <div class="skeleton" style="width: 30%; height: 1.4em" />
@@ -1288,7 +1675,7 @@ onBeforeUnmount(() => {
     <!-- 404 空态 -->
     <div v-else-if="notFound || !project" class="panel empty">
       <div class="ico">▢</div>
-      <p>该项目不存在或无权访问</p>
+      <p v-if="!projectError">该项目不存在或无权访问</p>
       <RouterLink :to="returnPath" class="btn btn-primary btn-sm">{{ returnButtonLabel }}</RouterLink>
     </div>
 
@@ -1307,10 +1694,33 @@ onBeforeUnmount(() => {
             <span class="tag" :class="projectStatusTagClass(project.status)">
               {{ projectStatusLabel(project.status) }}
             </span>
+            <button
+              v-if="projectHealth"
+              type="button"
+              class="detail-health-badge"
+              :class="`dhb-${projectHealth.level}`"
+              :aria-expanded="healthReasonsOpen"
+              :title="projectHealth.reasons.join('；')"
+              @click="healthReasonsOpen = !healthReasonsOpen"
+            >
+              <span
+                class="health-dot"
+                :class="`hd-${projectHealth.level}`"
+                aria-hidden="true"
+              />
+              <span>健康度：{{ projectHealth.label }}</span>
+              <span
+                class="dhb-caret"
+                :class="{ open: healthReasonsOpen }"
+                aria-hidden="true"
+              >
+                ▾
+              </span>
+            </button>
           </div>
         </div>
 
-        <div class="flex gap-2 project-header-actions">
+        <div class="flex items-center gap-2 project-header-actions">
           <a class="btn btn-file-export" :href="api.projectExportUrl(project.id)" download>项目导出</a>
           <RouterLink :to="timelineLocation" class="btn">
             项目时间线
@@ -1332,6 +1742,47 @@ onBeforeUnmount(() => {
             删除项目
           </button>
         </div>
+      </div>
+
+      <div
+        v-if="healthReasonsOpen && projectHealth"
+        class="detail-health-panel"
+        :class="`dhp-${projectHealth.level}`"
+        role="region"
+        aria-label="项目健康度判断依据"
+      >
+        <div class="dhp-hd">
+          <span class="dhp-title">
+            <span
+              class="health-dot"
+              :class="`hd-${projectHealth.level}`"
+              aria-hidden="true"
+            />
+            <span>健康度判断依据（{{ projectHealth.label }}）</span>
+          </span>
+          <div class="flex items-center gap-3">
+            <span v-if="projectHealth.daysSinceUpdate !== null" class="dhp-age t-num">
+              {{
+                projectHealth.daysSinceUpdate <= 0
+                  ? '今天已更新'
+                  : `距上次更新 ${projectHealth.daysSinceUpdate} 天`
+              }}
+            </span>
+            <button
+              type="button"
+              class="btn btn-text btn-sm dhp-close"
+              @click="healthReasonsOpen = false"
+            >
+              收起
+            </button>
+          </div>
+        </div>
+        <ul v-if="projectHealth.reasons.length > 0" class="dhp-list">
+          <li v-for="(reason, rIdx) in projectHealth.reasons" :key="rIdx">
+            {{ reason }}
+          </li>
+        </ul>
+        <div v-else class="t-xs t-3">暂无具体判断依据</div>
       </div>
 
       <div v-if="showLiveHostBanner && liveHostMeeting" class="live-host-banner">
@@ -1441,7 +1892,7 @@ onBeforeUnmount(() => {
           :aria-selected="activeTab === 'milestones'"
           @click="selectDetailTab('milestones')"
         >
-          里程碑与待办 ({{ activeTodos.length }})
+          里程碑与待办 ({{ rawAllTodos.length }})
         </button>
         <button
           type="button"
@@ -1501,10 +1952,21 @@ onBeforeUnmount(() => {
       <!-- ==================== 标签页 1：里程碑与待办 ==================== -->
       <div v-else-if="activeTab === 'milestones' && !isEventsProject">
         <div class="flex items-center justify-between mb-3" style="flex-wrap: wrap; gap: var(--sp-2)">
-          <div class="t-sm t-2">
-            共 <b class="t-num">{{ milestones.length }}</b> 个里程碑 · 在制待办
-            <b class="t-num">{{ activeTodos.length }}</b> 条 · 已归档
-            <b class="t-num">{{ archivedTodos.length }}</b> 条
+          <div class="todo-filters">
+            <div class="todo-scopes" role="group" aria-label="待办状态">
+              <button
+                v-for="scope in todoScopes"
+                :key="scope.key"
+                type="button"
+                :aria-pressed="todoScope === scope.key"
+                :disabled="scope.key === 'open' && isTodoCompletedDateActive"
+                @click="todoScope = scope.key"
+              >
+                {{ scope.label }} <span class="t-num">{{ scope.count }}</span>
+              </button>
+            </div>
+            <input v-model="todoKeyword" type="search" class="input input-sm todo-search"
+              aria-label="搜索待办、Jira 单号、里程碑或跟进人" placeholder="待办、Jira 单号、里程碑或跟进人" />
           </div>
           <div class="flex gap-2 ms-toolbar-actions">
             <button
@@ -1515,7 +1977,8 @@ onBeforeUnmount(() => {
             <a v-if="canCreateTodo" class="btn btn-sm btn-file-template"
               :href="api.todosTemplateUrl(todoImportScope)" download="待办导入模板.xlsx">下载待办模板</a>
             <a class="btn btn-sm btn-file-export"
-              :href="api.todosExportUrl({ project_id: project.id, include_done: true })"
+              :href="todoExportHref"
+              :title="isTodoDateActive ? '按所选日期导出全部待办，不限搜索和状态' : '导出本项目全部待办，不限搜索和状态'"
               download="待办清单.xlsx">导出待办</a>
             <button
               v-if="canCreateMs"
@@ -1545,10 +2008,55 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
+        <UnifiedDateFilterBar
+          v-model="todoDateFilter"
+          label="任务日期"
+          compact
+          class="mb-3"
+          @change="onTodoDateFilterChange"
+        />
+
+        <div
+          v-if="isTodoDateActive && todoDateLoading && !dateMatchedWorkItems"
+          class="panel mb-3 flex items-center gap-2 t-xs t-2"
+          role="status"
+        >
+          <span>正在按任务日期筛选项目待办…</span>
+        </div>
+
+        <div
+          v-else-if="isTodoDateActive && todoDateError"
+          class="panel mb-3 flex items-center justify-between gap-2 delete-error-banner"
+          role="alert"
+        >
+          <span>{{ todoDateError }}</span>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="todoDateLoading"
+            @click="loadTodoDateMatches(false)"
+          >
+            {{ todoDateLoading ? '重试中…' : '重试' }}
+          </button>
+        </div>
+
+        <div v-else-if="hasTodoFilters" class="todo-filter-summary mb-3 t-xs" role="status">
+          <span>匹配 {{ visibleMilestones.length }} 个里程碑 · {{ filteredTodos.length }} 条待办</span>
+          <button type="button" class="btn btn-sm btn-ghost" @click="resetTodoFilters">查看全部待办</button>
+        </div>
+
+        <div v-if="recentCompletion" class="recent-completion" role="status">
+          <span class="ellipsis">已完成「{{ recentCompletion.title }}」</span>
+          <button type="button" class="link" @click="locateRecentCompletion(recentCompletion)">
+            {{ filteredTodos.some(t => t.id === recentCompletion?.id) ? '定位' : '清除筛选并定位' }}
+          </button>
+          <button type="button" class="link" aria-label="关闭完成提示" @click="recentCompletionId = null">×</button>
+        </div>
+
         <!-- 里程碑空态 -->
         <div v-if="milestones.length === 0" class="panel empty">
           <div class="ico">▢</div>
-          <p>暂无里程碑，请先新增里程碑</p>
+          <p>暂无里程碑</p>
           <button
             v-if="canCreateMs"
             type="button"
@@ -1559,15 +2067,18 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
+        <div v-else-if="!visibleMilestones.length && !todoDateLoading && !todoDateError" class="panel empty">
+          没有符合筛选条件的待办
+        </div>
         <!-- 里程碑折叠面板列表 -->
         <div v-else>
           <div
-            v-for="{ item: m, index: msRealIdx } in msPagination.indexedItems.value"
+            v-for="m in msPagination.items.value"
             :key="m.id"
             :data-ms-id="m.id"
             class="ms-card"
             :class="{
-              open: expandedMilestones.has(m.id),
+              open: !collapsedMilestones.has(m.id),
               highlighted: highlightedMsId === m.id
             }"
           >
@@ -1575,7 +2086,7 @@ onBeforeUnmount(() => {
               <span class="caret">▶</span>
               <div class="ms-hd-main">
                 <div class="flex items-center gap-2 ms-title-row">
-                  <span class="t-xs t-3 t-num ms-seq">#{{ msRealIdx + 1 }}</span>
+                  <span class="t-xs t-3 t-num ms-seq">#{{ milestones.indexOf(m) + 1 }}</span>
                   <span class="ms-title">{{ m.title }}</span>
                   <span v-if="m.description" class="t-xs t-3 ellipsis ms-desc">
                     — {{ m.description }}
@@ -1611,13 +2122,10 @@ onBeforeUnmount(() => {
               </div>
             </div>
 
-            <div v-if="expandedMilestones.has(m.id)" class="ms-bd">
-              <div v-if="activeTodosOfMilestone(m.id).length === 0" class="empty" style="padding: 24px">
+            <div v-if="!collapsedMilestones.has(m.id)" class="ms-bd">
+              <div v-if="milestoneTodos(m.id).length === 0" class="empty" style="padding: 24px">
                 <p style="margin-bottom: 0" class="t-sm">
-                  暂无未完成待办
-                  <template v-if="doneCountOfMilestone(m.id) > 0">
-                    （已完成 {{ doneCountOfMilestone(m.id) }} 条见底部已归档区）
-                  </template>
+                  暂无待办
                 </p>
               </div>
 
@@ -1632,7 +2140,7 @@ onBeforeUnmount(() => {
                             :checked="isMilestoneAllSelected(m.id)"
                             :indeterminate="isMilestonePartiallySelected(m.id)"
                             :disabled="!hasAnyBatchableTodoInMilestone(m.id)"
-                            title="全选本里程碑可操作未完成待办"
+                            title="全选本里程碑符合筛选条件的可操作未完成待办"
                             @change="
                               toggleSelectMilestoneAll(
                                 m.id,
@@ -1646,22 +2154,26 @@ onBeforeUnmount(() => {
                         <th class="col-priority col-compact-hide">优先级</th>
                         <th class="col-date col-compact-hide">起止日期</th>
                         <th class="col-status col-compact-hide">状态</th>
-                        <th class="col-jira">Jira 同步</th>
+                        <th class="col-jira">Jira 状态</th>
                         <th v-if="hasAnyTodoActionInMilestone(m.id)" class="col-op">操作</th>
                       </tr>
                     </thead>
                     <tbody>
                       <tr
-                        v-for="t in msTodoPagination.slice(m.id, activeTodosOfMilestone(m.id), MS_TODO_PAGE_SIZE)"
+                        v-for="t in msTodoPagination.slice(m.id, milestoneTodos(m.id), MS_TODO_PAGE_SIZE)"
                         :key="t.id"
-                        :class="{ selected: selectedTodoIds.has(t.id) }"
+                        :data-todo-id="t.id"
+                        :class="{
+                          selected: selectedTodoIds.has(t.id),
+                          'done-row': t.status === 'done',
+                          'focused-todo': (recentCompletion?.id ?? focusedTodo?.id) === t.id
+                        }"
                       >
                       <td v-if="hasAnyBatchableTodoInMilestone(m.id)" class="col-check">
                         <input
                           v-if="canSelectTodoForBatch(t)"
                           type="checkbox"
                           :checked="selectedTodoIds.has(t.id)"
-                          :disabled="t.status === 'done'"
                           title="勾选用于批量操作"
                           @change="
                             toggleSelectTodo(t.id, ($event.target as HTMLInputElement).checked)
@@ -1671,13 +2183,38 @@ onBeforeUnmount(() => {
 
                       <td class="col-todo">
                         <div class="t-1" style="font-weight: 500">{{ t.title }}</div>
+                        <div v-if="t.status === 'done' && t.completed_at" class="t-xs t-3 t-num mt-1">
+                          完成于 {{ formatDateTime(t.completed_at) }}
+                        </div>
                         <div v-if="t.description" class="t-xs t-3 mt-1">{{ t.description }}</div>
                         <div
-                          v-if="t.block_reason"
+                          v-if="t.status !== 'done' && t.block_reason"
                           class="t-xs mt-1"
                           style="color: var(--warning-text)"
                         >
                           ⛔ 阻塞原因：{{ t.block_reason }}
+                        </div>
+                        <div
+                          v-if="todoExtraEntries(t).length > 0"
+                          class="todo-extra-strip mt-1"
+                          :class="{ expanded: isTodoExtraExpanded(t.id) }"
+                        >
+                          <div
+                            v-for="entry in todoExtraEntries(t)"
+                            :key="entry.key"
+                            class="todo-extra-row"
+                          >
+                            <span class="todo-extra-label">{{ entry.label }}</span>
+                            <span class="todo-extra-val">{{ entry.value }}</span>
+                          </div>
+                          <button
+                            v-if="todoExtraNeedsToggle(t)"
+                            type="button"
+                            class="todo-extra-toggle"
+                            @click.stop="toggleTodoExtra(t.id)"
+                          >
+                            {{ isTodoExtraExpanded(t.id) ? '收起进展详情' : '展开进展详情' }}
+                          </button>
                         </div>
                         <div class="todo-compact-meta">
                           <span>{{ store.personName(t.assignee) }}</span>
@@ -1735,13 +2272,7 @@ onBeforeUnmount(() => {
                         </template>
                         <template v-else>
                           <div class="jira-cell-row">
-                            <span
-                              class="tag"
-                              :class="syncStateMeta(t).cls"
-                              :title="syncStateMeta(t).tip"
-                            >
-                              {{ syncStateMeta(t).label }}
-                            </span>
+                            <JiraStatus :item="t" />
                             <button
                               v-if="canRetryJira(t)"
                               type="button"
@@ -1752,45 +2283,26 @@ onBeforeUnmount(() => {
                               重试
                             </button>
                           </div>
-                          <div
-                            v-if="
-                              (t.sync_state === 'failed' || t.sync_state === 'uncertain') &&
-                              t.sync_error
-                            "
-                            class="t-xs mt-1 jira-sync-error"
-                            :class="t.sync_state === 'failed' ? 't-error' : 't-2'"
-                          >
-                            {{ t.sync_error }}
-                          </div>
                         </template>
                       </td>
 
                       <td v-if="hasAnyTodoActionInMilestone(m.id)" class="col-op">
                         <div class="op-actions">
-                          <span
+                          <button
                             v-if="canCompleteTodo(t)"
+                            type="button"
                             class="link"
-                            @click="handleCompleteTodo(t)"
+                            :disabled="busyTodoIds.has(t.id)"
+                            @click="t.status === 'done' ? handleReopenTodo(t) : handleCompleteTodo(t)"
                           >
-                            完成
-                          </span>
+                            {{ t.status === 'done' ? '取消完成' : '完成' }}
+                          </button>
 
                           <template v-if="canOperateTodo(t)">
-                            <span
-                              v-if="t.block_reason"
-                              class="link"
-                              @click="handleUnblockTodo(t)"
-                            >
-                              解除阻塞
-                            </span>
-                            <span
-                              v-else
-                              class="link"
-                              @click="openBlockTodoModal(t)"
-                            >
-                              标阻塞
-                            </span>
-
+                            <template v-if="t.status !== 'done'">
+                              <span v-if="t.block_reason" class="link" @click="handleUnblockTodo(t)">解除阻塞</span>
+                              <span v-else class="link" @click="openBlockTodoModal(t)">标阻塞</span>
+                            </template>
                             <span class="link" @click="openEditTodo(t)">编辑</span>
                           </template>
 
@@ -1810,13 +2322,14 @@ onBeforeUnmount(() => {
                   </table>
                 </div>
                 <CompactPagination
-                  :page="msTodoPagination.getPage(m.id, activeTodosOfMilestone(m.id).length, MS_TODO_PAGE_SIZE)"
+                  :page="msTodoPagination.getPage(m.id, milestoneTodos(m.id).length, MS_TODO_PAGE_SIZE)"
                   :page-size="MS_TODO_PAGE_SIZE"
-                  :total="activeTodosOfMilestone(m.id).length"
+                  :total="milestoneTodos(m.id).length"
+                  :slider-label="m.title + '待办页码'"
                   unit="条待办"
                   compact
                   class="ms-todo-pagination"
-                  @update:page="(p) => msTodoPagination.setPage(m.id, p, activeTodosOfMilestone(m.id).length, MS_TODO_PAGE_SIZE)"
+                  @update:page="(p) => msTodoPagination.setPage(m.id, p, milestoneTodos(m.id).length, MS_TODO_PAGE_SIZE)"
                 />
               </template>
 
@@ -1833,145 +2346,12 @@ onBeforeUnmount(() => {
             v-model:page-size="msPagination.pageSize.value"
             :total="msPagination.total.value"
             :page-sizes="[8, 15, 30]"
+            slider-label="里程碑页码"
             unit="个里程碑"
             class="mt-3"
           />
         </div>
 
-        <!-- 底部默认折叠：已归档待办（已完成） -->
-        <div class="arch-card" :class="{ open: archivedOpen }">
-          <div class="arch-hd" @click="archivedOpen = !archivedOpen">
-            <span>
-              <b>已归档待办（已完成）</b>
-              <span class="t-num t-3" style="margin-left: 6px">共 {{ archivedTodos.length }} 条</span>
-            </span>
-            <span class="t-xs t-3">{{ archivedOpen ? '收起 ▴' : '展开 ▾' }}</span>
-          </div>
-
-          <div v-if="archivedOpen" class="arch-bd">
-            <div v-if="archivedTodos.length === 0" class="empty" style="padding: 24px">
-              <p style="margin-bottom: 0" class="t-sm">暂无已归档待办</p>
-            </div>
-
-            <template v-else>
-              <div class="table-wrap">
-                <table class="table arch-todo-table">
-                  <thead>
-                    <tr>
-                      <th class="col-todo">待办标题</th>
-                      <th class="col-ms col-compact-hide">所属里程碑</th>
-                      <th class="col-assignee col-compact-hide">跟进人</th>
-                      <th class="col-completed col-compact-hide">完成时间</th>
-                      <th class="col-jira">Jira 同步</th>
-                      <th v-if="showArchivedOpCol" class="col-op">操作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr v-for="t in archivedPagination.items.value" :key="t.id" class="done-row">
-                    <td class="col-todo">
-                      <span class="done-title">{{ t.title }}</span>
-                      <div class="todo-compact-meta">
-                        <span>{{ milestoneMap.get(t.milestone_id)?.title || '—' }}</span>
-                        <span class="compact-sep">·</span>
-                        <span>{{ store.personName(t.assignee) }}</span>
-                        <span class="compact-sep">·</span>
-                        <span class="t-num">{{ formatDateTime(t.completed_at) }}</span>
-                      </div>
-                    </td>
-                    <td class="col-ms col-compact-hide t-sm t-3">
-                      {{ milestoneMap.get(t.milestone_id)?.title || '—' }}
-                    </td>
-                    <td class="col-assignee col-compact-hide">{{ store.personName(t.assignee) }}</td>
-                    <td class="col-completed col-compact-hide t-num t-xs t-3">
-                      {{ formatDateTime(t.completed_at) }}
-                    </td>
-                    <td class="col-jira">
-                      <template v-if="canInlineCreateJira(t)">
-                        <button
-                          type="button"
-                          class="btn btn-sm inline-jira-btn"
-                          :disabled="busyTodoIds.has(t.id) || jiraModalOpen"
-                          @click="openSingleJira(t)"
-                        >
-                          转 Jira
-                        </button>
-                      </template>
-                      <template v-else>
-                        <div class="jira-cell-row">
-                          <span
-                            class="tag"
-                            :class="syncStateMeta(t).cls"
-                            :title="syncStateMeta(t).tip"
-                          >
-                            {{ syncStateMeta(t).label }}
-                          </span>
-                          <button
-                            v-if="canRetryJira(t)"
-                            type="button"
-                            class="btn btn-sm inline-jira-retry"
-                            :disabled="busyTodoIds.has(t.id)"
-                            @click="handleRetryJira(t)"
-                          >
-                            重试
-                          </button>
-                        </div>
-                        <div
-                          v-if="
-                            (t.sync_state === 'failed' || t.sync_state === 'uncertain') &&
-                            t.sync_error
-                          "
-                          class="t-xs mt-1 jira-sync-error"
-                          :class="t.sync_state === 'failed' ? 't-error' : 't-2'"
-                        >
-                          {{ t.sync_error }}
-                        </div>
-                      </template>
-                    </td>
-                    <td v-if="showArchivedOpCol" class="col-op">
-                      <div class="op-actions">
-                        <span
-                          v-if="canCompleteTodo(t)"
-                          class="link"
-                          @click="handleReopenTodo(t)"
-                        >
-                          取消完成
-                        </span>
-
-                        <span
-                          v-if="canOperateTodo(t)"
-                          class="link"
-                          @click="openEditTodo(t)"
-                        >
-                          编辑
-                        </span>
-
-                        <span
-                          v-if="canDeleteTodo(t)"
-                          class="link link-danger"
-                          @click="askDeleteTodo(t)"
-                        >
-                          删除
-                        </span>
-
-                        <span v-if="!hasAnyArchivedTodoAction(t)" class="t-3">—</span>
-                      </div>
-                    </td>
-                  </tr>
-                    </tbody>
-                  </table>
-                </div>
-                <CompactPagination
-                  v-model:page="archivedPagination.page.value"
-                  v-model:page-size="archivedPagination.pageSize.value"
-                  :total="archivedPagination.total.value"
-                  :page-sizes="[10, 20, 50]"
-                  unit="条"
-                  compact
-                  class="arch-pagination"
-                />
-              </template>
-          </div>
-        </div>
       </div>
 
       <!-- ==================== 标签页 1.5：项目总结 ==================== -->
@@ -1986,6 +2366,37 @@ onBeforeUnmount(() => {
 
       <!-- ==================== 标签页 2：概览 ==================== -->
       <div v-else-if="activeTab === 'overview'">
+        <div v-if="isEventsProject && focusedTodo?.status === 'done'" class="card mb-4">
+          <div class="card-hd">
+            <h3>历史普通待办</h3>
+            <span class="tag tag-default">已完成 · 只读</span>
+          </div>
+          <div class="card-bd t-sm">
+            <b>{{ focusedTodo.title }}</b>
+            <div class="t-2 mt-1">
+              {{ milestoneMap.get(focusedTodo.milestone_id)?.title }} ·
+              跟进人 {{ store.personName(focusedTodo.assignee) }}
+              <template v-if="focusedTodo.completed_at">
+                · 完成于 {{ formatDateTime(focusedTodo.completed_at) }}
+              </template>
+            </div>
+            <div v-if="focusedTodo.description" class="mt-2">{{ focusedTodo.description }}</div>
+            <div
+              v-if="todoExtraEntries(focusedTodo).length > 0"
+              class="todo-extra-strip expanded mt-2"
+            >
+              <div
+                v-for="entry in todoExtraEntries(focusedTodo)"
+                :key="entry.key"
+                class="todo-extra-row"
+              >
+                <span class="todo-extra-label">{{ entry.label }}</span>
+                <span class="todo-extra-val">{{ entry.value }}</span>
+              </div>
+            </div>
+            <div class="mt-2"><JiraStatus :item="focusedTodo" /></div>
+          </div>
+        </div>
         <div v-if="!isEventsProject" class="overview-kpis mb-4">
           <div class="kpi-card">
             <div class="t-xs t-3">总待办数</div>
@@ -2031,10 +2442,10 @@ onBeforeUnmount(() => {
           <div v-if="milestones.length === 0" class="t-sm t-3">暂无里程碑</div>
           <template v-else>
             <div class="table-wrap">
-              <table class="table overview-table">
+              <ResponsiveTable :stack-below="645" class="overview-table">
                 <thead>
                   <tr>
-                    <th>里程碑</th>
+                    <th data-full>里程碑</th>
                     <th class="ov-col-assignee">负责人</th>
                     <th class="ov-col-date">起止日期</th>
                     <th class="ov-col-num">完成/总数</th>
@@ -2052,16 +2463,16 @@ onBeforeUnmount(() => {
                     <td>{{ m.assignee ? store.personName(m.assignee) : '未指定' }}</td>
                     <td class="t-num t-sm">{{ shortMd(m.start_date) }} ~ {{ shortMd(m.end_date) }}</td>
                     <td class="t-num" style="text-align: right">
-                      {{ milestoneStats(m).done }} / {{ milestoneStats(m).total }}
+                      {{ milestoneStats(m, true).done }} / {{ milestoneStats(m, true).total }}
                     </td>
                     <td class="t-num" style="text-align: right">
-                      <b v-if="milestoneStats(m).overdue > 0" class="t-error">
-                        {{ milestoneStats(m).overdue }}
+                      <b v-if="milestoneStats(m, true).overdue > 0" class="t-error">
+                        {{ milestoneStats(m, true).overdue }}
                       </b>
                       <span v-else class="t-3">0</span>
                     </td>
                     <td>
-                      <ProgressBar :rate="milestoneStats(m).rate" width="68px" />
+                      <ProgressBar :rate="milestoneStats(m, true).rate" width="68px" />
                     </td>
                     <td class="col-op">
                       <span class="link" style="margin-right: 0" @click="jumpToMilestone(m.id)">
@@ -2070,7 +2481,7 @@ onBeforeUnmount(() => {
                     </td>
                   </tr>
                 </tbody>
-              </table>
+              </ResponsiveTable>
             </div>
             <CompactPagination
               v-model:page="overviewMsPagination.page.value"
@@ -2162,7 +2573,7 @@ onBeforeUnmount(() => {
       <ProjectFormDrawer
         :open="projectDrawerOpen"
         :project="project"
-        :project-todos="allTodos"
+        :project-todos="rawAllTodos"
         @close="projectDrawerOpen = false"
         @saved="onProjectSaved"
       />
@@ -2422,7 +2833,8 @@ onBeforeUnmount(() => {
       <!-- 转 Jira 弹窗（单条或批量） -->
       <JiraSyncModal
         :open="jiraModalOpen"
-        :todos="jiraModalTodos"
+        :todos="singleJiraTodo ? [singleJiraTodo] : selectedJiraTodos"
+        :open-only="!singleJiraTodo"
         :meeting="liveHostMeeting"
         @close="closeJiraModal"
         @updated="onJiraUpdated"
@@ -2482,6 +2894,140 @@ onBeforeUnmount(() => {
 .page-hd {
   flex-wrap: wrap;
   gap: var(--sp-2);
+}
+.detail-health-badge {
+  --dh-risk-dot: color-mix(in srgb, var(--warning) 52%, var(--error) 48%);
+  --dh-risk-bg: color-mix(in srgb, var(--warning-bg) 55%, var(--error-bg) 45%);
+  --dh-risk-border: color-mix(in srgb, var(--warning-border) 50%, var(--error-border) 50%);
+  --dh-risk-text: color-mix(in srgb, var(--warning-text) 46%, var(--error-text) 54%);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: var(--ctl-xs);
+  padding: 0.16em var(--sp-2);
+  border-radius: var(--radius-full);
+  border: 1px solid transparent;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: box-shadow 0.15s ease, transform 0.12s ease;
+}
+.health-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.health-dot.hd-normal {
+  background: var(--success);
+}
+.health-dot.hd-attention {
+  background: var(--warning);
+}
+.health-dot.hd-risk {
+  background: color-mix(in srgb, var(--warning) 52%, var(--error) 48%);
+}
+.health-dot.hd-severe {
+  background: var(--error);
+}
+.detail-health-badge:hover {
+  box-shadow: var(--shadow-1);
+  transform: translateY(-1px);
+}
+.detail-health-badge:active {
+  transform: translateY(0);
+}
+.detail-health-badge:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+.detail-health-badge.dhb-normal {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+.detail-health-badge.dhb-attention {
+  background: var(--warning-bg);
+  border-color: var(--warning-border);
+  color: var(--warning-text);
+}
+.detail-health-badge.dhb-risk {
+  background: var(--dh-risk-bg);
+  border-color: var(--dh-risk-border);
+  color: var(--dh-risk-text);
+}
+.detail-health-badge.dhb-severe {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+  color: var(--error-text);
+}
+.dhb-caret {
+  font-size: var(--fs-xs);
+  transition: transform 0.15s ease;
+}
+.dhb-caret.open {
+  transform: rotate(180deg);
+}
+.detail-health-panel {
+  --dhp-risk-bg: color-mix(in srgb, var(--warning-bg) 55%, var(--error-bg) 45%);
+  --dhp-risk-border: color-mix(in srgb, var(--warning-border) 50%, var(--error-border) 50%);
+  --dhp-risk-text: color-mix(in srgb, var(--warning-text) 46%, var(--error-text) 54%);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  padding: var(--sp-3) var(--sp-4);
+  margin-bottom: var(--sp-3);
+  font-size: var(--fs-xs);
+  line-height: 1.55;
+}
+.detail-health-panel.dhp-normal {
+  background: color-mix(in srgb, var(--success-bg) 65%, var(--bg-card));
+  border-color: var(--success-border);
+}
+.detail-health-panel.dhp-attention {
+  background: color-mix(in srgb, var(--warning-bg) 70%, var(--bg-card));
+  border-color: var(--warning-border);
+}
+.detail-health-panel.dhp-risk {
+  background: color-mix(in srgb, var(--dhp-risk-bg) 70%, var(--bg-card));
+  border-color: var(--dhp-risk-border);
+}
+.detail-health-panel.dhp-severe {
+  background: color-mix(in srgb, var(--error-bg) 70%, var(--bg-card));
+  border-color: var(--error-border);
+}
+.dhp-hd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-1);
+}
+.dhp-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-1);
+}
+.dhp-age {
+  color: var(--text-2);
+}
+.dhp-close {
+  padding: 0 var(--sp-1);
+  min-height: var(--ctl-xs);
+}
+.dhp-list {
+  list-style: disc;
+  padding-left: var(--sp-5);
+  color: var(--text-2);
+}
+.dhp-list li + li {
+  margin-top: 2px;
 }
 .live-host-banner {
   background: var(--primary-bg);
@@ -2610,13 +3156,11 @@ onBeforeUnmount(() => {
 .ms-bd {
   border-top: 1px solid var(--border-2);
 }
-.ms-todo-table th,
-.arch-todo-table th {
+.ms-todo-table th {
   padding: var(--sp-2) var(--sp-3);
   font-size: var(--fs-xs);
 }
-.ms-todo-table td,
-.arch-todo-table td {
+.ms-todo-table td {
   padding: var(--sp-2) var(--sp-3);
   font-size: var(--fs-sm);
   vertical-align: middle;
@@ -2624,14 +3168,12 @@ onBeforeUnmount(() => {
 .ms-todo-table .col-check {
   width: clamp(38px, 2.6em, 52px);
 }
-.ms-todo-table .col-todo,
-.arch-todo-table .col-todo {
+.ms-todo-table .col-todo {
   min-width: 0;
   word-break: break-word;
   overflow-wrap: anywhere;
 }
-.ms-todo-table .col-assignee,
-.arch-todo-table .col-assignee {
+.ms-todo-table .col-assignee {
   width: clamp(96px, 6.8em, 148px);
 }
 .ms-todo-table .col-priority {
@@ -2643,21 +3185,11 @@ onBeforeUnmount(() => {
 .ms-todo-table .col-status {
   width: clamp(88px, 6em, 130px);
 }
-.ms-todo-table .col-jira,
-.arch-todo-table .col-jira {
+.ms-todo-table .col-jira {
   width: clamp(180px, 12.5em, 260px);
 }
 .ms-todo-table .col-op {
   width: clamp(200px, 14em, 290px);
-}
-.arch-todo-table .col-ms {
-  width: clamp(150px, 11em, 240px);
-}
-.arch-todo-table .col-completed {
-  width: clamp(168px, 11.5em, 240px);
-}
-.arch-todo-table .col-op {
-  width: clamp(140px, 9.8em, 210px);
 }
 .overview-table .ov-col-assignee {
   width: clamp(104px, 7.5em, 160px);
@@ -2729,12 +3261,6 @@ onBeforeUnmount(() => {
   height: auto;
   padding: 0.15em 0.55em;
 }
-.jira-sync-error {
-  line-height: 1.4;
-  word-break: break-word;
-  overflow-wrap: anywhere;
-  white-space: normal;
-}
 .op-actions {
   display: inline-flex;
   align-items: center;
@@ -2752,8 +3278,7 @@ onBeforeUnmount(() => {
 .ms-seq {
   flex-shrink: 0;
 }
-.ms-todo-pagination,
-.arch-pagination {
+.ms-todo-pagination {
   padding: 6px var(--sp-3);
   border-top: 1px solid var(--border-2);
   background: var(--bg-card);
@@ -2764,38 +3289,146 @@ onBeforeUnmount(() => {
   border-top: 1px solid var(--border-2);
 }
 
-.arch-card {
-  margin-top: var(--sp-5);
+.todo-filters, .todo-scopes, .recent-completion {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.todo-filters {
+  flex-wrap: wrap;
+}
+.todo-search {
+  width: 270px;
+}
+.todo-scopes {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+  gap: 0;
+  overflow: hidden;
+}
+.todo-scopes button,
+.recent-completion button,
+.op-actions button.link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+}
+.todo-scopes button {
+  padding: 5px 12px;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+}
+.todo-scopes button + button { border-left: 1px solid var(--border); }
+.todo-scopes button:not(:disabled):hover { background: var(--bg-hover); }
+.todo-scopes button[aria-pressed="true"] {
+  background: var(--primary-bg);
+  color: var(--primary);
+  font-weight: 600;
+}
+.todo-scopes button:disabled { opacity: .5; cursor: default; }
+.todo-scopes button:focus-visible { outline-offset: -3px; }
+.recent-completion {
+  position: fixed;
+  z-index: 61;
+  bottom: 84px;
+  right: 32px;
+  padding: 12px 16px;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--bg-card);
-  overflow: hidden;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, .12);
+  font-size: var(--fs-sm);
 }
-.arch-hd {
+.recent-completion span { max-width: 24em; }
+.focused-todo > td {
+  background: var(--primary-bg);
+}
+
+.done-row .col-todo > .t-1 {
+  text-decoration: line-through;
+  color: var(--text-3);
+}
+
+.todo-filter-summary {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--sp-2);
-  min-height: clamp(44px, 2.8em, 60px);
-  height: auto;
-  padding: var(--sp-2) var(--sp-4);
-  cursor: pointer;
-  font-size: var(--fs-sm);
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  background: var(--primary-bg);
+  border: 1px solid var(--primary-border);
+  color: var(--primary-active, var(--primary));
+}
+
+.todo-extra-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 5px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-page);
+  border: 1px solid var(--border-2);
+  font-size: var(--fs-xs);
+  line-height: 1.45;
   color: var(--text-2);
 }
-.arch-hd:hover {
-  background: var(--bg-hover);
+
+.todo-extra-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
 }
-.arch-bd {
-  border-top: 1px solid var(--border-2);
+
+.todo-extra-label {
+  flex-shrink: 0;
+  font-weight: 600;
+  color: var(--text-2);
+  background: var(--bg-card);
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius-sm);
+  padding: 0 5px;
+  line-height: 1.35;
 }
-.done-row td {
-  color: var(--text-3);
+
+.todo-extra-val {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-1);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
 }
-.done-title {
-  text-decoration: line-through;
-  color: var(--text-3);
+
+.todo-extra-strip.expanded .todo-extra-val {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+}
+
+.todo-extra-toggle {
+  align-self: flex-start;
+  padding: 0;
+  margin-top: 2px;
+  border: none;
+  background: transparent;
+  color: var(--primary);
+  font-size: var(--fs-xs);
+  cursor: pointer;
+}
+
+.todo-extra-toggle:hover {
+  text-decoration: underline;
 }
 
 .delete-error-banner {
@@ -2845,17 +3478,13 @@ onBeforeUnmount(() => {
 
 @container (max-width: 920px) {
   .ms-todo-table th,
-  .ms-todo-table td,
-  .arch-todo-table th,
-  .arch-todo-table td {
+  .ms-todo-table td {
     padding: 10px 8px;
   }
-  .ms-todo-table .col-compact-hide,
-  .arch-todo-table .col-compact-hide {
+  .ms-todo-table .col-compact-hide {
     display: none;
   }
-  .ms-todo-table .todo-compact-meta,
-  .arch-todo-table .todo-compact-meta {
+  .ms-todo-table .todo-compact-meta {
     display: flex;
   }
   .ms-todo-table .col-check {
@@ -2863,17 +3492,14 @@ onBeforeUnmount(() => {
     padding-left: 8px;
     padding-right: 4px;
   }
-  .ms-todo-table .col-jira,
-  .arch-todo-table .col-jira {
+  .ms-todo-table .col-jira {
     width: clamp(108px, 7.8em, 152px);
   }
-  .ms-todo-table .col-op,
-  .arch-todo-table .col-op {
+  .ms-todo-table .col-op {
     width: clamp(112px, 8em, 160px);
     white-space: normal;
   }
-  .ms-todo-table .op-actions,
-  .arch-todo-table .op-actions {
+  .ms-todo-table .op-actions {
     flex-wrap: wrap;
     gap: 4px 8px;
   }

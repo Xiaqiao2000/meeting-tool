@@ -1,11 +1,14 @@
 <script setup lang="ts">
+import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import ConfirmedDateTime from '@/components/ConfirmedDateTime.vue'
 import { confirmLinkedCompletion } from '@/stores/jiraCompletion'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { onBeforeRouteLeave, onBeforeRouteUpdate, RouterLink, useRoute, useRouter } from 'vue-router'
-import { api, apiRequest, ApiError } from '@/api/client'
+import { api, apiRequest, ApiError, sessionUnauthorizedEvent } from '@/api/client'
 import type { ListRead } from '@/api/listReads'
 import type {
+  AnalyticsOverviewResponse,
+  AnalyticsProjectItem,
   GroupKind,
   Meeting,
   MeetingProject,
@@ -13,16 +16,22 @@ import type {
   Milestone,
   Project,
   ProjectEvent,
+  ProjectHealthLevel,
   StatsSummary,
   Todo,
-  TodoPriority
+  TodoPriority,
+  WorkItem,
+  WorkItemKind
 } from '@/api/types'
+import AiSummaryTrigger from '@/components/AiSummaryTrigger.vue'
 import AppModal from '@/components/AppModal.vue'
 import MeetingEventList from '../meetings/MeetingEventList.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
+import JiraStatus from '@/components/JiraStatus.vue'
 import JiraSyncModal from '@/components/JiraSyncModal.vue'
 import ProgressBar from '@/components/ProgressBar.vue'
 import { useClientPagination } from '@/composables/useClientPagination'
+import { useLiveMeetingRefresh } from '@/composables/useLiveMeetingRefresh'
 import {
   buildMeetingPath,
   buildProjectDetailLocation,
@@ -45,7 +54,7 @@ import {
   projectStatusTagClass,
   shortDate,
   shortMd,
-  syncStateMeta,
+  jiraFields,
   toDatetimeLocalInput,
   toIsoWithLocalOffset,
   todayStr,
@@ -76,19 +85,24 @@ type ScopeType = 'all' | 'active' | 'meeting' | 'custom'
 type DrillType =
   | null
   | 'projects'
-  | 'proj_active'
-  | 'proj_not_started'
-  | 'proj_completed'
-  | 'proj_paused'
-  | 'proj_events'
-  | 'open'
-  | 'done'
+  | 'health_normal'
+  | 'health_abnormal'
+  | 'health_attention'
+  | 'health_risk'
+  | 'health_severe'
+  | 'work_all'
   | 'overdue'
   | 'blocked'
-  | 'nojira'
+  | 'due_soon'
+  | 'remediation_all'
+  | 'remediation_short'
+  | 'remediation_long'
   | 'assignee'
 
+type DrillWorkTab = 'open' | 'all' | 'done'
+
 interface ScreenProjectView {
+  archived_at?: string | null
   meeting_events?: MeetingProject['meeting_events']
   id: number
   name: string
@@ -104,6 +118,9 @@ interface ScreenProjectView {
   end_date: string | null
   risk: string
   version: number
+  health?: ProjectHealthLevel
+  health_reasons?: string[]
+  days_since_update?: number | null
   milestones: Milestone[]
   todos: Todo[]
   stats: StatsSummary & { rate: number | null; noJira: number }
@@ -125,12 +142,15 @@ const eventRange = computed(() =>
 const rangeKey = computed(() => eventRange.value ? customStart.value + '/' + customEnd.value : '')
 let loadedRange = ''
 
-function readProjects(readMode: ListRead) {
+function eventDateQuery() {
   const range = eventRange.value
-  return range
-    ? apiRequest<Project[]>('/api/projects', {
-        query: { event_start_date: range.start_date, event_end_date: range.end_date }
-      })
+  return range && { event_start_date: range.start_date, event_end_date: range.end_date }
+}
+
+function readProjects(readMode: ListRead) {
+  const query = eventDateQuery()
+  return query
+    ? apiRequest<Project[]>('/api/projects', { query })
     : api.listProjects(readMode)
 }
 
@@ -193,9 +213,20 @@ const selectedMeeting = ref<Meeting | null>(null)
 const rawProjects = ref<Project[]>([])
 const rawMilestones = ref<Milestone[]>([])
 const rawTodos = ref<Todo[]>([])
+const rawWorkItems = ref<WorkItem[]>([])
+const analyticsData = ref<AnalyticsOverviewResponse | null>(null)
+
+// 身份快照与加载/刷新异常状态（禁止静默回退旧接口或不完整估算；401/403 或切号立即清空）
+const generalSnapshotUserId = ref('')
+const meetingSnapshotUserId = ref('')
+const generalLoadError = ref('')
+const generalStaleError = ref('')
+const meetingLoadError = ref('')
+const meetingStaleError = ref('')
 
 // 总览下钻与跟进人筛选
 const drillType = ref<DrillType>(null)
+const drillWorkTab = ref<DrillWorkTab>('open')
 const filterAssignee = ref<string>('')
 const drillHeading = ref<HTMLElement | null>(null)
 
@@ -293,15 +324,19 @@ const scopeProjects = computed<ScreenProjectView[]>(() => {
         reporter: mp.reporter,
         followers: mp.followers || [],
         status: mp.status,
+        archived_at: mp.archived_at,
         start_date: mp.start_date,
         end_date: mp.end_date,
         risk: mp.risk || '',
         version: mp.version,
+        health: mp.health,
+        health_reasons: mp.health_reasons,
+        days_since_update: mp.days_since_update ?? null,
         milestones,
         todos: mTodos,
         stats: computeStatsForTodos(mTodos),
         minutes: mp.minutes || 10,
-        report: mp.report || { progress: '', risk: '', conclusion: '', submitted: false }
+        report: mp.report || { progress: '', risk: '', plans: '', conclusion: '', submitted: false }
       }
     })
   }
@@ -310,7 +345,7 @@ const scopeProjects = computed<ScreenProjectView[]>(() => {
   const candidateProjs =
     scopeType.value === 'all'
       ? rawProjects.value.filter((p) => !p.deleted)
-      : rawProjects.value.filter((p) => !p.deleted && p.status === 'active')
+      : rawProjects.value.filter((p) => !p.deleted && p.status === 'active' && !store.isArchivedProject(p))
 
   const msByProj = new Map<number, Milestone[]>()
   for (const ms of rawMilestones.value) {
@@ -329,6 +364,17 @@ const scopeProjects = computed<ScreenProjectView[]>(() => {
     todosByProj.set(t.project_id, arr)
   }
 
+  const customWorkProjIds = new Set<number>()
+  if (scopeType.value === 'custom' && (customStart.value || customEnd.value)) {
+    for (const w of rawWorkItems.value) {
+      if (!workItemMatchesCustomRange(w, customStart.value, customEnd.value)) continue
+      if (w.project_id) customWorkProjIds.add(w.project_id)
+      if (Array.isArray(w.project_ids)) {
+        for (const pid of w.project_ids) customWorkProjIds.add(pid)
+      }
+    }
+  }
+
   const out: ScreenProjectView[] = []
   for (const p of candidateProjs) {
     const pTodos = todosByProj.get(p.id) || []
@@ -342,7 +388,7 @@ const scopeProjects = computed<ScreenProjectView[]>(() => {
         (!p.end_date || p.end_date >= s)
       const lastEvDay = (p.last_occurred_at || '').slice(0, 10)
       const eventOverlaps = groupKind === 'events' && Boolean(lastEvDay && lastEvDay >= s && lastEvDay <= e)
-      if (pTodos.length === 0 && !projOverlaps && !eventOverlaps) continue
+      if (pTodos.length === 0 && !customWorkProjIds.has(p.id) && !projOverlaps && !eventOverlaps) continue
     }
 
     const pMsRaw = (msByProj.get(p.id) || []).slice().sort((a, b) => a.order - b.order || a.id - b.id)
@@ -368,15 +414,19 @@ const scopeProjects = computed<ScreenProjectView[]>(() => {
       reporter: p.reporter,
       followers: p.followers || [],
       status: p.status,
+      archived_at: p.archived_at,
       start_date: p.start_date,
       end_date: p.end_date,
       risk: p.risk || '',
       version: p.version,
+      health: p.health,
+      health_reasons: p.health_reasons,
+      days_since_update: p.days_since_update ?? null,
       milestones,
       todos: pTodos,
       stats: computeStatsForTodos(pTodos),
       minutes: 10,
-      report: { progress: '', risk: p.risk || '', conclusion: '', submitted: false }
+      report: { progress: '', risk: p.risk || '', plans: '', conclusion: '', submitted: false }
     })
   }
   return out
@@ -399,64 +449,638 @@ const scopeBadgeText = computed(() => {
   return '全部项目'
 })
 
-// ==================== 3. 总览模式聚合计算 ====================
-interface TodoWithProject {
-  todo: Todo
-  project: ScreenProjectView
+// ==================== 3. 总览模式聚合计算（统一事项口径 + 健康度分析 + 整改进度） ====================
+function parseYmdUtc(dateStr: string | null | undefined): number | null {
+  if (!dateStr) return null
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateStr.trim())
+  if (!m) return null
+  return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))
 }
 
-const standardScopeProjects = computed(() =>
-  scopeProjects.value.filter((p) => !isEventProject(p))
-)
+function signedDaysBetween(
+  fromDateStr: string | null | undefined,
+  toDateStr: string | null | undefined
+): number | null {
+  const t1 = parseYmdUtc(fromDateStr)
+  const t2 = parseYmdUtc(toDateStr)
+  if (t1 === null || t2 === null) return null
+  return Math.round((t2 - t1) / 86400000)
+}
 
-const eventScopeProjects = computed(() =>
-  scopeProjects.value.filter((p) => isEventProject(p))
-)
+function daysBetween(fromDateStr: string | null | undefined, toDateStr: string): number {
+  const diff = signedDaysBetween(fromDateStr, toDateStr)
+  return diff === null ? 0 : Math.max(0, diff)
+}
 
-const projectStatusDist = computed(() => {
-  let active = 0
-  let notStarted = 0
-  let completed = 0
-  let paused = 0
-  for (const p of standardScopeProjects.value) {
-    if (p.status === 'active') active += 1
-    else if (p.status === 'not_started') notStarted += 1
-    else if (p.status === 'completed') completed += 1
-    else if (p.status === 'paused') paused += 1
+function isWorkItemDone(w: WorkItem): boolean {
+  return w.status === 'done' || Boolean((w as { done?: boolean }).done)
+}
+
+function workItemDueDate(w: WorkItem): string | null {
+  const raw = w.end_date || w.due_date || null
+  return raw ? raw.slice(0, 10) : null
+}
+
+function isWorkItemOverdue(w: WorkItem): boolean {
+  if (isWorkItemDone(w)) return false
+  if (typeof w.overdue === 'boolean') return w.overdue
+  const due = workItemDueDate(w)
+  return Boolean(due && due < todayStr())
+}
+
+function isWorkItemBlocked(w: WorkItem): boolean {
+  return !isWorkItemDone(w) && Boolean((w.block_reason || '').trim())
+}
+
+function workItemDaysUntilDue(w: WorkItem, refDay: string): number | null {
+  if (isWorkItemDone(w)) return null
+  const due = workItemDueDate(w)
+  if (!due) return null
+  return signedDaysBetween(refDay, due)
+}
+
+function isWorkItemDueSoon(w: WorkItem, refDay: string): boolean {
+  if (isWorkItemDone(w) || isWorkItemOverdue(w)) return false
+  const diff = workItemDaysUntilDue(w, refDay)
+  return diff !== null && diff >= 0 && diff <= 3
+}
+
+function workItemMatchesCustomRange(w: WorkItem, start: string, end: string): boolean {
+  if (!start && !end) return true
+  const s = start || '0000-01-01'
+  const e = end || '9999-12-31'
+  const due = workItemDueDate(w)
+  if (isWorkItemDone(w)) {
+    const comp = w.completed_at ? toDatetimeLocalInput(w.completed_at).slice(0, 10) : due || ''
+    if (!comp) return false
+    return comp >= s && comp <= e
   }
+  if (!w.start_date && !due) {
+    return !w.created_at || toDatetimeLocalInput(w.created_at).slice(0, 10) <= e
+  }
+  return (!w.start_date || w.start_date.slice(0, 10) <= e) && (!due || due >= s)
+}
+
+function workItemKey(w: WorkItem): string {
+  return `${w.item_kind || 'todo'}-${w.id}`
+}
+
+function workItemProjectIds(w: WorkItem): number[] {
+  if (Array.isArray(w.project_ids) && w.project_ids.length > 0) {
+    return w.project_ids
+  }
+  return w.project_id ? [w.project_id] : []
+}
+
+function workItemKindLabel(kind: WorkItemKind | string | undefined): string {
+  if (kind === 'short_remediation') return '短期整改'
+  if (kind === 'long_remediation') return '长期整改'
+  return '普通待办'
+}
+
+function workItemKindClass(kind: WorkItemKind | string | undefined): string {
+  if (kind === 'short_remediation') return 'is-short-fix'
+  if (kind === 'long_remediation') return 'is-long-fix'
+  return 'is-todo'
+}
+
+const allKnownProjectsMap = computed(() => {
+  const m = new Map<
+    number,
+    { id: number; name: string; deleted?: boolean; status: Project['status']; group_kind: GroupKind }
+  >()
+  for (const p of rawProjects.value) {
+    m.set(p.id, {
+      id: p.id,
+      name: p.name,
+      deleted: p.deleted,
+      status: p.status,
+      group_kind: resolveGroupKind(p)
+    })
+  }
+  for (const sp of scopeProjects.value) {
+    if (!m.has(sp.id)) {
+      m.set(sp.id, {
+        id: sp.id,
+        name: sp.name,
+        status: sp.status,
+        group_kind: sp.group_kind
+      })
+    }
+  }
+  return m
+})
+
+function isWorkItemInEventGroupProject(w: WorkItem, targetPid: number): boolean {
+  const inlineKind = (w as { group_kind?: GroupKind }).group_kind
+  if (inlineKind === 'events') return true
+  return allKnownProjectsMap.value.get(targetPid)?.group_kind === 'events'
+}
+
+function isEventGroupLegacyTodo(w: WorkItem): boolean {
+  if (w.item_kind !== 'todo') return false
+  const targetPid = w.project_id || workItemProjectIds(w)[0] || 0
+  return Boolean(targetPid && isWorkItemInEventGroupProject(w, targetPid))
+}
+
+const legacyTodoModalTarget = ref<WorkItem | null>(null)
+
+function handleWorkItemActivate(w: WorkItem, event?: MouseEvent) {
+  if (isEventGroupLegacyTodo(w)) {
+    if (event && (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0)) {
+      return
+    }
+    event?.preventDefault()
+    legacyTodoModalTarget.value = w
+    return
+  }
+  if (!event) {
+    void router.push(workItemDetailLocation(w))
+  }
+}
+
+function workItemProjectName(w: WorkItem): string {
+  if (Array.isArray(w.project_names)) {
+    const joined = w.project_names
+      .map((name) => (name || '').trim())
+      .filter(Boolean)
+      .join('、')
+    if (joined) return joined
+  }
+  if (w.project_name && w.project_name.trim()) return w.project_name.trim()
+  const pids = workItemProjectIds(w)
+  const names = pids
+    .map((pid) => allKnownProjectsMap.value.get(pid)?.name || '')
+    .filter(Boolean)
+  if (names.length > 0) return names.join('、')
+  return '关联项目'
+}
+
+function workItemAssigneeName(w: WorkItem): string {
+  if (w.assignee) {
+    const resolved = store.personName(w.assignee)
+    if (resolved && resolved !== '—' && resolved !== w.assignee) return resolved
+  }
+  if (w.assignee_name && w.assignee_name.trim()) return w.assignee_name.trim()
+  return w.assignee ? store.personName(w.assignee) : '未指派'
+}
+
+function workItemDetailLocation(w: WorkItem): { path: string; query: Record<string, string> } {
+  const targetPid = w.project_id || workItemProjectIds(w)[0] || 0
+  if (!targetPid) {
+    return { path: '/todos', query: { tab: 'team' } }
+  }
+  const mid = scopeType.value === 'meeting' ? selectedMeetingId.value : null
+  const isRemediation = w.item_kind === 'short_remediation' || w.item_kind === 'long_remediation'
+  if (isRemediation) {
+    return buildProjectDetailLocation(targetPid, {
+      from: route.fullPath,
+      mid,
+      event: w.event_id && w.event_id > 0 ? w.event_id : null,
+      tab: 'events'
+    })
+  }
+  const history = isWorkItemInEventGroupProject(w, targetPid)
+  const location = buildProjectDetailLocation(targetPid, {
+    from: route.fullPath,
+    mid,
+    ms: history ? null : w.milestone_id,
+    tab: history ? 'overview' : 'milestones'
+  })
+  location.query.todo_id = String(w.id)
+  return location
+}
+
+function assigneeTodosLocation(assignee: string): { path: string; query: Record<string, string> } {
   return {
-    active,
-    not_started: notStarted,
-    completed,
-    paused,
-    events: eventScopeProjects.value.length
+    path: '/todos',
+    query: store.state.user?.id === assignee
+      ? { scope: 'mine', filter: 'pending' }
+      : { scope: 'all', assignee, filter: 'pending' }
+  }
+}
+
+// 统一全站事项（严格使用 /api/work-items?scope=all 真实数据，严禁静默降级至 /api/todos 漏算事件整改）
+const effectiveGeneralWorkItems = computed<WorkItem[]>(() =>
+  rawWorkItems.value.filter((w) => {
+    const p = allKnownProjectsMap.value.get(w.project_id)
+    return !p?.deleted
+  })
+)
+
+// 会议快照下的统一事项（涵盖会议普通待办 + 会议关联事件短期/长期整改任务，按整改任务 ID 去重）
+const meetingWorkItems = computed<WorkItem[]>(() => {
+  const m = selectedMeeting.value
+  if (!m || m.id !== selectedMeetingId.value) return []
+  const refDay = m.status === 'ended' && m.end_date ? m.end_date.slice(0, 10) : todayStr()
+  const out: WorkItem[] = []
+  const remByTaskId = new Map<number, WorkItem>()
+
+  for (const mp of m.projects || []) {
+    for (const t of mp.todos || []) {
+      out.push({
+        ...t,
+        item_kind: 'todo',
+        project_name: mp.name,
+        project_names: [mp.name]
+      })
+    }
+    for (const ev of mp.meeting_events || []) {
+      for (const task of ev.tasks || []) {
+        const existing = remByTaskId.get(task.id)
+        if (existing) {
+          const pids = existing.project_ids ? existing.project_ids.slice() : [existing.project_id]
+          if (!pids.includes(mp.id)) {
+            pids.push(mp.id)
+            existing.project_ids = pids
+            const pNames = pids
+              .map((pid) => (m.projects || []).find((x) => x.id === pid)?.name || '')
+              .filter(Boolean)
+            existing.project_names = pNames
+            existing.project_name = pNames.join('、')
+          }
+          continue
+        }
+        const rawAssignee = (task as { assignee?: string }).assignee || ''
+        const matchedPerson =
+          !rawAssignee && task.assignee_name
+            ? store.state.people.find((person) => person.name === task.assignee_name)
+            : undefined
+        const resolvedAssignee = rawAssignee || matchedPerson?.id || task.assignee_name || ''
+        const due = task.due_date ? task.due_date.slice(0, 10) : null
+        const isOverdue = !task.done && Boolean(due && due < refDay)
+        const item: WorkItem = {
+          id: task.id,
+          milestone_id: 0,
+          project_id: mp.id,
+          project_ids: [mp.id],
+          project_name: mp.name,
+          project_names: [mp.name],
+          event_id: ev.id,
+          event_title: ev.title,
+          item_kind: task.plan === 'long' ? 'long_remediation' : 'short_remediation',
+          plan: task.plan,
+          title: task.title,
+          description: '',
+          assignee: resolvedAssignee,
+          assignee_name: task.assignee_name,
+          start_date: ev.occurred_at ? toDatetimeLocalInput(ev.occurred_at).slice(0, 10) : null,
+          end_date: due,
+          due_date: due,
+          created_at: ev.occurred_at || ev.updated_at || null,
+          completed_at: null,
+          status: task.done ? 'done' : 'open',
+          priority: 'high',
+          block_reason: task.block_reason || '',
+          overdue: isOverdue,
+          version: 1,
+          ...jiraFields(task)
+        }
+        remByTaskId.set(task.id, item)
+      }
+    }
+  }
+
+  for (const rem of remByTaskId.values()) {
+    out.push(rem)
+  }
+  return out
+})
+
+const analyticsProjectMap = computed(() => {
+  const map = new Map<number, AnalyticsProjectItem>()
+  for (const ap of analyticsData.value?.projects || []) {
+    map.set(ap.id, ap)
+  }
+  return map
+})
+
+// 总览评估范围内的项目集合（在默认全部在办范围下与 /api/work-items 及 /api/analytics 保持完全一致的在办口径）
+const overviewScopeProjects = computed<ScreenProjectView[]>(() => {
+  if (scopeType.value === 'meeting' || scopeType.value === 'active' || scopeType.value === 'custom') {
+    return scopeProjects.value
+  }
+  if (analyticsProjectMap.value.size > 0) {
+    const matched = scopeProjects.value.filter((sp) => analyticsProjectMap.value.has(sp.id))
+    if (matched.length > 0) return matched
+  }
+  return scopeProjects.value.filter((sp) => !store.isArchivedProject(sp))
+})
+
+const overviewScopeProjectIdSet = computed(
+  () => new Set(overviewScopeProjects.value.map((p) => p.id))
+)
+
+const scopedWorkItems = computed<WorkItem[]>(() => {
+  if (scopeType.value === 'meeting') {
+    return meetingWorkItems.value
+  }
+  const base = effectiveGeneralWorkItems.value
+  if (scopeType.value === 'all') {
+    return base
+  }
+  const allowedIds = overviewScopeProjectIdSet.value
+  return base.filter((w) => {
+    const pids = workItemProjectIds(w)
+    const inProj = pids.some((id) => allowedIds.has(id))
+    if (!inProj) return false
+    if (scopeType.value === 'custom' && (customStart.value || customEnd.value)) {
+      return workItemMatchesCustomRange(w, customStart.value, customEnd.value)
+    }
+    return true
+  })
+})
+
+interface OverviewProjectCard {
+  project: ScreenProjectView
+  id: number
+  name: string
+  group_id: number | null
+  group_kind: GroupKind
+  reporter: string
+  status: Project['status']
+  health: ProjectHealthLevel
+  health_reasons: string[]
+  days_since_update: number | null
+  event_count: number
+  last_occurred_at: string | null
+  event_system_ids: string[]
+  workTotal: number
+  workOpen: number
+  workDone: number
+  workOverdue: number
+  workBlocked: number
+  workDueSoon: number
+  workRate: number | null
+}
+
+function healthLabel(level: ProjectHealthLevel): string {
+  switch (level) {
+    case 'severe':
+      return '严重'
+    case 'risk':
+      return '风险'
+    case 'attention':
+      return '关注'
+    default:
+      return '正常'
+  }
+}
+
+function healthClass(level: ProjectHealthLevel): string {
+  return `health-${level}`
+}
+
+function evaluateFallbackProjectHealth(
+  sp: ScreenProjectView,
+  counts: { open: number; overdue: number; blocked: number; dueSoon: number },
+  today: string
+): { health: ProjectHealthLevel; reasons: string[] } {
+  if (store.isArchivedProject(sp) && counts.overdue === 0 && counts.blocked === 0) {
+    return {
+      health: 'normal',
+      reasons: [sp.status === 'completed' ? '已完成归档' : '暂缓归档']
+    }
+  }
+  const reasons: string[] = []
+  let rank = 0 // 0=normal, 1=attention, 2=risk, 3=severe
+  const bump = (next: number) => {
+    if (next > rank) rank = next
+  }
+
+  if (sp.status !== 'completed' && sp.end_date && sp.end_date.slice(0, 10) < today) {
+    const delayDays = daysBetween(sp.end_date, today)
+    if (delayDays >= 14) {
+      bump(3)
+      reasons.push(`项目延期 ${delayDays} 天`)
+    } else {
+      bump(2)
+      reasons.push(`项目延期 ${delayDays} 天`)
+    }
+  }
+
+  if (counts.blocked > 0) {
+    bump(counts.blocked >= 2 || counts.overdue > 0 ? 3 : 2)
+    reasons.push(`阻塞 ${counts.blocked} 项`)
+  }
+
+  if (counts.overdue > 0) {
+    bump(counts.overdue >= 5 ? 3 : 2)
+    reasons.push(`逾期 ${counts.overdue} 项`)
+  }
+
+  const delayedMs = sp.milestones.filter(
+    (ms) => ms.end_date && ms.end_date.slice(0, 10) < today && (ms.stats?.open || 0) > 0
+  ).length
+  if (delayedMs > 0) {
+    bump(2)
+    reasons.push(`里程碑延期 ${delayedMs} 个`)
+  }
+
+  if (counts.dueSoon > 0) {
+    bump(1)
+    reasons.push(`临期 ${counts.dueSoon} 项`)
+  }
+
+  if ((sp.days_since_update ?? 0) >= 14) {
+    bump(1)
+    reasons.push(`${sp.days_since_update} 天未更新`)
+  }
+
+  if (rank === 0 && sp.risk && sp.risk.trim()) {
+    bump(1)
+    reasons.push('已登记项目风险')
+  }
+
+  const levels: ProjectHealthLevel[] = ['normal', 'attention', 'risk', 'severe']
+  return {
+    health: levels[rank] || 'normal',
+    reasons: reasons.length > 0 ? reasons : ['进度正常']
+  }
+}
+
+const overviewProjects = computed<OverviewProjectCard[]>(() => {
+  const today = todayStr()
+  const workByProj = new Map<
+    number,
+    { total: number; done: number; open: number; overdue: number; blocked: number; dueSoon: number }
+  >()
+
+  for (const w of scopedWorkItems.value) {
+    const done = isWorkItemDone(w)
+    const overdue = isWorkItemOverdue(w)
+    const blocked = isWorkItemBlocked(w)
+    const dueSoon = isWorkItemDueSoon(w, today)
+    for (const pid of workItemProjectIds(w)) {
+      const bucket = workByProj.get(pid) || {
+        total: 0,
+        done: 0,
+        open: 0,
+        overdue: 0,
+        blocked: 0,
+        dueSoon: 0
+      }
+      bucket.total += 1
+      if (done) {
+        bucket.done += 1
+      } else {
+        bucket.open += 1
+        if (overdue) bucket.overdue += 1
+        if (blocked) bucket.blocked += 1
+        if (dueSoon) bucket.dueSoon += 1
+      }
+      workByProj.set(pid, bucket)
+    }
+  }
+
+  const useBackendHealth = scopeType.value === 'all' || scopeType.value === 'active'
+
+  return overviewScopeProjects.value.map((sp) => {
+    const ap = useBackendHealth ? analyticsProjectMap.value.get(sp.id) : undefined
+    const bucket = workByProj.get(sp.id)
+    const workTotal = bucket ? bucket.total : ap?.total ?? sp.stats.total
+    const workDone = bucket ? bucket.done : ap?.done ?? sp.stats.done
+    const workOpen = bucket ? bucket.open : Math.max(0, workTotal - workDone)
+    const workOverdue = bucket ? bucket.overdue : ap?.overdue ?? sp.stats.overdue
+    const workBlocked = bucket ? bucket.blocked : ap?.blocked ?? sp.stats.blocked
+    const workDueSoon = bucket ? bucket.dueSoon : ap?.due_soon ?? 0
+    const workRate = calcRate(workDone, workTotal)
+
+    let health: ProjectHealthLevel
+    let reasons: string[]
+    if (ap) {
+      health = ap.health
+      reasons = ap.health_reasons?.length ? ap.health_reasons : [health === 'normal' ? '进度正常' : healthLabel(ap.health)]
+    } else if (sp.health && scopeType.value !== 'custom') {
+      health = sp.health
+      reasons = sp.health_reasons?.length ? sp.health_reasons : [health === 'normal' ? '进度正常' : healthLabel(sp.health)]
+    } else {
+      const evaluated = evaluateFallbackProjectHealth(
+        sp,
+        { open: workOpen, overdue: workOverdue, blocked: workBlocked, dueSoon: workDueSoon },
+        today
+      )
+      health = evaluated.health
+      reasons = evaluated.reasons
+    }
+
+    return {
+      project: sp,
+      id: sp.id,
+      name: sp.name,
+      group_id: sp.group_id,
+      group_kind: sp.group_kind,
+      reporter: sp.reporter,
+      status: sp.status,
+      health,
+      health_reasons: reasons,
+      days_since_update: ap?.days_since_update ?? sp.days_since_update ?? null,
+      event_count: sp.event_count,
+      last_occurred_at: sp.last_occurred_at,
+      event_system_ids: sp.event_system_ids,
+      workTotal,
+      workOpen,
+      workDone,
+      workOverdue,
+      workBlocked,
+      workDueSoon,
+      workRate
+    }
+  })
+})
+
+const healthDist = computed(() => {
+  let normal = 0
+  let attention = 0
+  let risk = 0
+  let severe = 0
+  for (const p of overviewProjects.value) {
+    if (p.health === 'severe') severe += 1
+    else if (p.health === 'risk') risk += 1
+    else if (p.health === 'attention') attention += 1
+    else normal += 1
+  }
+  const total = normal + attention + risk + severe
+  const pct = (n: number) => (total > 0 ? Math.round((n / total) * 100) : 0)
+  return {
+    total,
+    normal,
+    attention,
+    risk,
+    severe,
+    abnormal: attention + risk + severe,
+    normalPct: pct(normal),
+    attentionPct: pct(attention),
+    riskPct: pct(risk),
+    severePct: pct(severe)
   }
 })
 
 const eventOverview = computed(() => {
-  let eventCount = 0
-  let lastEventAt: string | null = null
-  for (const p of eventScopeProjects.value) {
-    eventCount += p.event_count || 0
-    if (p.last_occurred_at && (!lastEventAt || p.last_occurred_at > lastEventAt)) {
-      lastEventAt = p.last_occurred_at
+  const projects = overviewScopeProjects.value.filter((p) => p.group_kind === 'events')
+  const projectCount = projects.length
+  if (scopeType.value === 'meeting') {
+    const sources = new Set<string>()
+    for (const p of projects) {
+      if (!p.meeting_events) return { projectCount, eventCount: null }
+      for (const event of p.meeting_events) {
+        sources.add(event.jira_key ? 'incident:' + event.jira_key : 'event:' + event.id)
+      }
     }
+    return { projectCount, eventCount: sources.size }
   }
-  return {
-    projectCount: eventScopeProjects.value.length,
-    eventCount,
-    lastEventAt
-  }
+  const scope = scopeType.value === 'all' ? 'all' : 'active'
+  return { projectCount, eventCount: analyticsData.value?.event_counts?.[scope] ?? null }
 })
 
-const allScopedTodos = computed<TodoWithProject[]>(() => {
-  const list: TodoWithProject[] = []
-  for (const p of standardScopeProjects.value) {
-    for (const t of p.todos) {
-      list.push({ todo: t, project: p })
+const remediationSummary = computed(() => {
+  let shortTotal = 0
+  let shortDone = 0
+  let longTotal = 0
+  let longDone = 0
+  let overdue = 0
+  let blocked = 0
+
+  for (const w of scopedWorkItems.value) {
+    if (w.item_kind !== 'short_remediation' && w.item_kind !== 'long_remediation') continue
+    const done = isWorkItemDone(w)
+    if (w.item_kind === 'short_remediation') {
+      shortTotal += 1
+      if (done) shortDone += 1
+    } else {
+      longTotal += 1
+      if (done) longDone += 1
+    }
+    if (!done) {
+      if (isWorkItemOverdue(w)) overdue += 1
+      if (isWorkItemBlocked(w)) blocked += 1
     }
   }
-  return list
+
+  const backendRem = scopeType.value === 'all' ? analyticsData.value?.remediation : null
+  if (backendRem && shortTotal + longTotal === 0 && backendRem.total > 0) {
+    shortTotal = backendRem.short_total
+    shortDone = backendRem.short_done
+    longTotal = backendRem.long_total
+    longDone = backendRem.long_done
+  }
+
+  const total = shortTotal + longTotal
+  const done = shortDone + longDone
+  return {
+    total,
+    done,
+    open: Math.max(0, total - done),
+    overdue,
+    blocked,
+    rate: calcRate(done, total),
+    shortTotal,
+    shortDone,
+    shortRate: calcRate(shortDone, shortTotal),
+    longTotal,
+    longDone,
+    longRate: calcRate(longDone, longTotal)
+  }
 })
 
 const overviewKpi = computed(() => {
@@ -464,83 +1088,146 @@ const overviewKpi = computed(() => {
   let done = 0
   let overdue = 0
   let blocked = 0
-  let noJira = 0
-  for (const { todo: t } of allScopedTodos.value) {
-    if (t.status === 'done') {
+  const today = todayStr()
+  let dueSoon = 0
+  for (const w of scopedWorkItems.value) {
+    if (isWorkItemDone(w)) {
       done += 1
     } else {
       open += 1
-      if (t.overdue) overdue += 1
-      if (t.block_reason) blocked += 1
-      if (!t.jira_key) noJira += 1
+      if (isWorkItemOverdue(w)) overdue += 1
+      if (isWorkItemBlocked(w)) blocked += 1
+      if (isWorkItemDueSoon(w, today)) dueSoon += 1
     }
   }
   const total = open + done
   return {
-    projects: scopeProjects.value.length,
-    standardProjects: standardScopeProjects.value.length,
-    eventProjects: eventScopeProjects.value.length,
+    projects: overviewProjects.value.length,
+    normalProjects: healthDist.value.normal,
+    riskProjects: healthDist.value.abnormal,
     total,
     open,
     done,
     overdue,
     blocked,
-    noJira,
+    dueSoon,
     rate: calcRate(done, total)
   }
 })
 
 const completionRanking = computed(() => {
-  return scopeProjects.value
+  return overviewProjects.value.slice().sort((a, b) => {
+    const aHasRate = a.workRate !== null ? 1 : 0
+    const bHasRate = b.workRate !== null ? 1 : 0
+    if (aHasRate !== bHasRate) return bHasRate - aHasRate
+    const ra = a.workRate ?? -1
+    const rb = b.workRate ?? -1
+    if (rb !== ra) return rb - ra
+    if (b.workOpen !== a.workOpen) return b.workOpen - a.workOpen
+    if (b.event_count !== a.event_count) return b.event_count - a.event_count
+    return a.id - b.id
+  })
+})
+
+const focusRiskProjects = computed(() => {
+  const rankMap: Record<ProjectHealthLevel, number> = {
+    severe: 0,
+    risk: 1,
+    attention: 2,
+    normal: 3
+  }
+  return overviewProjects.value
+    .filter(
+      (p) =>
+        p.health === 'severe' ||
+        p.health === 'risk' ||
+        p.workOverdue > 0 ||
+        p.workBlocked > 0
+    )
     .slice()
     .sort((a, b) => {
-      const aEv = isEventProject(a) ? 1 : 0
-      const bEv = isEventProject(b) ? 1 : 0
-      if (aEv !== bEv) return aEv - bEv
-      if (aEv && bEv) return (b.event_count || 0) - (a.event_count || 0) || a.id - b.id
-      const ra = a.stats.rate ?? -1
-      const rb = b.stats.rate ?? -1
-      if (rb !== ra) return rb - ra
-      return b.stats.open - a.stats.open
+      const hr = rankMap[a.health] - rankMap[b.health]
+      if (hr !== 0) return hr
+      if (b.workOverdue !== a.workOverdue) return b.workOverdue - a.workOverdue
+      if (b.workBlocked !== a.workBlocked) return b.workBlocked - a.workBlocked
+      return a.id - b.id
     })
 })
 
-const blockedList = computed(() =>
-  allScopedTodos.value
-    .filter(({ todo }) => todo.status !== 'done' && Boolean(todo.block_reason))
-    .sort((a, b) => priorityWeight(a.todo.priority) - priorityWeight(b.todo.priority))
-)
-
-const overdueList = computed(() =>
-  allScopedTodos.value
-    .filter(({ todo }) => todo.status !== 'done' && todo.overdue)
+const overdueWorkItems = computed(() =>
+  scopedWorkItems.value
+    .filter((w) => isWorkItemOverdue(w))
+    .slice()
     .sort((a, b) => {
-      const da = a.todo.end_date || '9999-99-99'
-      const db = b.todo.end_date || '9999-99-99'
+      const da = workItemDueDate(a) || '9999-99-99'
+      const db = workItemDueDate(b) || '9999-99-99'
       if (da !== db) return da < db ? -1 : 1
-      return priorityWeight(a.todo.priority) - priorityWeight(b.todo.priority)
+      const pw = priorityWeight(a.priority) - priorityWeight(b.priority)
+      if (pw !== 0) return pw
+      return a.id - b.id
     })
 )
 
-function daysBetween(fromDateStr: string | null | undefined, toDateStr: string): number {
-  if (!fromDateStr) return 0
-  const d1 = new Date(fromDateStr.slice(0, 10))
-  const d2 = new Date(toDateStr.slice(0, 10))
-  if (Number.isNaN(d1.getTime()) || Number.isNaN(d2.getTime())) return 0
-  return Math.max(0, Math.floor((d2.getTime() - d1.getTime()) / 86400000))
-}
+const blockedWorkItems = computed(() =>
+  scopedWorkItems.value
+    .filter((w) => isWorkItemBlocked(w))
+    .slice()
+    .sort((a, b) => {
+      const oa = isWorkItemOverdue(a) ? 0 : 1
+      const ob = isWorkItemOverdue(b) ? 0 : 1
+      if (oa !== ob) return oa - ob
+      const pw = priorityWeight(a.priority) - priorityWeight(b.priority)
+      if (pw !== 0) return pw
+      return a.id - b.id
+    })
+)
+
+const dueSoonWorkItems = computed(() => {
+  const today = todayStr()
+  return scopedWorkItems.value
+    .filter((w) => isWorkItemDueSoon(w, today))
+    .map((item) => {
+      const daysLeft = workItemDaysUntilDue(item, today) ?? 0
+      const dueText =
+        daysLeft <= 0 ? '今天到期' : daysLeft === 1 ? '明天到期' : `${daysLeft} 天后`
+      return {
+        item,
+        daysLeft,
+        dueText,
+        projectName: workItemProjectName(item),
+        assigneeName: workItemAssigneeName(item)
+      }
+    })
+    .sort((a, b) => {
+      if (a.daysLeft !== b.daysLeft) return a.daysLeft - b.daysLeft
+      const pw = priorityWeight(a.item.priority) - priorityWeight(b.item.priority)
+      if (pw !== 0) return pw
+      return a.item.id - b.item.id
+    })
+})
 
 const assigneeLoadRanking = computed(() => {
-  const counts = new Map<string, { assignee: string; open: number; overdue: number }>()
-  for (const { todo } of allScopedTodos.value) {
-    if (todo.status === 'done') continue
-    const cur = counts.get(todo.assignee) || { assignee: todo.assignee, open: 0, overdue: 0 }
+  const counts = new Map<
+    string,
+    { assignee: string; name: string; open: number; overdue: number; blocked: number }
+  >()
+  for (const w of scopedWorkItems.value) {
+    if (isWorkItemDone(w)) continue
+    const key = w.assignee || w.assignee_name || 'unassigned'
+    const cur = counts.get(key) || {
+      assignee: key,
+      name: workItemAssigneeName(w),
+      open: 0,
+      overdue: 0,
+      blocked: 0
+    }
     cur.open += 1
-    if (todo.overdue) cur.overdue += 1
-    counts.set(todo.assignee, cur)
+    if (isWorkItemOverdue(w)) cur.overdue += 1
+    if (isWorkItemBlocked(w)) cur.blocked += 1
+    counts.set(key, cur)
   }
   const arr = Array.from(counts.values()).sort(
-    (a, b) => b.open - a.open || b.overdue - a.overdue
+    (a, b) => b.open - a.open || b.overdue - a.overdue || a.assignee.localeCompare(b.assignee)
   )
   const maxOpen = arr[0]?.open || 1
   return arr.map((item) => ({
@@ -549,25 +1236,29 @@ const assigneeLoadRanking = computed(() => {
   }))
 })
 
-const oldestOpenList = computed(() => {
+// 滞留最久真正截取 TOP 10，供独立滚动容器渲染（无分页器）
+const oldestTop10List = computed(() => {
   const today = todayStr()
-  return allScopedTodos.value
-    .filter(({ todo }) => todo.status !== 'done')
-    .map(({ todo, project }) => {
-      const anchor = (todo.created_at ? toDatetimeLocalInput(todo.created_at).slice(0, 10) : null) || todo.start_date
+  return scopedWorkItems.value
+    .filter((w) => !isWorkItemDone(w))
+    .map((item) => {
+      const createdDay = item.created_at ? toDatetimeLocalInput(item.created_at).slice(0, 10) : ''
+      const anchor = createdDay || item.start_date || workItemDueDate(item) || ''
       const ageDays = anchor ? daysBetween(anchor, today) : 0
       return {
-        todo,
-        project,
+        item,
         anchor: anchor || '—',
-        ageDays
+        ageDays,
+        projectName: workItemProjectName(item),
+        assigneeName: workItemAssigneeName(item)
       }
     })
     .sort((a, b) => {
       if (b.ageDays !== a.ageDays) return b.ageDays - a.ageDays
       if (a.anchor !== b.anchor) return a.anchor < b.anchor ? -1 : 1
-      return a.todo.id - b.todo.id
+      return a.item.id - b.item.id
     })
+    .slice(0, 10)
 })
 
 // 中栏指标下钻与跟进人筛选结果
@@ -575,90 +1266,141 @@ const drillMeta = computed(() => {
   const dt = drillType.value
   if (!dt) return null
 
+  const severityOrder: Record<ProjectHealthLevel, number> = {
+    severe: 0,
+    risk: 1,
+    attention: 2,
+    normal: 3
+  }
+  const sortProjects = (rows: OverviewProjectCard[]) =>
+    rows.slice().sort((a, b) => {
+      const sr = severityOrder[a.health] - severityOrder[b.health]
+      if (sr !== 0) return sr
+      if (b.workOverdue !== a.workOverdue) return b.workOverdue - a.workOverdue
+      return a.id - b.id
+    })
+
   if (
     dt === 'projects' ||
-    dt === 'proj_active' ||
-    dt === 'proj_not_started' ||
-    dt === 'proj_completed' ||
-    dt === 'proj_paused' ||
-    dt === 'proj_events'
+    dt === 'health_normal' ||
+    dt === 'health_abnormal' ||
+    dt === 'health_attention' ||
+    dt === 'health_risk' ||
+    dt === 'health_severe'
   ) {
-    const projectDrillMap: Record<
-      'projects' | 'proj_active' | 'proj_not_started' | 'proj_completed' | 'proj_paused' | 'proj_events',
-      { title: string; isEventOnly: boolean; rows: ScreenProjectView[] }
+    const mapCfg: Record<
+      | 'projects'
+      | 'health_normal'
+      | 'health_abnormal'
+      | 'health_attention'
+      | 'health_risk'
+      | 'health_severe',
+      { title: string; rows: OverviewProjectCard[] }
     > = {
-      projects: { title: '项目明细', isEventOnly: false, rows: scopeProjects.value },
-      proj_active: {
-        title: '进行中项目',
-        isEventOnly: false,
-        rows: standardScopeProjects.value.filter((p) => p.status === 'active')
+      projects: { title: '项目健康与进度明细', rows: sortProjects(overviewProjects.value) },
+      health_normal: {
+        title: '正常项目明细',
+        rows: overviewProjects.value.filter((p) => p.health === 'normal')
       },
-      proj_not_started: {
-        title: '未开始项目',
-        isEventOnly: false,
-        rows: standardScopeProjects.value.filter((p) => p.status === 'not_started')
+      health_abnormal: {
+        title: '风险与关注项目明细',
+        rows: sortProjects(overviewProjects.value.filter((p) => p.health !== 'normal'))
       },
-      proj_completed: {
-        title: '已完成归档项目',
-        isEventOnly: false,
-        rows: standardScopeProjects.value.filter((p) => p.status === 'completed')
+      health_attention: {
+        title: '关注项目明细',
+        rows: sortProjects(overviewProjects.value.filter((p) => p.health === 'attention'))
       },
-      proj_paused: {
-        title: '暂缓项目',
-        isEventOnly: false,
-        rows: standardScopeProjects.value.filter((p) => p.status === 'paused')
+      health_risk: {
+        title: '风险项目明细',
+        rows: sortProjects(overviewProjects.value.filter((p) => p.health === 'risk'))
       },
-      proj_events: {
-        title: '事件维护项目',
-        isEventOnly: true,
-        rows: eventScopeProjects.value
+      health_severe: {
+        title: '严重风险项目明细',
+        rows: sortProjects(overviewProjects.value.filter((p) => p.health === 'severe'))
       }
     }
-    const cfg = projectDrillMap[dt]
+    const cfg = mapCfg[dt]
     return {
       title: cfg.title,
       kind: 'projects' as const,
-      isEventOnly: cfg.isEventOnly,
       projectRows: cfg.rows,
-      todoRows: [] as TodoWithProject[]
+      workRows: [] as WorkItem[]
     }
   }
 
   if (dt === 'assignee' && filterAssignee.value) {
+    const rows = scopedWorkItems.value.filter(
+      (w) =>
+        !isWorkItemDone(w) &&
+        (w.assignee || w.assignee_name || 'unassigned') === filterAssignee.value
+    )
+    const displayName =
+      rows[0] ? workItemAssigneeName(rows[0]) : store.personName(filterAssignee.value)
     return {
-      title: `${store.personName(filterAssignee.value)} 的在制待办`,
-      kind: 'todos' as const,
-      isEventOnly: false,
-      projectRows: [] as ScreenProjectView[],
-      todoRows: allScopedTodos.value.filter(
-        ({ todo }) => todo.status !== 'done' && todo.assignee === filterAssignee.value
-      )
+      title: `${displayName} 的在制事项`,
+      kind: 'work_items' as const,
+      projectRows: [] as OverviewProjectCard[],
+      workRows: rows
     }
   }
 
-  const labelMap: Record<string, string> = {
-    open: '在制待办',
-    done: '已完成待办',
-    overdue: '逾期待办',
-    blocked: '阻塞待办',
-    nojira: '未转 Jira 待办'
+  if (dt === 'work_all') {
+    const tab = drillWorkTab.value
+    const rows = scopedWorkItems.value.filter((w) => {
+      if (tab === 'open') return !isWorkItemDone(w)
+      if (tab === 'done') return isWorkItemDone(w)
+      return true
+    })
+    return {
+      title: tab === 'open' ? '未完成事项明细' : tab === 'done' ? '已完成事项明细' : '全部事项明细',
+      kind: 'work_items' as const,
+      projectRows: [] as OverviewProjectCard[],
+      workRows: rows
+    }
   }
 
-  const rows = allScopedTodos.value.filter(({ todo }) => {
-    if (dt === 'open') return todo.status !== 'done'
-    if (dt === 'done') return todo.status === 'done'
-    if (dt === 'overdue') return todo.status !== 'done' && todo.overdue
-    if (dt === 'blocked') return todo.status !== 'done' && Boolean(todo.block_reason)
-    if (dt === 'nojira') return todo.status !== 'done' && !todo.jira_key
-    return false
-  })
+  if (dt === 'overdue') {
+    return {
+      title: '逾期事项明细',
+      kind: 'work_items' as const,
+      projectRows: [] as OverviewProjectCard[],
+      workRows: overdueWorkItems.value
+    }
+  }
 
+  if (dt === 'blocked') {
+    return {
+      title: '阻塞事项明细',
+      kind: 'work_items' as const,
+      projectRows: [] as OverviewProjectCard[],
+      workRows: blockedWorkItems.value
+    }
+  }
+
+  if (dt === 'due_soon') {
+    return {
+      title: '即将到期事项明细',
+      kind: 'work_items' as const,
+      projectRows: [] as OverviewProjectCard[],
+      workRows: dueSoonWorkItems.value.map((x) => x.item)
+    }
+  }
+
+  const remRows = scopedWorkItems.value.filter((w) => {
+    if (dt === 'remediation_short') return w.item_kind === 'short_remediation'
+    if (dt === 'remediation_long') return w.item_kind === 'long_remediation'
+    return w.item_kind === 'short_remediation' || w.item_kind === 'long_remediation'
+  })
+  const remTitleMap: Record<string, string> = {
+    remediation_all: '事件整改事项明细',
+    remediation_short: '短期整改事项明细',
+    remediation_long: '长期整改事项明细'
+  }
   return {
-    title: labelMap[dt] || '待办明细',
-    kind: 'todos' as const,
-    isEventOnly: false,
-    projectRows: [] as ScreenProjectView[],
-    todoRows: rows
+    title: remTitleMap[dt] || '事项明细',
+    kind: 'work_items' as const,
+    projectRows: [] as OverviewProjectCard[],
+    workRows: remRows
   }
 })
 
@@ -666,36 +1408,29 @@ const drillProjectRows = computed(() =>
   drillMeta.value?.kind === 'projects' ? drillMeta.value.projectRows : []
 )
 
-const drillTodoRows = computed(() =>
-  drillMeta.value?.kind === 'todos' ? drillMeta.value.todoRows : []
+const drillWorkRows = computed(() =>
+  drillMeta.value?.kind === 'work_items' ? drillMeta.value.workRows : []
 )
 
-const completionRankingPager = useClientPagination(completionRanking, 12)
-const drillProjectPager = useClientPagination(drillProjectRows, 12)
-const drillTodoPager = useClientPagination(drillTodoRows, 12)
-const blockedListPager = useClientPagination(blockedList, 8)
-const overdueListPager = useClientPagination(overdueList, 8)
-const assigneeLoadPager = useClientPagination(assigneeLoadRanking, 10)
-const oldestOpenPager = useClientPagination(oldestOpenList, 8)
+const drillProjectPager = useClientPagination(drillProjectRows, 14)
+const drillWorkPager = useClientPagination(drillWorkRows, 14)
 
-watch([drillType, filterAssignee, scopeType, selectedMeetingId, customStart, customEnd], () => {
-  drillProjectPager.resetPage()
-  drillTodoPager.resetPage()
-})
-
-watch([scopeType, selectedMeetingId, customStart, customEnd], () => {
-  completionRankingPager.resetPage()
-  blockedListPager.resetPage()
-  overdueListPager.resetPage()
-  assigneeLoadPager.resetPage()
-  oldestOpenPager.resetPage()
-})
+watch(
+  [drillType, drillWorkTab, filterAssignee, scopeType, selectedMeetingId, customStart, customEnd],
+  () => {
+    drillProjectPager.resetPage()
+    drillWorkPager.resetPage()
+  }
+)
 
 async function toggleDrill(target: Exclude<DrillType, null | 'assignee'>) {
   filterAssignee.value = ''
   if (drillType.value === target) {
     drillType.value = null
   } else {
+    if (target === 'work_all') {
+      drillWorkTab.value = 'open'
+    }
     drillType.value = target
     await nextTick()
     drillHeading.value?.scrollIntoView({ block: 'nearest' })
@@ -766,16 +1501,16 @@ function resetCountdownForProject(proj: ScreenProjectView | null) {
 
 watch(
   [() => currentProject.value?.id, selectedMeetingId, () => selectedMeeting.value?.status === 'ended'],
-  () => {
+  ([pid, mid, ended], [prevPid, prevMid]) => {
     createMsOpen.value = false
     createTodoOpen.value = false
     blockModalOpen.value = false
     deleteTargetTodo.value = null
-    reportModalOpen.value = false
+    if (!ended || pid !== prevPid || mid !== prevMid || !isReportDraftDirty.value) reportModalOpen.value = false
     eventTimeModalOpen.value = false
     jiraModalOpen.value = false
     selectedTodoIds.value = []
-    editingTitleTodoId.value = null
+    cancelEditTitle()
     resetCountdownForProject(currentProject.value)
   }
 )
@@ -1131,7 +1866,7 @@ watch(
 const showCompletedInReport = ref(false)
 const selectedTodoIds = ref<number[]>([])
 const jiraModalOpen = ref(false)
-const jiraModalTodos = ref<Todo[]>([])
+const singleJiraTodo = ref<Todo | null>(null)
 const retryingTodoId = ref<number | null>(null)
 const rowSavingId = ref<number | null>(null)
 
@@ -1147,6 +1882,27 @@ const activeLiveMeeting = computed(() =>
 const activeMeetingId = computed(() =>
   scopeType.value === 'meeting' && selectedMeeting.value ? selectedMeeting.value.id : undefined
 )
+
+const activeProjectId = computed<number | null>(() => currentProject.value?.id ?? null)
+
+const screenDraftFilters = computed(() => {
+  const filters: Record<string, string> = { scope: scopeType.value }
+  if (scopeType.value === 'custom') {
+    if (customStart.value) filters.date_from = customStart.value
+    if (customEnd.value) filters.date_to = customEnd.value
+  }
+  return filters
+})
+const isPresentingScreen = ref(false)
+let layoutObserver: MutationObserver | null = null
+
+function syncPresentingState() {
+  if (typeof document === 'undefined') return
+  const inFs = Boolean(document.fullscreenElement)
+  const layoutEl = document.querySelector('.layout')
+  const hasPresentingClass = Boolean(layoutEl?.classList.contains('is-presenting'))
+  isPresentingScreen.value = inFs || hasPresentingClass
+}
 
 const canCreateMilestone = computed(() =>
   store.canCreateMilestone(currentProject.value, activeLiveMeeting.value)
@@ -1166,6 +1922,7 @@ const canAssignOthersOnCreate = computed(() =>
 function canEditTodoRow(t: Todo): boolean {
   return (
     !isMeetingEnded.value &&
+    !isCurrentEventProject.value &&
     store.canEditTodoInProject(t, currentProject.value, activeLiveMeeting.value)
   )
 }
@@ -1173,6 +1930,7 @@ function canEditTodoRow(t: Todo): boolean {
 function canDeleteTodoRow(t: Todo): boolean {
   return (
     !isMeetingEnded.value &&
+    !isCurrentEventProject.value &&
     store.canDeleteTodoInProject(t, currentProject.value, activeLiveMeeting.value)
   )
 }
@@ -1180,12 +1938,17 @@ function canDeleteTodoRow(t: Todo): boolean {
 function canCompleteTodoRow(t: Todo): boolean {
   return (
     !isMeetingEnded.value &&
+    !isCurrentEventProject.value &&
     store.canCompleteTodoInProject(t, currentProject.value, activeLiveMeeting.value)
   )
 }
 
 function canInlineCreateJira(t: Todo): boolean {
   return !isReadOnly.value && store.canCreateTodoJira(t, currentProject.value, activeLiveMeeting.value)
+}
+
+function canSelectJira(t: Todo): boolean {
+  return t.status !== 'done' && canInlineCreateJira(t)
 }
 
 function canRetryJira(t: Todo): boolean {
@@ -1218,7 +1981,7 @@ watch(showCompletedInReport, () => {
   reportTodosPager.resetPage()
 })
 
-const eligibleReportTodos = computed(() => reportVisibleTodos.value.filter(canInlineCreateJira))
+const eligibleReportTodos = computed(() => reportVisibleTodos.value.filter(canSelectJira))
 
 watch(eligibleReportTodos, (rows) => {
   const allowed = new Set(rows.map((t) => t.id))
@@ -1235,7 +1998,7 @@ const selectedJiraButtonLabel = computed(() =>
 )
 
 const pageSelectableReportTodos = computed(() =>
-  reportTodosPager.items.value.filter((t) => canInlineCreateJira(t))
+  reportTodosPager.items.value.filter(canSelectJira)
 )
 
 const showReportCheckCol = computed(
@@ -1273,7 +2036,7 @@ function toggleSelectAllReportPage() {
 }
 
 function toggleTodoCheck(t: Todo) {
-  if (!canInlineCreateJira(t)) {
+  if (!canSelectJira(t)) {
     return
   }
   const idx = selectedTodoIds.value.indexOf(t.id)
@@ -1324,30 +2087,33 @@ async function handleInlineAssigneeChange(t: Todo, nextAssignee: string) {
 }
 
 // 行内改标题
-const editingTitleTodoId = ref<number | null>(null)
+const editingTitleTodo = ref<Pick<Todo, 'id' | 'version' | 'title'> | null>(null)
 const editingTitleValue = ref('')
-const titleInputRef = ref<HTMLInputElement | null>(null)
+const titleInputRef = ref<HTMLInputElement[]>([])
 
 async function startEditTitle(t: Todo) {
   if (!canEditTodoRow(t) || t.status === 'done') return
-  editingTitleTodoId.value = t.id
+  editingTitleTodo.value = { id: t.id, version: t.version, title: t.title }
   editingTitleValue.value = t.title
   await nextTick()
-  titleInputRef.value?.focus()
-  titleInputRef.value?.select()
+  titleInputRef.value[0]?.focus()
+  titleInputRef.value[0]?.select()
 }
 
 function cancelEditTitle() {
-  editingTitleTodoId.value = null
+  editingTitleTodo.value = null
   editingTitleValue.value = ''
 }
 
-async function commitEditTitle(t: Todo) {
-  if (editingTitleTodoId.value !== t.id) return
+async function commitEditTitle(t: Todo, confirmed = false) {
+  const base = editingTitleTodo.value
+  if (base?.id !== t.id || rowSavingId.value === t.id) return
   const nextTitle = editingTitleValue.value.trim()
-  editingTitleTodoId.value = null
-  if (!nextTitle || nextTitle === t.title) return
-  await patchTodoInline(t, { title: nextTitle }, '待办标题已保存')
+  if (!nextTitle || nextTitle === t.title || nextTitle === base.title) return cancelEditTitle()
+  // 同步后渲染行可能已经是新版本，失焦时不能拿它替旧草稿提交。
+  if ((!confirmed && base.version !== t.version) || !canEditTodoRow(t) || t.status === 'done') return
+  const saved = await patchTodoInline(t, { title: nextTitle }, '待办标题已保存')
+  if (saved && editingTitleTodo.value === base) cancelEditTitle()
 }
 
 async function patchTodoInline(
@@ -1379,6 +2145,7 @@ async function patchTodoInline(
       projectId: t.project_id
     })
     store.toast(successMsg, 'success')
+    return true
   } catch (err) {
     store.notifyError(err, '保存待办修改失败')
     await reloadAfterMutation('todo')
@@ -1472,7 +2239,7 @@ async function confirmDeleteTodo() {
 function openSingleJira(t: Todo) {
   if (!canInlineCreateJira(t)) return
   if (jiraModalOpen.value || retryingTodoId.value === t.id || rowSavingId.value === t.id) return
-  jiraModalTodos.value = [t]
+  singleJiraTodo.value = t
   jiraModalOpen.value = true
 }
 
@@ -1483,7 +2250,7 @@ function openSelectedJira() {
     store.toast('所选待办均已关联 Jira 或无建单权限', 'info')
     return
   }
-  jiraModalTodos.value = selectedJiraTodos.value.slice()
+  singleJiraTodo.value = null
   jiraModalOpen.value = true
 }
 
@@ -1526,7 +2293,7 @@ async function onJiraModalUpdated() {
   if (currentProject.value) {
     const submittableIdSet = new Set(
       currentProject.value.todos
-        .filter((t) => canInlineCreateJira(t))
+        .filter(canSelectJira)
         .map((t) => t.id)
     )
     selectedTodoIds.value = selectedTodoIds.value.filter((id) => submittableIdSet.has(id))
@@ -1707,10 +2474,11 @@ async function submitCreateTodo(andSyncJira = false) {
 const reportModalOpen = ref(false)
 const editProgress = ref('')
 const editRisk = ref('')
+const editPlans = ref('')
 const editConclusion = ref('')
 const editReportVersion = ref(0)
 const editMeetingVersion = ref(0)
-const reportDraftBase = ref({ progress: '', risk: '', conclusion: '' })
+const reportDraftBase = ref({ progress: '', risk: '', plans: '', conclusion: '' })
 const savingReport = ref(false)
 const reportConflictMsg = ref('')
 const reportConflictLatest = ref<MeetingReport | null>(null)
@@ -1733,6 +2501,7 @@ const isReportDraftDirty = computed(
     reportModalOpen.value &&
     (editProgress.value !== reportDraftBase.value.progress ||
       editRisk.value !== reportDraftBase.value.risk ||
+      editPlans.value !== reportDraftBase.value.plans ||
       editConclusion.value !== reportDraftBase.value.conclusion)
 )
 
@@ -1742,15 +2511,18 @@ function openEditReportModal() {
   if (!proj || !meeting || !canEditMeetingReport.value) return
   const baseProgress = proj.report.progress || ''
   const baseRisk = proj.report.risk || ''
+  const basePlans = proj.report.plans || ''
   const baseConclusion = proj.report.conclusion || ''
   editProgress.value = baseProgress
   editRisk.value = baseRisk
+  editPlans.value = basePlans
   editConclusion.value = baseConclusion
   editReportVersion.value = proj.report.version ?? 0
   editMeetingVersion.value = meeting.version
   reportDraftBase.value = {
     progress: baseProgress,
     risk: baseRisk,
+    plans: basePlans,
     conclusion: baseConclusion
   }
   reportConflictMsg.value = ''
@@ -1806,6 +2578,7 @@ async function submitEditReport() {
       project_id: proj.id,
       progress: editProgress.value,
       risk: editRisk.value,
+      plans: editPlans.value,
       conclusion: editConclusion.value,
       submitted: true,
       version: editMeetingVersion.value,
@@ -1816,6 +2589,7 @@ async function submitEditReport() {
     reportDraftBase.value = {
       progress: editProgress.value,
       risk: editRisk.value,
+      plans: editPlans.value,
       conclusion: editConclusion.value
     }
     reportConflictMsg.value = ''
@@ -2028,6 +2802,69 @@ function scheduleRetryRefresh() {
   }, 1200)
 }
 
+function isAuthError(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 401 || err.status === 403)
+}
+
+function formatScreenErrorReason(err: unknown, fallback: string): string {
+  if (err instanceof ApiError && err.message) return err.message
+  if (err instanceof Error && err.message) return err.message
+  return fallback
+}
+
+function clearGeneralSnapshot() {
+  generalLoaded.value = false
+  loadedRange = ''
+  generalSnapshotUserId.value = ''
+  rawProjects.value = []
+  rawMilestones.value = []
+  rawTodos.value = []
+  rawWorkItems.value = []
+  analyticsData.value = null
+}
+
+function clearAllScreenData() {
+  clearGeneralSnapshot()
+  meetingSnapshotUserId.value = ''
+  selectedMeeting.value = null
+  meetings.value = []
+  currentProjectEvents.value = []
+  legacyTodoModalTarget.value = null
+  drillType.value = null
+  filterAssignee.value = ''
+}
+
+const activeBlockingError = computed(() =>
+  scopeType.value === 'meeting' ? meetingLoadError.value : generalLoadError.value
+)
+
+const activeStaleRefreshError = computed(() =>
+  scopeType.value === 'meeting' ? meetingStaleError.value : generalStaleError.value
+)
+
+function handleGeneralRefreshFailure(err: unknown, reqUserId: string) {
+  if (unmounted) return
+  if (isAuthError(err) || (store.state.user?.id || '') !== reqUserId || !reqUserId) {
+    clearAllScreenData()
+    generalStaleError.value = ''
+    generalLoadError.value = formatScreenErrorReason(err, '登录状态已变更或权限不足，请重新加载')
+    return
+  }
+  const canKeep =
+    generalLoaded.value &&
+    generalSnapshotUserId.value === reqUserId &&
+    loadedRange === rangeKey.value &&
+    analyticsData.value !== null
+  if (canKeep) {
+    generalLoadError.value = ''
+    generalStaleError.value = formatScreenErrorReason(err, '大屏数据刷新失败')
+  } else {
+    clearGeneralSnapshot()
+    generalStaleError.value = ''
+    generalLoadError.value = formatScreenErrorReason(err, '加载大屏数据失败')
+  }
+}
+
 async function loadGeneralData(
   silent = false,
   readMode: ListRead = silent ? 'fresh' : 'navigation',
@@ -2035,37 +2872,92 @@ async function loadGeneralData(
   preferredProjectId: number | null = null
 ) {
   const seq = ++scopeReqSeq
+  const reqUserId = store.state.user?.id || ''
+  if (!reqUserId) {
+    clearAllScreenData()
+    loading.value = false
+    return
+  }
+  if (generalSnapshotUserId.value && generalSnapshotUserId.value !== reqUserId) {
+    clearGeneralSnapshot()
+  }
   if (!silent) loading.value = true
   try {
     const needMeetings = includeMeetings || meetings.value.length === 0
-    const [projList, msList, todoList, mtgList] = await Promise.all([
+    const [projList, msList, todoList, workList, analyticsRes, mtgList] = await Promise.all([
       readProjects(readMode),
       api.listMilestones(undefined, readMode),
       api.listTodos(undefined, readMode),
+      api.listWorkItems({ scope: 'all' }),
+      api.getAnalyticsOverview(eventDateQuery()),
       needMeetings ? api.listMeetings(readMode) : Promise.resolve(meetings.value)
     ])
-    if (seq !== scopeReqSeq) return
-    rawProjects.value = Array.isArray(projList) ? projList : []
+    if (seq !== scopeReqSeq || unmounted) return
+    if ((store.state.user?.id || '') !== reqUserId) {
+      clearAllScreenData()
+      return
+    }
+    if (
+      !Array.isArray(projList) ||
+      !Array.isArray(workList) ||
+      !analyticsRes ||
+      typeof analyticsRes !== 'object' ||
+      !Array.isArray(analyticsRes.projects)
+    ) {
+      throw new Error('大屏统计接口返回数据格式异常')
+    }
+    rawProjects.value = projList
     rawMilestones.value = Array.isArray(msList) ? msList : []
     rawTodos.value = Array.isArray(todoList) ? todoList : []
+    rawWorkItems.value = workList
+    analyticsData.value = analyticsRes
     if (needMeetings) {
       meetings.value = Array.isArray(mtgList) ? mtgList : []
     }
     loadedRange = rangeKey.value
+    generalSnapshotUserId.value = reqUserId
     generalLoaded.value = true
+    generalLoadError.value = ''
+    generalStaleError.value = ''
     if (preferredProjectId && scopeProjects.value.some((p) => p.id === preferredProjectId)) {
       currentProjectId.value = preferredProjectId
     }
   } catch (err) {
-    if (seq === scopeReqSeq && loadedRange !== rangeKey.value) {
-      generalLoaded.value = false
-      rawProjects.value = []
-    }
-    if (seq === scopeReqSeq && !silent) store.notifyError(err, '加载大屏数据失败')
+    if (seq !== scopeReqSeq || unmounted) return
+    handleGeneralRefreshFailure(err, reqUserId)
   } finally {
     if (seq === scopeReqSeq) loading.value = false
   }
 }
+
+async function handleUnavailableMeeting(error: unknown, mid: number | null) {
+  meetingStaleError.value = ''
+  if (error instanceof ApiError && error.status === 404) {
+    selectedMeeting.value = null
+    meetingSnapshotUserId.value = ''
+    meetings.value = meetings.value.filter(m => m.id !== mid)
+    store.toast('该会议已不在有效列表中', 'info')
+    await router.replace('/meetings')
+    return
+  }
+  clearAllScreenData()
+  meetingLoadError.value = formatScreenErrorReason(error, '登录状态已变更或权限不足，请重新加载')
+}
+
+const pendingMeetingRead = ref(0)
+useLiveMeetingRefresh(
+  () => !pendingMeetingRead.value && scopeType.value === 'meeting' &&
+    selectedMeeting.value?.id === selectedMeetingId.value && meetingSnapshotUserId.value === store.state.user?.id
+    ? selectedMeeting.value : null,
+  next => {
+    selectedMeeting.value = next
+    const { status, version, current_project_id } = next
+    meetings.value = meetings.value.map(m => m.id === next.id ? { ...m, status, version, current_project_id } : m)
+    meetingStaleError.value = ''
+    generalLoaded.value = false
+  },
+  error => { void handleUnavailableMeeting(error, selectedMeetingId.value) }
+)
 
 async function loadMeetingScope(
   mid: number,
@@ -2075,6 +2967,17 @@ async function loadMeetingScope(
   refreshMeetingsList = false
 ) {
   const seq = ++scopeReqSeq
+  const reqUserId = store.state.user?.id || ''
+  if (!reqUserId) {
+    clearAllScreenData()
+    loading.value = false
+    return
+  }
+  if (meetingSnapshotUserId.value && meetingSnapshotUserId.value !== reqUserId) {
+    selectedMeeting.value = null
+    meetingSnapshotUserId.value = ''
+  }
+  pendingMeetingRead.value = seq
   if (!silent) loading.value = true
   try {
     const needMeetings = refreshMeetingsList || meetings.value.length === 0
@@ -2083,14 +2986,25 @@ async function loadMeetingScope(
       api.getMeeting(mid),
       needMeetings ? api.listMeetings(readMode) : Promise.resolve(meetings.value)
     ])
-    if (seq !== scopeReqSeq) return
+    if (seq !== scopeReqSeq || unmounted) return
+    if ((store.state.user?.id || '') !== reqUserId) {
+      clearAllScreenData()
+      return
+    }
     if (needMeetings) {
       meetings.value = Array.isArray(mtgList) ? mtgList : []
     }
     const isSameMeeting = selectedMeeting.value?.id === mtgDetail.id
-    if (isSameMeeting && selectedMeeting.value && mtgDetail.version < selectedMeeting.value.version) return
+    if (isSameMeeting && selectedMeeting.value && mtgDetail.version < selectedMeeting.value.version) {
+      meetingLoadError.value = ''
+      meetingStaleError.value = ''
+      return
+    }
     selectedMeeting.value = mtgDetail
     selectedMeetingId.value = mtgDetail.id
+    meetingSnapshotUserId.value = reqUserId
+    meetingLoadError.value = ''
+    meetingStaleError.value = ''
     scopeType.value = 'meeting'
 
     const mProjs = mtgDetail.projects || []
@@ -2120,19 +3034,27 @@ async function loadMeetingScope(
       resetCountdownForProject(currentProject.value)
     }
   } catch (err) {
-    if (seq !== scopeReqSeq) return
-    if (err instanceof ApiError && err.status === 404) {
+    if (seq !== scopeReqSeq || unmounted) return
+    if (isAuthError(err) || (store.state.user?.id || '') !== reqUserId || (err instanceof ApiError && err.status === 404)) {
+      await handleUnavailableMeeting(err, mid)
+      return
+    }
+    const canKeepMeeting = Boolean(
+      selectedMeeting.value &&
+        selectedMeeting.value.id === mid &&
+        meetingSnapshotUserId.value === reqUserId
+    )
+    if (canKeepMeeting) {
+      meetingLoadError.value = ''
+      meetingStaleError.value = formatScreenErrorReason(err, '会议投屏数据刷新失败')
+    } else {
       selectedMeeting.value = null
-      meetings.value = meetings.value.filter(m => m.id !== mid)
-      store.toast('该会议已不在有效列表中', 'info')
-      await router.replace('/meetings')
-    } else if (!silent) {
-      if (selectedMeeting.value && selectedMeeting.value.id !== mid) {
-        selectedMeetingId.value = selectedMeeting.value.id
-      }
-      store.notifyError(err, '加载会议投屏数据失败')
+      meetingSnapshotUserId.value = ''
+      meetingStaleError.value = ''
+      meetingLoadError.value = formatScreenErrorReason(err, '加载会议投屏数据失败')
     }
   } finally {
+    if (pendingMeetingRead.value === seq) pendingMeetingRead.value = 0
     if (seq === scopeReqSeq) loading.value = false
   }
 }
@@ -2145,6 +3067,12 @@ async function reloadAfterMutation(kind: 'todo' | 'milestone' | 'project' | 'eve
     return
   }
 
+  const reqUserId = store.state.user?.id || ''
+  if (!reqUserId) {
+    clearAllScreenData()
+    return
+  }
+
   if (kind === 'todo') {
     if (todoRefreshInFlight) {
       todoRefreshQueued = true
@@ -2152,10 +3080,28 @@ async function reloadAfterMutation(kind: 'todo' | 'milestone' | 'project' | 'eve
     }
     const run = (async () => {
       try {
-        const list = await api.listTodos(undefined, 'fresh')
-        if (!unmounted) rawTodos.value = Array.isArray(list) ? list : []
-      } catch {
-        // ignore silent refresh error
+        const [todoList, workList, analyticsRes] = await Promise.all([
+          api.listTodos(undefined, 'fresh'),
+          api.listWorkItems({ scope: 'all' }),
+          api.getAnalyticsOverview(eventDateQuery())
+        ])
+        if (unmounted || (store.state.user?.id || '') !== reqUserId) return
+        if (
+          !Array.isArray(workList) ||
+          !analyticsRes ||
+          typeof analyticsRes !== 'object' ||
+          !Array.isArray(analyticsRes.projects)
+        ) {
+          throw new Error('大屏统计接口返回数据格式异常')
+        }
+        rawTodos.value = Array.isArray(todoList) ? todoList : []
+        rawWorkItems.value = workList
+        analyticsData.value = analyticsRes
+        generalSnapshotUserId.value = reqUserId
+        generalLoadError.value = ''
+        generalStaleError.value = ''
+      } catch (err) {
+        handleGeneralRefreshFailure(err, reqUserId)
       }
     })()
     todoRefreshInFlight = run
@@ -2174,9 +3120,12 @@ async function reloadAfterMutation(kind: 'todo' | 'milestone' | 'project' | 'eve
   if (kind === 'milestone') {
     try {
       const list = await api.listMilestones(undefined, 'fresh')
-      if (!unmounted) rawMilestones.value = Array.isArray(list) ? list : []
-    } catch {
-      // ignore silent refresh error
+      if (!unmounted && (store.state.user?.id || '') === reqUserId) {
+        rawMilestones.value = Array.isArray(list) ? list : []
+        generalStaleError.value = ''
+      }
+    } catch (err) {
+      handleGeneralRefreshFailure(err, reqUserId)
     }
     return
   }
@@ -2184,15 +3133,34 @@ async function reloadAfterMutation(kind: 'todo' | 'milestone' | 'project' | 'eve
   if (kind === 'event') {
     try {
       const seq = scopeReqSeq
-      const list = await readProjects('fresh')
-      if (!unmounted && seq === scopeReqSeq) rawProjects.value = Array.isArray(list) ? list : []
-    } catch {
-      // ignore silent refresh error
+      const [list, workList, analyticsRes] = await Promise.all([
+        readProjects('fresh'),
+        api.listWorkItems({ scope: 'all' }),
+        api.getAnalyticsOverview(eventDateQuery())
+      ])
+      if (unmounted || seq !== scopeReqSeq || (store.state.user?.id || '') !== reqUserId) return
+      if (
+        !Array.isArray(list) ||
+        !Array.isArray(workList) ||
+        !analyticsRes ||
+        typeof analyticsRes !== 'object' ||
+        !Array.isArray(analyticsRes.projects)
+      ) {
+        throw new Error('大屏统计接口返回数据格式异常')
+      }
+      rawProjects.value = list
+      rawWorkItems.value = workList
+      analyticsData.value = analyticsRes
+      generalSnapshotUserId.value = reqUserId
+      generalLoadError.value = ''
+      generalStaleError.value = ''
+    } catch (err) {
+      handleGeneralRefreshFailure(err, reqUserId)
     }
     return
   }
 
-  // Project-level change in general scope: refresh projects + milestones + todos without re-fetching meetings
+  // Project-level change in general scope: refresh projects + milestones + todos + work-items + analytics
   await loadGeneralData(true, 'fresh', false)
 }
 
@@ -2235,7 +3203,11 @@ async function handleScopeSelectChange(nextScope: ScopeType) {
     customStart.value = `${y}-${m}-${day}`
     customEnd.value = end
   }
-  if (!generalLoaded.value || loadedRange !== rangeKey.value) {
+  if (
+    !generalLoaded.value ||
+    generalSnapshotUserId.value !== (store.state.user?.id || '') ||
+    loadedRange !== rangeKey.value
+  ) {
     await loadGeneralData(false, 'navigation', false)
   } else {
     ++scopeReqSeq
@@ -2284,7 +3256,11 @@ async function applyRouteQuery() {
     }
   }
 
-  if (!generalLoaded.value || loadedRange !== rangeKey.value) {
+  if (
+    !generalLoaded.value ||
+    generalSnapshotUserId.value !== (store.state.user?.id || '') ||
+    loadedRange !== rangeKey.value
+  ) {
     await loadGeneralData(false, 'navigation', true, pParam)
   } else {
     loading.value = false
@@ -2326,10 +3302,44 @@ watch(
   }
 )
 
+watch(
+  () => store.state.user?.id || '',
+  (nextUid, prevUid) => {
+    if (nextUid !== prevUid) {
+      scopeReqSeq += 1
+      clearAllScreenData()
+      generalLoadError.value = ''
+      generalStaleError.value = ''
+      meetingLoadError.value = ''
+      meetingStaleError.value = ''
+      if (nextUid && routeSyncReady.value && !unmounted) {
+        void reloadCurrentScope(false)
+      }
+    }
+  }
+)
+
+function handleSessionUnauthorized() {
+  scopeReqSeq += 1
+  clearAllScreenData()
+  generalStaleError.value = ''
+  meetingStaleError.value = ''
+  generalLoadError.value = '登录会话已失效，请重新登录'
+  meetingLoadError.value = '登录会话已失效，请重新登录'
+}
+
 let offSync: (() => void) | null = null
 
 onMounted(async () => {
   window.addEventListener('beforeunload', protectReportOnReload)
+  window.addEventListener(sessionUnauthorizedEvent, handleSessionUnauthorized)
+  syncPresentingState()
+  document.addEventListener('fullscreenchange', syncPresentingState)
+  const layoutEl = document.querySelector('.layout')
+  if (layoutEl && typeof MutationObserver !== 'undefined') {
+    layoutObserver = new MutationObserver(syncPresentingState)
+    layoutObserver.observe(layoutEl, { attributes: true, attributeFilter: ['class'] })
+  }
   updateClock()
   clockTimer = setInterval(updateClock, 1000)
 
@@ -2360,7 +3370,7 @@ onMounted(async () => {
         // A presentation change must not move an open editor onto another project.
         if (reportModalOpen.value || blockModalOpen.value || createTodoOpen.value ||
             createMsOpen.value || jiraModalOpen.value || eventTimeModalOpen.value ||
-            editingTitleTodoId.value !== null) return
+            editingTitleTodo.value !== null) return
         if (ev.projectId !== currentProjectId.value) {
           currentProjectId.value = ev.projectId
         }
@@ -2396,8 +3406,13 @@ onMounted(async () => {
           selectedMeeting.value?.projects?.some((p) => p.id === ev.projectId)
         if (ev.meetingId && ev.meetingId !== selectedMeetingId.value && !sharesProject) {
           void api.listMeetings('fresh').then((list) => {
-            meetings.value = Array.isArray(list) ? list : []
-          }).catch(() => {})
+            if (!unmounted) meetings.value = Array.isArray(list) ? list : []
+          }).catch((err) => {
+            if (isAuthError(err)) {
+              clearAllScreenData()
+              meetingLoadError.value = formatScreenErrorReason(err, '登录状态已变更或权限不足')
+            }
+          })
         } else {
           void loadMeetingScope(selectedMeetingId.value, true, null, currentProjectId.value, true)
         }
@@ -2414,15 +3429,39 @@ onMounted(async () => {
     } else if (ev.kind === 'meeting') {
       void api.listMeetings('fresh').then((list) => {
         if (!unmounted) meetings.value = Array.isArray(list) ? list : []
-      }).catch(() => {})
+      }).catch((err) => {
+        if (isAuthError(err)) {
+          clearAllScreenData()
+          generalLoadError.value = formatScreenErrorReason(err, '登录状态已变更或权限不足')
+        }
+      })
     } else if (ev.kind === 'project') {
       void reloadAfterMutation('project')
     }
   })
 })
 
+watch(
+  () => ({
+    meeting: selectedMeeting.value ? { id: selectedMeeting.value.id, title: selectedMeeting.value.title } : null,
+    project: currentProject.value ? { id: currentProject.value.id, name: currentProject.value.name } : null
+  }),
+  (ctx) => {
+    ;(store as unknown as { setActiveEntityContext?: (c: Record<string, unknown>) => void })
+      .setActiveEntityContext?.(ctx)
+  },
+  { immediate: true }
+)
+
 onBeforeUnmount(() => {
+  ;(store as unknown as { clearActiveEntityContext?: () => void }).clearActiveEntityContext?.()
   window.removeEventListener('beforeunload', protectReportOnReload)
+  window.removeEventListener(sessionUnauthorizedEvent, handleSessionUnauthorized)
+  document.removeEventListener('fullscreenchange', syncPresentingState)
+  if (layoutObserver) {
+    layoutObserver.disconnect()
+    layoutObserver = null
+  }
   unmounted = true
   scopeReqSeq += 1
   if (clockTimer) clearInterval(clockTimer)
@@ -2506,6 +3545,18 @@ onBeforeUnmount(() => {
               <RouterLink class="btn btn-sm" :to="meetingReportRelativePath">打开会议汇报</RouterLink>
               <button type="button" class="btn btn-sm" @click="copyMeetingReportLink">复制汇报链接</button>
             </template>
+            <AiSummaryTrigger
+              v-if="!isPresentingScreen"
+              scene="screen"
+              button-label="AI 态势分析"
+              modal-title="AI 态势分析"
+              :meeting-id="activeMeetingId || null"
+              :project-id="mode === 'report' ? activeProjectId : null"
+              :filters="screenDraftFilters"
+              :context-ready="scopeType !== 'meeting' || Boolean(activeMeetingId && activeMeetingId === selectedMeetingId)"
+              disabled-reason="请选择会议并等候议程加载完成。"
+              screen-scale
+            />
             <span class="rng t-num">{{ clockText }}</span>
             <button
               type="button"
@@ -2518,604 +3569,991 @@ onBeforeUnmount(() => {
           </div>
         </header>
 
-        <div v-if="mode === 'overview'" ref="screenHeading" class="screen-hd">
-          <span class="overview-mark" aria-hidden="true"><i></i><i></i><i></i></span>
-          <h1>OPS 总览</h1>
-          <span class="overview-scope">{{ scopeBadgeText }}</span>
+        <div
+          v-if="activeStaleRefreshError && !loading && !activeBlockingError"
+          class="ov-stale-banner"
+          role="status"
+        >
+          <div class="ov-stale-banner-main">
+            <span class="ov-stale-dot" aria-hidden="true" />
+            <span class="ov-stale-text">
+              <b>数据刷新失败，当前显示上次成功结果</b>
+              <span class="ov-stale-reason">（{{ activeStaleRefreshError }}）</span>
+            </span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            :disabled="loading"
+            @click="reloadCurrentScope(false)"
+          >
+            重试
+          </button>
         </div>
 
-        <div v-if="loading" class="screen-bd">
-          <div class="scol scol-l">
-            <div class="dpanel" style="flex: 1">
-              <div class="skeleton" style="width: 50%" />
-              <div class="skeleton" style="width: 80%" />
+        <div v-if="mode === 'overview'" ref="screenHeading" class="screen-hd">
+          <div class="screen-hd-main">
+            <span class="overview-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+            <h1>OPS 总览</h1>
+            <span class="overview-scope">{{ scopeBadgeText }}</span>
+          </div>
+          <div v-if="drillMeta && !loading && !activeBlockingError" class="screen-hd-extra">
+            <span class="ov-drill-indicator">当前筛选：{{ drillMeta.title }}</span>
+            <button type="button" class="btn btn-sm" @click="clearDrill">清除筛选</button>
+          </div>
+        </div>
+
+        <div v-if="loading" class="ov-loading-wrap">
+          <div v-if="mode === 'overview'" class="ov-kpi-strip" aria-hidden="true">
+            <div v-for="n in 6" :key="n" class="ov-panel ov-kpi-skeleton">
+              <div class="skeleton" style="width: 45%" />
               <div class="skeleton" style="width: 65%" />
             </div>
           </div>
-          <div class="scol scol-c">
-            <div class="dpanel" style="flex: 1">
-              <div class="skeleton" style="width: 40%" />
-              <div class="skeleton" style="width: 90%" />
-              <div class="skeleton" style="width: 75%" />
+          <div class="screen-bd ov-grid">
+            <div class="scol scol-l">
+              <div class="dpanel" style="flex: 1">
+                <div class="skeleton" style="width: 50%" />
+                <div class="skeleton" style="width: 80%" />
+                <div class="skeleton" style="width: 65%" />
+              </div>
+            </div>
+            <div class="scol scol-c">
+              <div class="dpanel" style="flex: 1">
+                <div class="skeleton" style="width: 40%" />
+                <div class="skeleton" style="width: 90%" />
+                <div class="skeleton" style="width: 75%" />
+              </div>
+            </div>
+            <div class="scol scol-r">
+              <div class="dpanel" style="flex: 1">
+                <div class="skeleton" style="width: 55%" />
+                <div class="skeleton" style="width: 85%" />
+                <div class="skeleton" style="width: 70%" />
+              </div>
             </div>
           </div>
-          <div class="scol scol-r">
-            <div class="dpanel" style="flex: 1">
-              <div class="skeleton" style="width: 55%" />
-              <div class="skeleton" style="width: 85%" />
-              <div class="skeleton" style="width: 70%" />
+        </div>
+
+        <div v-else-if="activeBlockingError" class="ov-error-wrap" role="alert">
+          <div class="ov-error-card">
+            <span class="ov-error-dot" aria-hidden="true" />
+            <h2 class="ov-error-title">大屏数据加载失败</h2>
+            <p class="ov-error-desc">
+              {{ activeBlockingError }}
+            </p>
+            <p class="ov-error-hint">
+              为避免漏算事件整改或健康度统计导致数据失真，当前未展示残缺估算数据。
+            </p>
+            <div class="ov-error-actions">
+              <button
+                type="button"
+                class="btn btn-primary"
+                :disabled="loading"
+                @click="reloadCurrentScope(false)"
+              >
+                重试
+              </button>
             </div>
           </div>
         </div>
 
         <!-- ==================== 模式一：总览模式 ==================== -->
-        <div v-else-if="mode === 'overview'" class="screen-bd">
-          <!-- 左栏：项目总览 + 项目完成率排行条 -->
-          <div class="scol scol-l">
-            <div class="dpanel dpanel-static">
-              <h2 class="overview-section-title">项目总览</h2>
-              <div class="scope-summary">
-                <div class="sum-title">{{ scopeBadgeText }}</div>
-                <div class="sum-grid">
-                  <div class="sum-cell">
-                    <span class="lbl">项目</span>
-                    <b class="val t-num">{{ overviewKpi.projects }}</b>
-                  </div>
-                  <div class="sum-cell">
-                    <span class="lbl">待办</span>
-                    <b class="val t-num">{{ overviewKpi.total }}</b>
-                  </div>
-                  <div
-                    class="sum-cell sum-cell-rate"
-                    title="按标准项目待办完成数 / 总待办数计算，不被无待办事件项目稀释"
-                  >
-                    <span class="lbl">完成率</span>
-                    <ProgressBar :rate="overviewKpi.rate" />
-                  </div>
-                </div>
-
-                <!-- 紧凑状态分布明细条（点击下钻对应项目明细） -->
-                <div class="status-dist-grid" role="group" aria-label="项目状态分布">
-                  <button
-                    type="button"
-                    class="status-chip"
-                    :class="{ active: drillType === 'proj_active' }"
-                    @click="toggleDrill('proj_active')"
-                  >
-                    <span class="status-dot dot-active" />
-                    <span class="status-lbl">进行中</span>
-                    <b class="status-val t-num">{{ projectStatusDist.active }}</b>
-                  </button>
-                  <button
-                    type="button"
-                    class="status-chip"
-                    :class="{ active: drillType === 'proj_not_started' }"
-                    @click="toggleDrill('proj_not_started')"
-                  >
-                    <span class="status-dot dot-not-started" />
-                    <span class="status-lbl">未开始</span>
-                    <b class="status-val t-num">{{ projectStatusDist.not_started }}</b>
-                  </button>
-                  <button
-                    type="button"
-                    class="status-chip"
-                    :class="{ active: drillType === 'proj_completed' }"
-                    @click="toggleDrill('proj_completed')"
-                  >
-                    <span class="status-dot dot-completed" />
-                    <span class="status-lbl">已完成归档</span>
-                    <b class="status-val t-num">{{ projectStatusDist.completed }}</b>
-                  </button>
-                  <button
-                    type="button"
-                    class="status-chip"
-                    :class="{ active: drillType === 'proj_paused' }"
-                    @click="toggleDrill('proj_paused')"
-                  >
-                    <span class="status-dot dot-paused" />
-                    <span class="status-lbl">暂缓</span>
-                    <b class="status-val t-num">{{ projectStatusDist.paused }}</b>
-                  </button>
-                  <button
-                    type="button"
-                    class="status-chip status-chip-events"
-                    :class="{ active: drillType === 'proj_events' }"
-                    @click="toggleDrill('proj_events')"
-                  >
-                    <span class="status-dot dot-events" />
-                    <span class="status-lbl">事件项目</span>
-                    <b class="status-val t-num">{{ projectStatusDist.events }}</b>
-                  </button>
-                </div>
-
-                <!-- 事件项目汇总指标（点击下钻事件项目列表） -->
-                <button
-                  type="button"
-                  class="event-overview-bar"
-                  :class="{ active: drillType === 'proj_events' }"
-                  @click="toggleDrill('proj_events')"
-                >
-                  <div class="ev-bar-hd">
-                    <span class="ev-bar-title">事件维护汇总</span>
-                    <span class="ev-bar-link">查看明细 ›</span>
-                  </div>
-                  <div class="ev-bar-metrics">
-                    <div class="ev-metric">
-                      <span class="ev-lbl">事件项目</span>
-                      <b class="ev-val t-num">{{ eventOverview.projectCount }}</b>
-                    </div>
-                    <div class="ev-metric">
-                      <span class="ev-lbl">累计事件</span>
-                      <b class="ev-val t-num">{{ eventOverview.eventCount }}</b>
-                    </div>
-                    <div
-                      class="ev-metric ev-metric-time"
-                      :title="eventOverview.lastEventAt ? formatDateTime(eventOverview.lastEventAt) : eventOverview.eventCount ? '发生时间待补录' : '暂无事件记录'"
-                    >
-                      <span class="ev-lbl">最近事件</span>
-                      <b class="ev-val ev-val-time t-num">
-                        {{ formatEventTimeCompact(eventOverview.lastEventAt) }}
-                      </b>
-                    </div>
-                  </div>
-                </button>
-              </div>
-            </div>
-
-            <div class="dpanel dpanel-fill">
-              <h2 class="overview-section-title">项目完成率排行</h2>
-              <div v-if="completionRanking.length > 0" class="rank scroll-area">
-                <div
-                  v-for="p in completionRankingPager.items.value"
-                  :key="p.id"
-                  class="row"
-                  @click="enterProjectReport(p.id)"
-                >
-                  <span class="nm" :title="p.name">{{ p.name }}</span>
-                  <template v-if="isEventProject(p)">
-                    <span class="rank-event-pill t-num">
-                      事件维护 · {{ p.event_count }} 条事件
-                    </span>
-                  </template>
-                  <template v-else>
-                    <span class="track">
-                      <span class="fill" :style="{ width: `${p.stats.rate ?? 0}%` }" />
-                    </span>
-                    <span class="v">
-                      {{ p.stats.rate === null ? '—' : `${p.stats.rate}%` }}
-                    </span>
-                  </template>
-                </div>
-              </div>
-              <div v-else class="panel-empty">暂无项目</div>
-              <div v-if="completionRankingPager.totalPages.value > 1" class="screen-pager">
-                <CompactPagination
-                  v-model:page="completionRankingPager.page.value"
-                  :page-size="completionRankingPager.pageSize.value"
-                  :total="completionRankingPager.total.value"
-                  compact
-                  hide-single-page
-                  unit="个项目"
-                />
-              </div>
-            </div>
-          </div>
-
-          <!-- 中栏：顶部 6 格指标卡 + 下钻明细表 或 默认置顶阻塞/逾期清单 -->
-          <div class="scol scol-c">
-            <div class="dpanel dpanel-static">
-              <div class="kpi6">
-                <button
-                  type="button"
-                  class="box"
-                  :class="{ active: drillType === 'projects' }"
-                  @click="toggleDrill('projects')"
-                >
-                  <div class="num">{{ overviewKpi.projects }}</div>
-                  <div class="lbl">项目数</div>
-                </button>
-                <button
-                  type="button"
-                  class="box"
-                  :class="{ active: drillType === 'open' }"
-                  @click="toggleDrill('open')"
-                >
-                  <div class="num">{{ overviewKpi.open }}</div>
-                  <div class="lbl">在制待办</div>
-                </button>
-                <button
-                  type="button"
-                  class="box"
-                  :class="{ active: drillType === 'done' }"
-                  @click="toggleDrill('done')"
-                >
-                  <div class="num green">{{ overviewKpi.done }}</div>
-                  <div class="lbl">已完成</div>
-                </button>
-                <button
-                  type="button"
-                  class="box"
-                  :class="{ active: drillType === 'overdue' }"
-                  @click="toggleDrill('overdue')"
-                >
-                  <div class="num" :class="{ red: overviewKpi.overdue > 0 }">
-                    {{ overviewKpi.overdue }}
-                  </div>
-                  <div class="lbl">逾期</div>
-                </button>
-                <button
-                  type="button"
-                  class="box"
-                  :class="{ active: drillType === 'blocked' }"
-                  @click="toggleDrill('blocked')"
-                >
-                  <div class="num" :class="{ amber: overviewKpi.blocked > 0 }">
-                    {{ overviewKpi.blocked }}
-                  </div>
-                  <div class="lbl">阻塞</div>
-                </button>
-                <button
-                  type="button"
-                  class="box"
-                  :class="{ active: drillType === 'nojira' }"
-                  @click="toggleDrill('nojira')"
-                >
-                  <div class="num">{{ overviewKpi.noJira }}</div>
-                  <div class="lbl">未转 Jira</div>
-                </button>
-              </div>
-            </div>
-
-            <!-- 指标卡或跟进人下钻明细视图 -->
-            <div
-              v-if="drillMeta"
-              class="dpanel dpanel-fill dpanel-drill"
+        <div v-else-if="mode === 'overview'" class="ov-main">
+          <!-- 顶部核心指标带：项目总数、正常项目、风险项目、待办总数、逾期、阻塞 -->
+          <section class="ov-kpi-strip" aria-label="核心运行指标">
+            <button
+              type="button"
+              class="ov-kpi-card"
+              :class="{ active: drillType === 'projects' }"
+              :aria-pressed="drillType === 'projects'"
+              @click="toggleDrill('projects')"
             >
-              <div ref="drillHeading" class="overview-drill-heading">
-                <h2 class="overview-section-title">
-                  {{ drillMeta.title }} <span class="overview-count">{{
-                    drillMeta.kind === 'projects'
-                      ? drillMeta.projectRows.length
-                      : drillMeta.todoRows.length
-                  }} {{ drillMeta.kind === 'projects' ? '个' : '项' }}</span>
-                </h2>
-                <button type="button" class="btn btn-sm" @click="clearDrill">
-                  ← 返回概览
-                </button>
-              </div>
+              <span class="ov-kpi-lbl">项目总数</span>
+              <span class="ov-kpi-val">{{ overviewKpi.projects }}</span>
+              <small class="ov-kpi-sub">{{ scopeBadgeText }}</small>
+            </button>
 
-              <div class="scroll-area">
-                <table v-if="drillMeta.kind === 'projects' && drillMeta.isEventOnly" class="dtable drill-proj-table">
-                  <thead>
-                    <tr>
-                      <th class="col-title">事件项目名称</th>
-                      <th class="col-group">分组</th>
-                      <th class="col-group">关联系统</th>
-                      <th class="col-person">汇报人</th>
-                      <th class="col-num">事件数</th>
-                      <th class="col-rate">最近事件时间</th>
-                      <th class="col-link">详情</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr
-                      v-for="p in drillProjectPager.items.value"
-                      :key="p.id"
-                      class="click-tr"
-                      @click="enterProjectReport(p.id)"
-                    >
-                      <td class="cell-wrap">
-                        <div class="drill-proj-name">
-                          <span>{{ p.name }}</span>
-                          <span class="tag" :class="projectStatusTagClass(p.status)">
-                            {{ projectStatusLabel(p.status) }}
-                          </span>
-                        </div>
-                      </td>
-                      <td class="t-2 cell-wrap">{{ store.groupName(p.group_id) }}</td>
-                      <td class="t-2 cell-wrap">
-                        {{ p.event_system_ids.length ? p.event_system_ids.join('、') : '—' }}
-                      </td>
-                      <td class="cell-nowrap">{{ store.personName(p.reporter) }}</td>
-                      <td class="t-num">{{ p.event_count }}</td>
-                      <td
-                        class="t-num cell-nowrap"
-                        :title="p.last_occurred_at ? formatDateTime(p.last_occurred_at) : ''"
-                      >
-                        {{ p.last_occurred_at ? formatEventOccurredAt(p.last_occurred_at) : p.event_count ? '时间待补录' : '暂无事件' }}
-                      </td>
-                      <td class="cell-nowrap">
-                        <RouterLink
-                          class="t-xs t-primary"
-                          :to="projectDetailLocation(p.id)"
-                          @click.stop
-                        >
-                          项目详情
-                        </RouterLink>
-                      </td>
-                    </tr>
-                    <tr v-if="drillMeta.projectRows.length === 0">
-                      <td colspan="7" class="t-3 text-center">暂无事件维护项目</td>
-                    </tr>
-                  </tbody>
-                </table>
+            <button
+              type="button"
+              class="ov-kpi-card"
+              :class="{ active: drillType === 'health_normal' }"
+              :aria-pressed="drillType === 'health_normal'"
+              @click="toggleDrill('health_normal')"
+            >
+              <span class="ov-kpi-lbl">正常项目</span>
+              <span class="ov-kpi-val is-green">{{ overviewKpi.normalProjects }}</span>
+              <small class="ov-kpi-sub">健康占比 {{ healthDist.normalPct }}%</small>
+            </button>
 
-                <table v-else-if="drillMeta.kind === 'projects'" class="dtable drill-proj-table">
-                  <thead>
-                    <tr>
-                      <th class="col-title">项目名称</th>
-                      <th class="col-group">分组</th>
-                      <th class="col-person">汇报人</th>
-                      <th class="col-rate">完成率 / 事件</th>
-                      <th class="col-num">在制</th>
-                      <th class="col-num">逾期</th>
-                      <th class="col-link">详情</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr
-                      v-for="p in drillProjectPager.items.value"
-                      :key="p.id"
-                      class="click-tr"
-                      @click="enterProjectReport(p.id)"
-                    >
-                      <td class="cell-wrap">
-                        <div class="drill-proj-name">
-                          <span>{{ p.name }}</span>
-                          <span class="tag" :class="projectStatusTagClass(p.status)">
-                            {{ projectStatusLabel(p.status) }}
-                          </span>
-                        </div>
-                      </td>
-                      <td class="t-2 cell-wrap">{{ store.groupName(p.group_id) }}</td>
-                      <td class="cell-nowrap">{{ store.personName(p.reporter) }}</td>
-                      <td>
-                        <span v-if="isEventProject(p)" class="rank-event-pill t-num">
-                          事件维护 · {{ p.event_count }} 条事件
-                        </span>
-                        <ProgressBar v-else :rate="p.stats.rate" width="4em" />
-                      </td>
-                      <td class="t-num">{{ isEventProject(p) ? '—' : p.stats.open }}</td>
-                      <td
-                        class="t-num"
-                        :class="{ 't-error': !isEventProject(p) && p.stats.overdue > 0 }"
-                      >
-                        {{ isEventProject(p) ? '—' : p.stats.overdue }}
-                      </td>
-                      <td class="cell-nowrap">
-                        <RouterLink
-                          class="t-xs t-primary"
-                          :to="projectDetailLocation(p.id)"
-                          @click.stop
-                        >
-                          项目详情
-                        </RouterLink>
-                      </td>
-                    </tr>
-                    <tr v-if="drillMeta.projectRows.length === 0">
-                      <td colspan="7" class="t-3 text-center">暂无项目</td>
-                    </tr>
-                  </tbody>
-                </table>
-
-                <table v-else class="dtable drill-todo-table">
-                  <thead>
-                    <tr>
-                      <th class="col-title">待办标题</th>
-                      <th class="col-proj">所属项目</th>
-                      <th class="col-person">跟进人</th>
-                      <th class="col-prio">优先级</th>
-                      <th class="col-date">截止日期</th>
-                      <th class="col-status">状态 / Jira</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <tr
-                      v-for="{ todo: t, project: p } in drillTodoPager.items.value"
-                      :key="t.id"
-                      class="click-tr"
-                      @click="enterProjectReport(p.id)"
-                    >
-                      <td class="cell-wrap">
-                        <div>{{ t.title }}</div>
-                        <div v-if="t.block_reason" class="t-xs drill-block-reason">
-                          阻塞：{{ t.block_reason }}
-                        </div>
-                      </td>
-                      <td class="t-2 cell-wrap">{{ p.name }}</td>
-                      <td class="cell-nowrap">{{ store.personName(t.assignee) }}</td>
-                      <td>
-                        <span class="tag" :class="priorityTagClass(t.priority)">
-                          {{ priorityLabel(t.priority) }}
-                        </span>
-                      </td>
-                      <td class="t-num cell-nowrap" :class="{ 't-error': t.overdue }">
-                        {{ shortDate(t.end_date) }}
-                      </td>
-                      <td>
-                        <span v-if="drillType === 'nojira'" class="badge">
-                          {{ syncStateMeta(t).label }}
-                        </span>
-                        <span v-else class="tag" :class="todoStatusMeta(t).cls">
-                          {{ todoStatusMeta(t).label }}
-                        </span>
-                      </td>
-                    </tr>
-                    <tr v-if="drillMeta.todoRows.length === 0">
-                      <td colspan="6" class="t-3 text-center">暂无待办</td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-              <div
-                v-if="
-                  (drillMeta.kind === 'projects' && drillProjectPager.totalPages.value > 1) ||
-                  (drillMeta.kind === 'todos' && drillTodoPager.totalPages.value > 1)
-                "
-                class="screen-pager"
+            <button
+              type="button"
+              class="ov-kpi-card"
+              :class="{ active: drillType === 'health_abnormal' }"
+              :aria-pressed="drillType === 'health_abnormal'"
+              @click="toggleDrill('health_abnormal')"
+            >
+              <span class="ov-kpi-lbl">风险项目</span>
+              <span
+                class="ov-kpi-val"
+                :class="{
+                  'is-red': healthDist.severe > 0,
+                  'is-orange': healthDist.severe === 0 && overviewKpi.riskProjects > 0
+                }"
               >
-                <CompactPagination
-                  v-if="drillMeta.kind === 'projects'"
-                  v-model:page="drillProjectPager.page.value"
-                  :page-size="drillProjectPager.pageSize.value"
-                  :total="drillProjectPager.total.value"
-                  compact
-                  hide-single-page
-                  unit="个项目"
-                />
-                <CompactPagination
-                  v-else
-                  v-model:page="drillTodoPager.page.value"
-                  :page-size="drillTodoPager.pageSize.value"
-                  :total="drillTodoPager.total.value"
-                  compact
-                  hide-single-page
-                  unit="条"
-                />
-              </div>
-            </div>
+                {{ overviewKpi.riskProjects }}
+              </span>
+              <small class="ov-kpi-sub">
+                关注 {{ healthDist.attention }} · 风险 {{ healthDist.risk }} · 严重 {{ healthDist.severe }}
+              </small>
+            </button>
 
-            <!-- 默认态：置顶阻塞清单 + 置顶逾期清单 -->
-            <template v-else>
-              <div class="dpanel dpanel-fill">
-                <h2 class="overview-section-title blocked">
-                  阻塞清单 <span class="overview-count">{{ blockedList.length }} 项</span>
-                </h2>
-                <div v-if="blockedList.length > 0" class="dlist scroll-area">
-                  <div
-                    v-for="{ todo: t, project: p } in blockedListPager.items.value"
-                    :key="t.id"
-                    class="row"
+            <button
+              type="button"
+              class="ov-kpi-card"
+              :class="{ active: drillType === 'work_all' }"
+              :aria-pressed="drillType === 'work_all'"
+              @click="toggleDrill('work_all')"
+            >
+              <span class="ov-kpi-lbl">待办总数</span>
+              <span class="ov-kpi-val">
+                {{ overviewKpi.open }}<span class="ov-kpi-slash"> / {{ overviewKpi.total }}</span>
+              </span>
+              <small class="ov-kpi-sub">
+                未完成 / 总计{{ overviewKpi.rate !== null ? ` · 完成率 ${overviewKpi.rate}%` : '' }}
+              </small>
+            </button>
+
+            <button
+              type="button"
+              class="ov-kpi-card"
+              :class="{ active: drillType === 'overdue' }"
+              :aria-pressed="drillType === 'overdue'"
+              @click="toggleDrill('overdue')"
+            >
+              <span class="ov-kpi-lbl">逾期</span>
+              <span class="ov-kpi-val" :class="{ 'is-red': overviewKpi.overdue > 0 }">
+                {{ overviewKpi.overdue }}
+              </span>
+              <small class="ov-kpi-sub">
+                {{ overviewKpi.overdue > 0 ? '需优先跟进闭环' : '当前无逾期事项' }}
+              </small>
+            </button>
+
+            <button
+              type="button"
+              class="ov-kpi-card"
+              :class="{ active: drillType === 'blocked' }"
+              :aria-pressed="drillType === 'blocked'"
+              @click="toggleDrill('blocked')"
+            >
+              <span class="ov-kpi-lbl">阻塞</span>
+              <span class="ov-kpi-val" :class="{ 'is-amber': overviewKpi.blocked > 0 }">
+                {{ overviewKpi.blocked }}
+              </span>
+              <small class="ov-kpi-sub">
+                {{ overviewKpi.blocked > 0 ? '待协调资源解除' : '当前无阻塞事项' }}
+              </small>
+            </button>
+          </section>
+
+          <!-- 主体三栏信息布局 -->
+          <div class="screen-bd ov-grid">
+            <!-- 左栏：项目健康分布 + 项目完成排行 + 事件整改概览 -->
+            <div class="scol scol-l">
+              <!-- 1. 项目健康分布 -->
+              <section class="ov-panel ov-panel-static">
+                <div class="ov-head">
+                  <h2 class="ov-title">项目健康分布</h2>
+                  <span class="ov-badge">{{ healthDist.total }} 个项目</span>
+                </div>
+
+                <div
+                  class="health-prop-bar"
+                  role="img"
+                  :aria-label="`正常 ${healthDist.normal}，关注 ${healthDist.attention}，风险 ${healthDist.risk}，严重 ${healthDist.severe}`"
+                >
+                  <template v-if="healthDist.total > 0">
+                    <i
+                      v-if="healthDist.normal > 0"
+                      class="seg-normal"
+                      :style="{ flexGrow: healthDist.normal }"
+                    />
+                    <i
+                      v-if="healthDist.attention > 0"
+                      class="seg-attention"
+                      :style="{ flexGrow: healthDist.attention }"
+                    />
+                    <i
+                      v-if="healthDist.risk > 0"
+                      class="seg-risk"
+                      :style="{ flexGrow: healthDist.risk }"
+                    />
+                    <i
+                      v-if="healthDist.severe > 0"
+                      class="seg-severe"
+                      :style="{ flexGrow: healthDist.severe }"
+                    />
+                  </template>
+                </div>
+
+                <div class="health-list" role="group" aria-label="按健康度筛选项目">
+                  <button
+                    type="button"
+                    class="health-row"
+                    :class="{ active: drillType === 'health_normal' }"
+                    :aria-pressed="drillType === 'health_normal'"
+                    @click="toggleDrill('health_normal')"
+                  >
+                    <span class="health-dot is-normal" />
+                    <span class="health-name">正常</span>
+                    <span class="u-bar"><i class="is-green" :style="{ width: `${healthDist.normalPct}%` }" /></span>
+                    <span class="u-qty">
+                      <b>{{ healthDist.normal }}</b>
+                      <small>{{ healthDist.normalPct }}%</small>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    class="health-row"
+                    :class="{ active: drillType === 'health_attention' }"
+                    :aria-pressed="drillType === 'health_attention'"
+                    @click="toggleDrill('health_attention')"
+                  >
+                    <span class="health-dot is-attention" />
+                    <span class="health-name">关注</span>
+                    <span class="u-bar"><i class="is-amber" :style="{ width: `${healthDist.attentionPct}%` }" /></span>
+                    <span class="u-qty">
+                      <b>{{ healthDist.attention }}</b>
+                      <small>{{ healthDist.attentionPct }}%</small>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    class="health-row"
+                    :class="{ active: drillType === 'health_risk' }"
+                    :aria-pressed="drillType === 'health_risk'"
+                    @click="toggleDrill('health_risk')"
+                  >
+                    <span class="health-dot is-risk" />
+                    <span class="health-name">风险</span>
+                    <span class="u-bar"><i class="is-orange" :style="{ width: `${healthDist.riskPct}%` }" /></span>
+                    <span class="u-qty">
+                      <b>{{ healthDist.risk }}</b>
+                      <small>{{ healthDist.riskPct }}%</small>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    class="health-row"
+                    :class="{ active: drillType === 'health_severe' }"
+                    :aria-pressed="drillType === 'health_severe'"
+                    @click="toggleDrill('health_severe')"
+                  >
+                    <span class="health-dot is-severe" />
+                    <span class="health-name">严重</span>
+                    <span class="u-bar"><i class="is-red" :style="{ width: `${healthDist.severePct}%` }" /></span>
+                    <span class="u-qty">
+                      <b>{{ healthDist.severe }}</b>
+                      <small>{{ healthDist.severePct }}%</small>
+                    </span>
+                  </button>
+                </div>
+              </section>
+
+              <!-- 2. 项目完成排行 -->
+              <section
+                class="ov-panel ov-panel-grow"
+                :class="{ 'is-empty': completionRanking.length === 0 }"
+              >
+                <div class="ov-head">
+                  <h2 class="ov-title">项目完成排行</h2>
+                  <span class="ov-note">完成进度</span>
+                </div>
+
+                <div v-if="completionRanking.length > 0" class="u-scroll u-list">
+                  <button
+                    v-for="(p, idx) in completionRanking"
+                    :key="p.id"
+                    type="button"
+                    class="u-row u-row-bar"
                     @click="enterProjectReport(p.id)"
                   >
-                    <span class="badge a">阻塞</span>
-                    <span class="nm">{{ t.title }}</span>
-                    <span class="meta-warn">
-                      {{ t.block_reason }}
+                    <span class="u-num" :class="{ 'is-top': idx < 3 }">
+                      {{ String(idx + 1).padStart(2, '0') }}
                     </span>
-                    <span class="meta">
-                      {{ p.name }} · {{ store.personName(t.assignee) }}
+                    <span class="u-who" :title="p.name">{{ p.name }}</span>
+                    <template v-if="p.workTotal > 0">
+                      <span class="u-bar">
+                        <i
+                          :class="{
+                            'is-red': p.health === 'severe',
+                            'is-orange': p.health === 'risk',
+                            'is-green': p.workRate === 100
+                          }"
+                          :style="{ width: `${p.workRate ?? 0}%` }"
+                        />
+                      </span>
+                      <span class="u-qty" :title="`已完成 ${p.workDone} / 总计 ${p.workTotal}`">
+                        <b>{{ p.workRate ?? 0 }}</b>
+                        <small>%</small>
+                      </span>
+                    </template>
+                    <template v-else-if="p.group_kind === 'events'">
+                      <span class="u-pill is-info">
+                        <b>{{ p.event_count }}</b>
+                        <small>起事件</small>
+                      </span>
+                    </template>
+                    <template v-else>
+                      <span class="u-bar"><i style="width: 0%" /></span>
+                      <span class="u-qty"><small>无事项</small></span>
+                    </template>
+                  </button>
+                </div>
+                <div v-else class="ov-empty-line">当前范围暂无项目</div>
+              </section>
+
+              <!-- 3. 事件整改概览（仅展示整改进度，采集即视为已恢复） -->
+              <section
+                class="ov-panel ov-panel-static"
+                :class="{
+                  'is-empty': remediationSummary.total === 0 && eventOverview.eventCount === 0
+                }"
+              >
+                <div class="ov-head">
+                  <h2 class="ov-title">事件整改概览</h2>
+                  <button
+                    v-if="remediationSummary.total > 0"
+                    type="button"
+                    class="ov-link-btn"
+                    :class="{ active: drillType === 'remediation_all' }"
+                    @click="toggleDrill('remediation_all')"
+                  >
+                    {{ remediationSummary.done }}/{{ remediationSummary.total }} 已完成 ›
+                  </button>
+                  <span v-else-if="eventOverview.eventCount === null" class="ov-note">缺少事件明细</span>
+                  <span v-else class="ov-note">
+                    {{ eventOverview.eventCount > 0 ? `累计 ${eventOverview.eventCount} 起事件` : '暂无记录' }}
+                  </span>
+                </div>
+
+                <div
+                  v-if="remediationSummary.total === 0 && eventOverview.eventCount === 0"
+                  class="ov-empty-line"
+                >
+                  当前范围暂无事件整改事项
+                </div>
+                <div v-else class="rem-box">
+                  <button
+                    type="button"
+                    class="rem-row"
+                    :class="{ active: drillType === 'remediation_short' }"
+                    :aria-pressed="drillType === 'remediation_short'"
+                    @click="toggleDrill('remediation_short')"
+                  >
+                    <span class="rem-lbl">短期整改</span>
+                    <span class="u-bar">
+                      <i
+                        :class="{ 'is-green': remediationSummary.shortRate === 100 }"
+                        :style="{ width: `${remediationSummary.shortRate ?? 0}%` }"
+                      />
+                    </span>
+                    <span class="u-qty">
+                      <b>{{ remediationSummary.shortDone }}/{{ remediationSummary.shortTotal }}</b>
+                      <small>{{
+                        remediationSummary.shortRate !== null
+                          ? `${remediationSummary.shortRate}%`
+                          : '—'
+                      }}</small>
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    class="rem-row"
+                    :class="{ active: drillType === 'remediation_long' }"
+                    :aria-pressed="drillType === 'remediation_long'"
+                    @click="toggleDrill('remediation_long')"
+                  >
+                    <span class="rem-lbl">长期整改</span>
+                    <span class="u-bar">
+                      <i
+                        :class="{ 'is-green': remediationSummary.longRate === 100 }"
+                        :style="{ width: `${remediationSummary.longRate ?? 0}%` }"
+                      />
+                    </span>
+                    <span class="u-qty">
+                      <b>{{ remediationSummary.longDone }}/{{ remediationSummary.longTotal }}</b>
+                      <small>{{
+                        remediationSummary.longRate !== null
+                          ? `${remediationSummary.longRate}%`
+                          : '—'
+                      }}</small>
+                    </span>
+                  </button>
+
+                  <div class="rem-foot">
+                    <span>事件项目 <b>{{ eventOverview.projectCount }}</b> 个</span>
+                    <span>生产事件 <b>{{ eventOverview.eventCount ?? '—' }}</b> 起</span>
+                    <span :class="{ 'is-danger-text': remediationSummary.overdue > 0 }">
+                      逾期整改 <b>{{ remediationSummary.overdue }}</b> 项
                     </span>
                   </div>
                 </div>
-                <div v-else class="panel-empty">暂无阻塞待办</div>
-                <div v-if="blockedListPager.totalPages.value > 1" class="screen-pager">
-                  <CompactPagination
-                    v-model:page="blockedListPager.page.value"
-                    :page-size="blockedListPager.pageSize.value"
-                    :total="blockedListPager.total.value"
-                    compact
-                    hide-single-page
-                    unit="条"
-                  />
-                </div>
-              </div>
-
-              <div class="dpanel dpanel-fill">
-                <h2 class="overview-section-title overdue">
-                  逾期清单 <span class="overview-count">{{ overdueList.length }} 项</span>
-                </h2>
-                <div v-if="overdueList.length > 0" class="dlist scroll-area">
-                  <div
-                    v-for="{ todo: t, project: p } in overdueListPager.items.value"
-                    :key="t.id"
-                    class="row"
-                    @click="enterProjectReport(p.id)"
-                  >
-                    <span class="badge r">逾期</span>
-                    <span class="nm">{{ t.title }}</span>
-                    <span class="meta">
-                      {{ p.name }} · {{ store.personName(t.assignee) }} ·
-                      <b class="t-error t-num">
-                        {{ shortMd(t.end_date) }} (逾期 {{ daysBetween(t.end_date, todayStr()) }} 天)
-                      </b>
-                    </span>
-                  </div>
-                </div>
-                <div v-else class="panel-empty">暂无逾期待办</div>
-                <div v-if="overdueListPager.totalPages.value > 1" class="screen-pager">
-                  <CompactPagination
-                    v-model:page="overdueListPager.page.value"
-                    :page-size="overdueListPager.pageSize.value"
-                    :total="overdueListPager.total.value"
-                    compact
-                    hide-single-page
-                    unit="条"
-                  />
-                </div>
-              </div>
-            </template>
-          </div>
-
-          <!-- 右栏：跟进人负载 + 滞留最久 Top 10 -->
-          <div class="scol scol-r">
-            <div class="dpanel dpanel-fill">
-              <h2 class="overview-section-title">跟进人负载</h2>
-              <div v-if="assigneeLoadRanking.length > 0" class="rank scroll-area">
-                <div
-                  v-for="item in assigneeLoadPager.items.value"
-                  :key="item.assignee"
-                  class="row"
-                  :class="{
-                    selected:
-                      drillType === 'assignee' && filterAssignee === item.assignee
-                  }"
-                  @click="toggleAssigneeFilter(item.assignee)"
-                >
-                  <span class="nm">
-                    {{ store.personName(item.assignee) }}
-                    <span v-if="item.overdue > 0" class="t-error t-xs t-num">
-                      (逾期{{ item.overdue }})
-                    </span>
-                  </span>
-                  <span class="track">
-                    <span class="fill" :style="{ width: `${item.pct}%` }" />
-                  </span>
-                  <span class="v">{{ item.open }} 条</span>
-                </div>
-              </div>
-              <div v-else class="panel-empty">暂无在制待办</div>
-              <div v-if="assigneeLoadPager.totalPages.value > 1" class="screen-pager">
-                <CompactPagination
-                  v-model:page="assigneeLoadPager.page.value"
-                  :page-size="assigneeLoadPager.pageSize.value"
-                  :total="assigneeLoadPager.total.value"
-                  compact
-                  hide-single-page
-                  unit="人"
-                />
-              </div>
+              </section>
             </div>
 
-            <div class="dpanel dpanel-fill">
-              <h2 class="overview-section-title">
-                  滞留最久 <span class="overview-count">{{ oldestOpenList.length }} 项</span>
-                </h2>
-              <div v-if="oldestOpenList.length > 0" class="dlist scroll-area">
+            <!-- 中栏：下钻明细面板 或 默认三卡（重点风险项目 + 逾期待办清单 + 阻塞事项清单） -->
+            <div class="scol scol-c">
+              <section v-if="drillMeta" class="ov-panel ov-panel-drill">
+                <div ref="drillHeading" class="ov-drill-head">
+                  <div class="ov-drill-title-group">
+                    <h2 class="ov-title">{{ drillMeta.title }}</h2>
+                    <span class="ov-badge">
+                      {{
+                        drillMeta.kind === 'projects'
+                          ? `${drillMeta.projectRows.length} 个`
+                          : `${drillMeta.workRows.length} 项`
+                      }}
+                    </span>
+                  </div>
+
+                  <div class="ov-drill-actions">
+                    <div
+                      v-if="drillType === 'work_all'"
+                      class="ov-seg-pills"
+                      role="group"
+                      aria-label="事项状态切换"
+                    >
+                      <button
+                        type="button"
+                        class="ov-seg-btn"
+                        :class="{ on: drillWorkTab === 'open' }"
+                        @click="drillWorkTab = 'open'"
+                      >
+                        未完成 ({{ overviewKpi.open }})
+                      </button>
+                      <button
+                        type="button"
+                        class="ov-seg-btn"
+                        :class="{ on: drillWorkTab === 'all' }"
+                        @click="drillWorkTab = 'all'"
+                      >
+                        全部 ({{ overviewKpi.total }})
+                      </button>
+                      <button
+                        type="button"
+                        class="ov-seg-btn"
+                        :class="{ on: drillWorkTab === 'done' }"
+                        @click="drillWorkTab = 'done'"
+                      >
+                        已完成 ({{ overviewKpi.done }})
+                      </button>
+                    </div>
+
+                    <RouterLink
+                      v-if="drillType === 'assignee' && filterAssignee"
+                      class="btn btn-sm"
+                      :to="assigneeTodosLocation(filterAssignee)"
+                    >
+                      查看该成员全部未完成事项 ›
+                    </RouterLink>
+
+                    <button type="button" class="btn btn-sm" @click="clearDrill">
+                      ← 返回概览
+                    </button>
+                  </div>
+                </div>
+
+                <div class="u-scroll ov-drill-body">
+                  <table v-if="drillMeta.kind === 'projects'" class="ov-table">
+                    <thead>
+                      <tr>
+                        <th class="col-p-name">项目名称</th>
+                        <th class="col-p-health">健康度</th>
+                        <th class="col-p-reason">原因摘要</th>
+                        <th class="col-p-owner">汇报人</th>
+                        <th class="col-p-rate">进度</th>
+                        <th class="col-p-nums">未完 / 逾 / 阻</th>
+                        <th class="col-p-ops">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr
+                        v-for="p in drillProjectPager.items.value"
+                        :key="p.id"
+                        class="click-tr"
+                        @click="router.push(projectDetailLocation(p.id))"
+                      >
+                        <td class="cell-wrap">
+                          <div class="drill-proj-name">
+                            <span class="ov-cell-strong">{{ p.name }}</span>
+                            <span v-if="p.group_kind === 'events'" class="u-kind-tag is-short-fix">
+                              事件项目
+                            </span>
+                          </div>
+                        </td>
+                        <td class="cell-nowrap">
+                          <span class="u-health-tag" :class="healthClass(p.health)">
+                            {{ healthLabel(p.health) }}
+                          </span>
+                        </td>
+                        <td class="cell-wrap ov-cell-sub">
+                          {{ p.health_reasons.join(' · ') }}
+                        </td>
+                        <td class="cell-nowrap" data-label="汇报人">{{ store.personName(p.reporter) }}</td>
+                        <td class="cell-nowrap" data-label="进度">
+                          <span v-if="p.workTotal === 0 && p.group_kind === 'events'" class="ov-cell-sub">
+                            {{ p.event_count }} 起事件
+                          </span>
+                          <ProgressBar v-else :rate="p.workRate" width="3.8em" />
+                        </td>
+                        <td class="cell-nowrap ov-num" data-label="未完 / 逾 / 阻">
+                          <span>{{ p.workOpen }}</span>
+                          <span class="ov-sep">/</span>
+                          <span :class="{ 'is-danger-text': p.workOverdue > 0 }">{{ p.workOverdue }}</span>
+                          <span class="ov-sep">/</span>
+                          <span :class="{ 'is-warn-text': p.workBlocked > 0 }">{{ p.workBlocked }}</span>
+                        </td>
+                        <td class="cell-nowrap" @click.stop>
+                          <div class="ov-table-links">
+                            <RouterLink class="ov-row-link" :to="projectDetailLocation(p.id)">
+                              详情
+                            </RouterLink>
+                            <button
+                              type="button"
+                              class="ov-row-link"
+                              @click="enterProjectReport(p.id)"
+                            >
+                              汇报
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                      <tr v-if="drillMeta.projectRows.length === 0">
+                        <td colspan="7" class="ov-table-empty">当前筛选下暂无项目</td>
+                      </tr>
+                    </tbody>
+                  </table>
+
+                  <table v-else class="ov-table">
+                    <thead>
+                      <tr>
+                        <th class="col-w-title">事项名称</th>
+                        <th class="col-w-kind">类型</th>
+                        <th class="col-w-proj">所属项目</th>
+                        <th class="col-w-who">跟进人</th>
+                        <th class="col-w-due">截止日期</th>
+                        <th class="col-w-st">状态 / Jira</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr
+                        v-for="w in drillWorkPager.items.value"
+                        :key="workItemKey(w)"
+                        class="click-tr"
+                        @click="handleWorkItemActivate(w)"
+                      >
+                        <td class="cell-wrap">
+                          <div class="ov-cell-strong">{{ w.title }}</div>
+                          <div v-if="w.block_reason && !isWorkItemDone(w)" class="ov-cell-block">
+                            阻塞：{{ w.block_reason }}
+                          </div>
+                        </td>
+                        <td class="cell-nowrap">
+                          <span class="u-kind-tag" :class="workItemKindClass(w.item_kind)">
+                            {{ workItemKindLabel(w.item_kind) }}
+                          </span>
+                        </td>
+                        <td class="cell-wrap ov-cell-sub" data-label="所属项目">{{ workItemProjectName(w) }}</td>
+                        <td class="cell-nowrap" data-label="跟进人">{{ workItemAssigneeName(w) }}</td>
+                        <td
+                          class="cell-nowrap ov-num"
+                          data-label="截止日期"
+                          :class="{ 'is-danger-text': isWorkItemOverdue(w) }"
+                        >
+                          {{ shortDate(workItemDueDate(w)) }}
+                        </td>
+                        <td class="cell-wrap">
+                          <div class="ov-st-cell">
+                            <span class="tag" :class="todoStatusMeta(w).cls">
+                              {{ todoStatusMeta(w).label }}
+                            </span>
+                            <JiraStatus v-if="w.jira_key || (w.sync_state && w.sync_state !== 'unlinked')" :item="w" />
+                          </div>
+                        </td>
+                      </tr>
+                      <tr v-if="drillMeta.workRows.length === 0">
+                        <td colspan="6" class="ov-table-empty">当前筛选下暂无事项</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
                 <div
-                  v-for="x in oldestOpenPager.items.value"
-                  :key="x.todo.id"
-                  class="row"
-                  @click="enterProjectReport(x.project.id)"
+                  v-if="
+                    (drillMeta.kind === 'projects' && drillProjectPager.totalPages.value > 1) ||
+                    (drillMeta.kind === 'work_items' && drillWorkPager.totalPages.value > 1)
+                  "
+                  class="screen-pager"
                 >
-                  <span class="nm" :title="x.todo.title">{{ x.todo.title }}</span>
-                  <span class="meta">
-                    {{ store.personName(x.todo.assignee) }} ·
-                    <b class="t-num">{{ x.ageDays }} 天</b>
+                  <CompactPagination
+                    v-if="drillMeta.kind === 'projects'"
+                    v-model:page="drillProjectPager.page.value"
+                    :page-size="drillProjectPager.pageSize.value"
+                    :total="drillProjectPager.total.value"
+                    compact
+                    hide-single-page
+                    unit="个项目"
+                  />
+                  <CompactPagination
+                    v-else
+                    v-model:page="drillWorkPager.page.value"
+                    :page-size="drillWorkPager.pageSize.value"
+                    :total="drillWorkPager.total.value"
+                    compact
+                    hide-single-page
+                    unit="项"
+                  />
+                </div>
+              </section>
+
+              <template v-else>
+                <!-- 1. 重点风险项目（点击进入项目详情带 from=/screen...） -->
+                <section
+                  class="ov-panel ov-panel-grow"
+                  :class="{ 'is-empty': focusRiskProjects.length === 0 }"
+                >
+                  <div class="ov-head">
+                    <h2 class="ov-title is-risk">重点风险项目</h2>
+                    <div class="ov-head-right">
+                      <button
+                        v-if="healthDist.attention > 0"
+                        type="button"
+                        class="ov-link-btn"
+                        @click="toggleDrill('health_attention')"
+                      >
+                        关注 {{ healthDist.attention }} 个 ›
+                      </button>
+                      <span
+                        class="ov-badge"
+                        :class="{ 'is-danger': focusRiskProjects.length > 0 }"
+                      >
+                        {{ focusRiskProjects.length }} 个
+                      </span>
+                    </div>
+                  </div>
+
+                  <div v-if="focusRiskProjects.length > 0" class="u-scroll u-list">
+                    <RouterLink
+                      v-for="(p, idx) in focusRiskProjects"
+                      :key="p.id"
+                      :to="projectDetailLocation(p.id)"
+                      class="u-row"
+                    >
+                      <span class="u-num" :class="{ 'is-top': idx < 3 }">
+                        {{ String(idx + 1).padStart(2, '0') }}
+                      </span>
+                      <span class="u-health-tag" :class="healthClass(p.health)">
+                        {{ healthLabel(p.health) }}
+                      </span>
+                      <span class="u-txt">
+                        <strong :title="p.name">{{ p.name }}</strong>
+                        <small :title="`${p.health_reasons.join(' · ')} · 汇报人 ${store.personName(p.reporter)}`">
+                          {{ p.health_reasons.join(' · ') }} · 汇报人 {{ store.personName(p.reporter) }}
+                        </small>
+                      </span>
+                      <span
+                        class="u-pill"
+                        :class="
+                          p.health === 'severe' || p.workOverdue > 0 ? 'is-danger' : 'is-warn'
+                        "
+                      >
+                        <template v-if="p.workOverdue > 0">
+                          <b>{{ p.workOverdue }}</b>
+                          <small>逾期</small>
+                        </template>
+                        <template v-else-if="p.workBlocked > 0">
+                          <b>{{ p.workBlocked }}</b>
+                          <small>阻塞</small>
+                        </template>
+                        <template v-else>
+                          <small>详情</small>
+                        </template>
+                      </span>
+                    </RouterLink>
+                  </div>
+                  <div v-else class="ov-empty-line">当前无重点风险或严重异常项目</div>
+                </section>
+
+                <!-- 2. 逾期待办清单 -->
+                <section
+                  class="ov-panel ov-panel-grow"
+                  :class="{ 'is-empty': overdueWorkItems.length === 0 }"
+                >
+                  <div class="ov-head">
+                    <h2 class="ov-title is-danger">逾期待办清单</h2>
+                    <span
+                      class="ov-badge"
+                      :class="{ 'is-danger': overdueWorkItems.length > 0 }"
+                    >
+                      {{ overdueWorkItems.length }} 项
+                    </span>
+                  </div>
+
+                  <div v-if="overdueWorkItems.length > 0" class="u-scroll u-list">
+                    <RouterLink
+                      v-for="(w, idx) in overdueWorkItems"
+                      :key="workItemKey(w)"
+                      :to="workItemDetailLocation(w)"
+                      class="u-row"
+                      @click="handleWorkItemActivate(w, $event)"
+                    >
+                      <span class="u-num" :class="{ 'is-top': idx < 3 }">
+                        {{ String(idx + 1).padStart(2, '0') }}
+                      </span>
+                      <span class="u-txt">
+                        <strong :title="w.title">
+                          <span
+                            v-if="w.item_kind !== 'todo'"
+                            class="u-kind-tag"
+                            :class="workItemKindClass(w.item_kind)"
+                          >
+                            {{ workItemKindLabel(w.item_kind) }}
+                          </span>
+                          {{ w.title }}
+                        </strong>
+                        <small :title="`${workItemProjectName(w)} · ${workItemAssigneeName(w)}`">
+                          {{ workItemProjectName(w) }} · {{ workItemAssigneeName(w) }} · 截止
+                          {{ shortMd(workItemDueDate(w)) }}
+                        </small>
+                      </span>
+                      <span class="u-pill is-danger">
+                        <b>{{ daysBetween(workItemDueDate(w), todayStr()) }}</b>
+                        <small>天逾期</small>
+                      </span>
+                    </RouterLink>
+                  </div>
+                  <div v-else class="ov-empty-line">当前无逾期待办事项</div>
+                </section>
+
+                <!-- 3. 阻塞事项清单 -->
+                <section
+                  class="ov-panel ov-panel-grow"
+                  :class="{ 'is-empty': blockedWorkItems.length === 0 }"
+                >
+                  <div class="ov-head">
+                    <h2 class="ov-title is-warn">阻塞事项清单</h2>
+                    <span
+                      class="ov-badge"
+                      :class="{ 'is-warn': blockedWorkItems.length > 0 }"
+                    >
+                      {{ blockedWorkItems.length }} 项
+                    </span>
+                  </div>
+
+                  <div v-if="blockedWorkItems.length > 0" class="u-scroll u-list">
+                    <RouterLink
+                      v-for="(w, idx) in blockedWorkItems"
+                      :key="workItemKey(w)"
+                      :to="workItemDetailLocation(w)"
+                      class="u-row"
+                      @click="handleWorkItemActivate(w, $event)"
+                    >
+                      <span class="u-num" :class="{ 'is-top': idx < 3 }">
+                        {{ String(idx + 1).padStart(2, '0') }}
+                      </span>
+                      <span class="u-txt">
+                        <strong :title="w.title">
+                          <span
+                            v-if="w.item_kind !== 'todo'"
+                            class="u-kind-tag"
+                            :class="workItemKindClass(w.item_kind)"
+                          >
+                            {{ workItemKindLabel(w.item_kind) }}
+                          </span>
+                          {{ w.title }}
+                        </strong>
+                        <small :title="`${workItemProjectName(w)} · ${workItemAssigneeName(w)} · ${w.block_reason}`">
+                          {{ workItemProjectName(w) }} · {{ workItemAssigneeName(w) }} · 阻塞：{{
+                            w.block_reason
+                          }}
+                        </small>
+                      </span>
+                      <span class="u-pill is-warn">
+                        <small>阻塞中</small>
+                      </span>
+                    </RouterLink>
+                  </div>
+                  <div v-else class="ov-empty-line">当前无阻塞事项</div>
+                </section>
+              </template>
+            </div>
+
+            <!-- 右栏：跟进人负载 + 滞留最久 TOP10 + 即将到期事项 -->
+            <div class="scol scol-r">
+              <!-- 1. 跟进人负载 -->
+              <section
+                class="ov-panel ov-panel-grow"
+                :class="{ 'is-empty': assigneeLoadRanking.length === 0 }"
+              >
+                <div class="ov-head">
+                  <h2 class="ov-title">跟进人负载</h2>
+                  <span class="ov-note">在制数量</span>
+                </div>
+
+                <div v-if="assigneeLoadRanking.length > 0" class="u-scroll u-list">
+                  <button
+                    v-for="(item, idx) in assigneeLoadRanking"
+                    :key="item.assignee"
+                    type="button"
+                    class="u-row u-row-bar"
+                    :class="{
+                      active: drillType === 'assignee' && filterAssignee === item.assignee
+                    }"
+                    :aria-pressed="drillType === 'assignee' && filterAssignee === item.assignee"
+                    @click="toggleAssigneeFilter(item.assignee)"
+                  >
+                    <span class="u-num" :class="{ 'is-top': idx < 3 }">
+                      {{ String(idx + 1).padStart(2, '0') }}
+                    </span>
+                    <span class="u-who" :title="item.name">
+                      <span class="u-who-name">{{ item.name }}</span>
+                      <span v-if="item.overdue > 0" class="u-inline-alert">逾{{ item.overdue }}</span>
+                    </span>
+                    <span class="u-bar">
+                      <i
+                        :class="{ 'is-red': item.overdue > 0 }"
+                        :style="{ width: `${item.pct}%` }"
+                      />
+                    </span>
+                    <span class="u-qty">
+                      <b>{{ item.open }}</b>
+                      <small>条</small>
+                    </span>
+                  </button>
+                </div>
+                <div v-else class="ov-empty-line">暂无在制待办事项</div>
+              </section>
+
+              <!-- 2. 滞留最久 TOP10（废除分页器，独立滚动容器） -->
+              <section
+                class="ov-panel ov-panel-grow"
+                :class="{ 'is-empty': oldestTop10List.length === 0 }"
+              >
+                <div class="ov-head">
+                  <h2 class="ov-title">滞留最久 TOP10</h2>
+                  <span class="ov-badge">
+                    {{ oldestTop10List.length === 10 ? '前 10 项' : `${oldestTop10List.length} 项` }}
                   </span>
                 </div>
-              </div>
-              <div v-else class="panel-empty">暂无待办</div>
-              <div v-if="oldestOpenPager.totalPages.value > 1" class="screen-pager">
-                <CompactPagination
-                  v-model:page="oldestOpenPager.page.value"
-                  :page-size="oldestOpenPager.pageSize.value"
-                  :total="oldestOpenPager.total.value"
-                  compact
-                  hide-single-page
-                  unit="条"
-                />
-              </div>
+
+                <div v-if="oldestTop10List.length > 0" class="u-scroll u-list">
+                  <RouterLink
+                    v-for="(x, idx) in oldestTop10List"
+                    :key="workItemKey(x.item)"
+                    :to="workItemDetailLocation(x.item)"
+                    class="u-row"
+                    @click="handleWorkItemActivate(x.item, $event)"
+                  >
+                    <span class="u-num" :class="{ 'is-top': idx < 3 }">
+                      {{ String(idx + 1).padStart(2, '0') }}
+                    </span>
+                    <span class="u-txt">
+                      <strong :title="x.item.title">
+                        <span
+                          v-if="x.item.item_kind !== 'todo'"
+                          class="u-kind-tag"
+                          :class="workItemKindClass(x.item.item_kind)"
+                        >
+                          {{ workItemKindLabel(x.item.item_kind) }}
+                        </span>
+                        {{ x.item.title }}
+                      </strong>
+                      <small :title="`${x.projectName} · ${x.assigneeName}`">
+                        {{ x.projectName }} · {{ x.assigneeName }}
+                      </small>
+                    </span>
+                    <span class="u-pill">
+                      <b>{{ x.ageDays }}</b>
+                      <small>天</small>
+                    </span>
+                  </RouterLink>
+                </div>
+                <div v-else class="ov-empty-line">暂无在制待办事项</div>
+              </section>
+
+              <!-- 3. 即将到期事项（今天及未来 3 天到期） -->
+              <section
+                class="ov-panel ov-panel-grow"
+                :class="{ 'is-empty': dueSoonWorkItems.length === 0 }"
+              >
+                <div class="ov-head">
+                  <h2 class="ov-title is-warn">即将到期事项</h2>
+                  <button
+                    v-if="dueSoonWorkItems.length > 0"
+                    type="button"
+                    class="ov-link-btn"
+                    :class="{ active: drillType === 'due_soon' }"
+                    @click="toggleDrill('due_soon')"
+                  >
+                    今起 3 天 · {{ dueSoonWorkItems.length }} 项 ›
+                  </button>
+                  <span v-else class="ov-badge">0 项</span>
+                </div>
+
+                <div v-if="dueSoonWorkItems.length > 0" class="u-scroll u-list">
+                  <RouterLink
+                    v-for="(x, idx) in dueSoonWorkItems"
+                    :key="workItemKey(x.item)"
+                    :to="workItemDetailLocation(x.item)"
+                    class="u-row"
+                    @click="handleWorkItemActivate(x.item, $event)"
+                  >
+                    <span class="u-num" :class="{ 'is-top': idx < 3 }">
+                      {{ String(idx + 1).padStart(2, '0') }}
+                    </span>
+                    <span class="u-txt">
+                      <strong :title="x.item.title">
+                        <span
+                          v-if="x.item.item_kind !== 'todo'"
+                          class="u-kind-tag"
+                          :class="workItemKindClass(x.item.item_kind)"
+                        >
+                          {{ workItemKindLabel(x.item.item_kind) }}
+                        </span>
+                        {{ x.item.title }}
+                      </strong>
+                      <small :title="`${x.projectName} · ${x.assigneeName}`">
+                        {{ x.projectName }} · {{ x.assigneeName }} · 截止
+                        {{ shortMd(workItemDueDate(x.item)) }}
+                      </small>
+                    </span>
+                    <span
+                      class="u-pill"
+                      :class="x.daysLeft === 0 ? 'is-danger' : 'is-warn'"
+                    >
+                      <template v-if="x.daysLeft === 0">
+                        <b>今天</b>
+                        <small>到期</small>
+                      </template>
+                      <template v-else-if="x.daysLeft === 1">
+                        <b>明天</b>
+                        <small>到期</small>
+                      </template>
+                      <template v-else>
+                        <b>{{ x.daysLeft }}</b>
+                        <small>天后</small>
+                      </template>
+                    </span>
+                  </RouterLink>
+                </div>
+                <div v-else class="ov-empty-line">今天及未来 3 天无到期事项</div>
+              </section>
             </div>
           </div>
         </div>
@@ -3393,7 +4831,19 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
-              <div class="report-secondary-grid">
+              <div
+                class="report-secondary-grid"
+                :class="{ 'has-plans-col': Boolean(currentProject.report.plans?.trim()) }"
+              >
+                <div
+                  v-if="currentProject.report.plans && currentProject.report.plans.trim()"
+                  class="report-secondary-item has-plans"
+                >
+                  <div class="report-section-label">后续计划</div>
+                  <div class="report-secondary-text">
+                    {{ currentProject.report.plans }}
+                  </div>
+                </div>
                 <div
                   class="report-secondary-item"
                   :class="{ 'has-risk': Boolean(currentProject.report.risk) }"
@@ -3601,13 +5051,13 @@ onBeforeUnmount(() => {
                 </div>
                 <template v-else>
                   <div class="report-table-wrap">
-                    <table class="dtable report-event-table">
+                    <ResponsiveTable :stack-below="680" class="dtable report-event-table">
                       <thead>
                         <tr>
                           <th class="col-ev-level">级别</th>
                           <th class="col-ev-source">来源</th>
                           <th class="col-ev-key">Jira Key</th>
-                          <th class="col-ev-title">影响服务与处置过程</th>
+                          <th data-full class="col-ev-title">影响服务与处置过程</th>
                           <th class="col-ev-time">故障发生时间</th>
                         </tr>
                       </thead>
@@ -3693,7 +5143,7 @@ onBeforeUnmount(() => {
                           <td colspan="5" class="t-3 text-center">暂无事件记录</td>
                         </tr>
                       </tbody>
-                    </table>
+                    </ResponsiveTable>
                   </div>
                   <div v-if="reportEventsPager.totalPages.value > 1" class="screen-pager">
                     <CompactPagination
@@ -3719,32 +5169,35 @@ onBeforeUnmount(() => {
                   :hidden="activeReportTab !== 'todos'"
                 >
                   <div class="report-table-wrap">
-                    <table class="dtable report-dtable">
-                      <thead>
+                    <ResponsiveTable :stack-below="740" class="dtable report-dtable">
+                      <thead :class="{ 'with-select-all': showReportCheckCol }">
                         <tr>
                           <th v-if="showReportCheckCol" class="col-check">
-                            <input
-                              type="checkbox"
-                              class="table-checkbox"
-                              :checked="isReportPageAllSelected"
-                              :disabled="pageSelectableReportTodos.length === 0"
-                              :title="
-                                pageSelectableReportTodos.length > 0
-                                  ? reportTodosPager.totalPages.value > 1
-                                    ? '全选本页可转 Jira 待办'
-                                    : '全选可转 Jira 待办'
-                                  : '无权限或本页无可转 Jira 待办'
-                              "
-                              aria-label="全选本页可转 Jira 待办"
-                              @change="toggleSelectAllReportPage"
-                            />
+                            <label class="report-select-all">
+                              <input
+                                type="checkbox"
+                                class="table-checkbox"
+                                :checked="isReportPageAllSelected"
+                                :disabled="pageSelectableReportTodos.length === 0"
+                                :title="
+                                  pageSelectableReportTodos.length > 0
+                                    ? reportTodosPager.totalPages.value > 1
+                                      ? '全选本页可转 Jira 待办'
+                                      : '全选可转 Jira 待办'
+                                    : '无权限或本页无可转 Jira 待办'
+                                "
+                                aria-label="全选本页可转 Jira 待办"
+                                @change="toggleSelectAllReportPage"
+                              />
+                              <span>全选本页可转 Jira 待办</span>
+                            </label>
                           </th>
-                          <th class="todo-title-col">待办标题</th>
+                          <th data-full class="todo-title-col">待办标题</th>
                           <th class="col-assignee">跟进人</th>
                           <th class="col-prio">优先级</th>
                           <th class="col-due">截止日期</th>
                           <th class="col-jira">状态 / Jira</th>
-                          <th v-if="showReportOpsCol" class="col-ops">操作</th>
+                          <th v-if="showReportOpsCol" data-full class="col-ops">操作</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -3757,10 +5210,10 @@ onBeforeUnmount(() => {
                             <input
                               type="checkbox"
                               class="table-checkbox"
-                              :checked="canInlineCreateJira(t) && selectedTodoIds.includes(t.id)"
-                              :disabled="isReadOnly || !canInlineCreateJira(t)"
+                              :checked="canSelectJira(t) && selectedTodoIds.includes(t.id)"
+                              :disabled="!canSelectJira(t)"
                               :title="
-                                canInlineCreateJira(t)
+                                t.status === 'done' ? '已完成待办不可勾选' : canInlineCreateJira(t)
                                   ? '勾选用于批量转 Jira'
                                   : t.sync_state === 'unlinked' && !t.jira_key
                                     ? '无该待办 Jira 建单权限'
@@ -3772,17 +5225,26 @@ onBeforeUnmount(() => {
 
                           <!-- 标题：点击原地编辑 -->
                           <td class="cell-wrap">
-                            <div v-if="editingTitleTodoId === t.id">
+                            <div v-if="editingTitleTodo?.id === t.id">
                               <input
                                 ref="titleInputRef"
                                 v-model="editingTitleValue"
                                 type="text"
                                 maxlength="60"
                                 class="inline-input"
+                                :readonly="rowSavingId === t.id || !canEditTodoRow(t) || t.status === 'done'"
                                 @blur="commitEditTitle(t)"
                                 @keydown.enter.prevent="($event.target as HTMLInputElement).blur()"
                                 @keydown.esc.prevent="cancelEditTitle"
                               />
+                              <div v-if="editingTitleTodo.version !== t.version && rowSavingId !== t.id" role="alert">
+                                <div class="t-xs">最新标题　{{ t.title }}</div>
+                                <button type="button" class="btn btn-sm" @click="cancelEditTitle">放弃修改</button>
+                                <button
+                                  v-if="canEditTodoRow(t) && t.status !== 'done'"
+                                  type="button" class="btn btn-sm" @click="commitEditTitle(t, true)"
+                                >提交我的标题</button>
+                              </div>
                             </div>
                             <div
                               v-else
@@ -3893,14 +5355,7 @@ onBeforeUnmount(() => {
                                 转 Jira
                               </button>
                               <template v-else>
-                                <span
-                                  v-if="t.jira_key || (t.sync_state && t.sync_state !== 'unlinked')"
-                                  class="tag"
-                                  :class="syncStateMeta(t).cls"
-                                  :title="syncStateMeta(t).tip"
-                                >
-                                  {{ syncStateMeta(t).label }}
-                                </span>
+                                <JiraStatus v-if="t.jira_key || (t.sync_state && t.sync_state !== 'unlinked')" :item="t" />
                                 <button
                                   v-if="canRetryJira(t)"
                                   type="button"
@@ -3911,17 +5366,6 @@ onBeforeUnmount(() => {
                                   重试
                                 </button>
                               </template>
-                            </div>
-                            <div
-                              v-if="
-                                (t.sync_state === 'failed' || t.sync_state === 'uncertain') &&
-                                t.sync_error
-                              "
-                              class="t-xs report-jira-error"
-                              :class="t.sync_state === 'failed' ? 't-error' : 't-2'"
-                              :title="t.sync_error"
-                            >
-                              {{ t.sync_error }}
                             </div>
                           </td>
 
@@ -3974,7 +5418,7 @@ onBeforeUnmount(() => {
                                 >
                                   取消完成
                                 </button>
-                                <span v-else class="t-xs t-3">已归档</span>
+                                <span v-else class="t-xs t-3">已完成</span>
                               </template>
                             </div>
                           </td>
@@ -3986,7 +5430,7 @@ onBeforeUnmount(() => {
                           </td>
                         </tr>
                       </tbody>
-                    </table>
+                    </ResponsiveTable>
                   </div>
                   <div v-if="reportTodosPager.totalPages.value > 1" class="screen-pager">
                     <CompactPagination
@@ -4094,11 +5538,11 @@ onBeforeUnmount(() => {
 
                     <template v-if="projectCarryOverItems.length > 0">
                       <div class="report-table-wrap">
-                        <table class="dtable report-carry-table">
+                        <ResponsiveTable :stack-below="600" class="dtable report-carry-table">
                           <thead>
                             <tr>
                               <th class="col-carry-status">状态</th>
-                              <th class="col-carry-title">上期遗留事项</th>
+                              <th data-full class="col-carry-title">上期遗留事项</th>
                               <th class="col-carry-assignee">跟进人</th>
                               <th class="col-carry-due">原计划截止</th>
                             </tr>
@@ -4119,7 +5563,7 @@ onBeforeUnmount(() => {
                               <td class="cell-nowrap t-num t-2">{{ shortDate(item.end_date) }}</td>
                             </tr>
                           </tbody>
-                        </table>
+                        </ResponsiveTable>
                       </div>
                       <div v-if="reportCarryPager.totalPages.value > 1" class="screen-pager">
                         <CompactPagination
@@ -4375,7 +5819,10 @@ onBeforeUnmount(() => {
       screen-scale
       @close="closeReportModal"
     >
-      <div v-if="reportConflictMsg" class="report-conflict-box mb-3">
+      <div v-if="isMeetingEnded" class="report-conflict-box mb-3" role="status">
+        会议已结束，未提交的草稿可复制保存。
+      </div>
+      <div v-else-if="reportConflictMsg" class="report-conflict-box mb-3">
         <div class="report-conflict-hd">
           <span>⚠ {{ reportConflictMsg }}</span>
           <button
@@ -4393,27 +5840,35 @@ onBeforeUnmount(() => {
           </div>
           <div class="t-xs"><b>本期进展：</b>{{ reportConflictLatest.progress || '（空）' }}</div>
           <div class="t-xs"><b>风险说明：</b>{{ reportConflictLatest.risk || '（空）' }}</div>
+          <div v-if="reportConflictLatest.plans !== undefined" class="t-xs">
+            <b>后续计划：</b>{{ reportConflictLatest.plans || '（空）' }}
+          </div>
           <div class="t-xs"><b>会议结论：</b>{{ reportConflictLatest.conclusion || '（空）' }}</div>
         </div>
       </div>
 
       <div class="form-item">
         <label class="form-label">本期进展</label>
-        <textarea v-model="editProgress" class="textarea" rows="3" placeholder="本期关键进展" />
+        <textarea v-model="editProgress" :readonly="isMeetingEnded" class="textarea" rows="3" placeholder="本期关键进展" />
       </div>
       <div class="form-item">
         <label class="form-label">风险说明</label>
-        <textarea v-model="editRisk" class="textarea" rows="2" placeholder="风险或需协调事项" />
+        <textarea v-model="editRisk" :readonly="isMeetingEnded" class="textarea" rows="2" placeholder="风险或需协调事项" />
+      </div>
+      <div class="form-item">
+        <label class="form-label">后续计划</label>
+        <textarea v-model="editPlans" :readonly="isMeetingEnded" class="textarea" rows="2" placeholder="后续工作计划" />
       </div>
       <div class="form-item" style="margin-bottom: 0">
         <label class="form-label">会议结论</label>
-        <textarea v-model="editConclusion" class="textarea" rows="3" placeholder="会议结论与决议" />
+        <textarea v-model="editConclusion" :readonly="isMeetingEnded" class="textarea" rows="3" placeholder="会议结论与决议" />
       </div>
       <template #footer>
         <button type="button" class="btn" :disabled="savingReport" @click="closeReportModal">
-          取消
+          {{ isMeetingEnded ? '关闭' : '取消' }}
         </button>
         <button
+          v-if="!isMeetingEnded"
           type="button"
           class="btn btn-primary"
           :disabled="savingReport || refreshingReportConflict"
@@ -4561,10 +6016,63 @@ onBeforeUnmount(() => {
       </template>
     </AppModal>
 
+    <!-- 已转事件维护组项目的历史普通待办只读详情弹窗（不提供重开，跳项目概览不带 ms） -->
+    <AppModal
+      :open="Boolean(legacyTodoModalTarget)"
+      title="历史待办详情（只读）"
+      width="500px"
+      screen-scale
+      @close="legacyTodoModalTarget = null"
+    >
+      <template v-if="legacyTodoModalTarget">
+        <div class="event-time-summary mb-3">
+          <div class="flex items-center gap-2 flex-wrap mb-2">
+            <span class="tag" :class="todoStatusMeta(legacyTodoModalTarget).cls">
+              {{ todoStatusMeta(legacyTodoModalTarget).label }}
+            </span>
+            <span class="tag tag-processing">事件维护组项目 · 历史普通待办</span>
+            <span class="tag" :class="priorityTagClass(legacyTodoModalTarget.priority)">
+              {{ priorityLabel(legacyTodoModalTarget.priority) }}
+            </span>
+            <JiraStatus v-if="legacyTodoModalTarget.jira_key" :item="legacyTodoModalTarget" />
+          </div>
+          <div class="t-body t-1" style="font-weight: 600; word-break: break-word">
+            {{ legacyTodoModalTarget.title }}
+          </div>
+          <div class="t-xs t-2 mt-2" style="display: grid; gap: 4px">
+            <div>所属项目：{{ workItemProjectName(legacyTodoModalTarget) }}</div>
+            <div>跟进人：{{ workItemAssigneeName(legacyTodoModalTarget) }}</div>
+            <div>截止日期：{{ shortDate(workItemDueDate(legacyTodoModalTarget)) }}</div>
+            <div v-if="legacyTodoModalTarget.completed_at">
+              完成时间：{{ formatDateTime(legacyTodoModalTarget.completed_at) }}
+            </div>
+            <div v-if="legacyTodoModalTarget.description" style="white-space: pre-wrap">
+              说明：{{ legacyTodoModalTarget.description }}
+            </div>
+          </div>
+        </div>
+        <p class="t-xs t-3" style="margin: 0">
+          所属项目已转为事件维护组，历史普通待办仅保留只读记录，不支持重新开启。
+        </p>
+      </template>
+      <template #footer>
+        <button type="button" class="btn" @click="legacyTodoModalTarget = null">关闭</button>
+        <RouterLink
+          v-if="legacyTodoModalTarget"
+          class="btn btn-primary"
+          :to="workItemDetailLocation(legacyTodoModalTarget)"
+          @click="legacyTodoModalTarget = null"
+        >
+          进入项目概览
+        </RouterLink>
+      </template>
+    </AppModal>
+
     <!-- 复用共享转 Jira 弹窗（单条或批量） -->
     <JiraSyncModal
       :open="jiraModalOpen"
-      :todos="jiraModalTodos"
+      :todos="singleJiraTodo ? [singleJiraTodo] : selectedJiraTodos"
+      :open-only="!singleJiraTodo"
       :meeting="activeLiveMeeting"
       @close="closeJiraModal"
       @updated="onJiraModalUpdated"
@@ -4754,12 +6262,34 @@ onBeforeUnmount(() => {
 .screen-hd {
   flex-shrink: 0;
   height: auto;
-  padding: var(--sp-3) var(--screen-gap);
+  padding: var(--sp-2) var(--screen-gap);
   scroll-margin-block-start: var(--screen-shell-height, 56px);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  justify-content: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-2) var(--sp-3);
+}
+.screen-hd-main {
+  display: flex;
+  align-items: center;
   gap: var(--sp-3);
+  min-width: 0;
+}
+.screen-hd-extra {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+}
+.ov-drill-indicator {
+  font-size: clamp(0.75rem, 0.55rem + 0.22cqi, 1.05rem);
+  color: var(--primary-active);
+  background: var(--primary-bg);
+  border: 1px solid var(--primary-border);
+  border-radius: var(--radius-full);
+  padding: 0.2em 0.72em;
+  font-weight: 550;
 }
 .overview-mark {
   display: inline-flex;
@@ -4767,22 +6297,22 @@ onBeforeUnmount(() => {
   align-items: flex-end;
   justify-content: center;
   gap: .12em;
-  width: 1.95em;
-  height: 1.95em;
-  padding-block: .43em;
-  border-radius: var(--radius-lg);
+  width: 1.75em;
+  height: 1.75em;
+  padding-block: .38em;
+  border-radius: var(--radius);
   color: var(--primary-active);
   background: var(--primary-bg);
 }
-.overview-mark i { width: .24em; height: 48%; border-radius: .1em; background: currentColor; }
+.overview-mark i { width: .22em; height: 48%; border-radius: .1em; background: currentColor; }
 .overview-mark i:nth-child(2) { height: 82%; }
 .overview-mark i:nth-child(3) { height: 64%; }
 .screen-hd h1 {
   margin: 0;
   flex: none;
-  font-size: clamp(1.35rem, 1rem + .6vw, 2.2rem);
+  font-size: clamp(1.15rem, 0.88rem + 0.45cqi, 1.85rem);
   color: var(--text-1);
-  font-weight: 600;
+  font-weight: 650;
   letter-spacing: -.015em;
   text-shadow: none;
   line-height: 1.25;
@@ -4792,7 +6322,7 @@ onBeforeUnmount(() => {
   padding-inline-start: var(--sp-3);
   border-inline-start: 1px solid var(--border);
   color: var(--text-2);
-  font-size: var(--fs-sm);
+  font-size: clamp(0.8125rem, 0.6rem + 0.26cqi, 1.2rem);
   overflow-wrap: anywhere;
 }
 .report-hd-bar {
@@ -5016,67 +6546,6 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
-.overview-section-title {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-2);
-  margin: 0 0 var(--sp-3);
-  color: var(--text-1);
-  font-size: var(--fs-h3);
-  font-weight: 600;
-  line-height: 1.4;
-  flex-shrink: 0;
-}
-.overview-section-title::before {
-  content: '';
-  flex: none;
-  width: .2em;
-  height: .95em;
-  border-radius: var(--radius-full);
-  background: var(--primary);
-}
-.overview-section-title.blocked::before { background: var(--warning-text); }
-.overview-section-title.overdue::before { background: var(--error); }
-.overview-count {
-  padding: .12em .58em;
-  border-radius: var(--radius-full);
-  background: var(--bg-page);
-  color: var(--text-2);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-}
-.blocked .overview-count { background: var(--warning-bg); color: var(--text-2); }
-.overdue .overview-count { background: var(--error-bg); color: var(--error-text); }
-.overview-drill-heading {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: var(--sp-2);
-  margin-bottom: var(--sp-3);
-  scroll-margin-block-start: var(--screen-shell-height, 56px);
-}
-.overview-drill-heading .overview-section-title { margin: 0; }
-
-.dt-link {
-  font-size: var(--fs-ctrl);
-  font-weight: 400;
-  white-space: nowrap;
-}
-
-.scroll-area {
-  flex: 1 1 auto;
-  overflow: auto;
-  min-height: 0;
-  max-height: clamp(240px, 44dvh, 640px);
-}
-
-.dpanel-ms .scroll-area {
-  max-height: none;
-}
-
 .screen-pager {
   --fs-xs: var(--fs-ctrl);
   --fs-sm: var(--fs-ctrl);
@@ -5100,243 +6569,6 @@ onBeforeUnmount(() => {
 
 .panel-empty-compact {
   padding: var(--sp-3) 0;
-}
-
-/* ==================== 范围摘要 ==================== */
-.scope-summary .sum-title {
-  font-size: var(--fs-sm);
-  color: var(--text-2);
-  margin-bottom: var(--sp-3);
-  overflow-wrap: anywhere;
-}
-
-.sum-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--sp-2);
-}
-
-.sum-cell {
-  background: var(--bg-page);
-  border: 1px solid var(--border-2);
-  border-radius: var(--radius);
-  padding: var(--sp-2) var(--sp-1);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: flex-start;
-  text-align: center;
-  gap: var(--sp-1);
-  min-width: 0;
-  overflow: hidden;
-}
-
-.sum-cell .lbl {
-  font-size: var(--fs-xs);
-  color: var(--text-3);
-  line-height: 1.25;
-  white-space: nowrap;
-}
-
-.sum-cell .val {
-  font-size: clamp(1.05rem, 0.2rem + 1.32cqi, 3.25rem);
-  color: var(--primary);
-  line-height: 1.15;
-  white-space: nowrap;
-  max-width: 100%;
-}
-
-.sum-cell-rate :deep(.pbar-wrap) {
-  display: flex;
-  flex-direction: column-reverse;
-  align-items: center;
-  justify-content: center;
-  gap: var(--sp-1);
-  width: 100%;
-  max-width: 100%;
-  min-width: 0;
-}
-
-.sum-cell-rate :deep(.pbar-track) {
-  width: 85% !important;
-  max-width: 100%;
-  min-width: 0;
-  height: clamp(5px, 0.34cqi, 12px);
-}
-
-.sum-cell-rate :deep(.t-num) {
-  font-size: clamp(1.05rem, 0.2rem + 1.32cqi, 3.25rem);
-  font-weight: 700;
-  color: var(--primary);
-  line-height: 1.15;
-  white-space: nowrap;
-  max-width: 100%;
-}
-
-.sum-cell-rate :deep(.t-3) {
-  font-size: clamp(1.05rem, 0.2rem + 1.32cqi, 3.25rem);
-  font-weight: 700;
-  line-height: 1.15;
-}
-
-/* 紧凑项目状态分布条 */
-.status-dist-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--sp-1);
-  margin-top: var(--sp-2);
-}
-
-.status-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.32em;
-  padding: 0.22em 0.52em;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-2);
-  background: var(--bg-page);
-  color: var(--text-2);
-  font-size: var(--fs-xs);
-  line-height: 1.25;
-  cursor: pointer;
-  transition: 0.15s;
-}
-
-.status-chip:hover,
-.status-chip.active {
-  border-color: var(--primary);
-  background: var(--primary-bg);
-  color: var(--primary);
-}
-
-.status-dot {
-  width: 0.48em;
-  height: 0.48em;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-
-.dot-active {
-  background: var(--primary);
-}
-
-.dot-not-started {
-  background: var(--text-4);
-}
-
-.dot-completed {
-  background: var(--success);
-}
-
-.dot-paused {
-  background: var(--warning);
-}
-
-.dot-events {
-  background: var(--info);
-  box-shadow: 0 0 0 2px var(--info-bg);
-}
-
-.status-lbl {
-  white-space: nowrap;
-}
-
-.status-val {
-  color: var(--text-1);
-  font-weight: 600;
-}
-
-.status-chip.active .status-val,
-.status-chip:hover .status-val {
-  color: var(--primary);
-}
-
-/* 事件项目汇总卡片 */
-.event-overview-bar {
-  width: 100%;
-  margin-top: var(--sp-2);
-  padding: var(--sp-2) var(--sp-2);
-  border-radius: var(--radius);
-  border: 1px solid var(--border-2);
-  background: var(--bg-page);
-  text-align: left;
-  cursor: pointer;
-  transition: 0.15s;
-  display: flex;
-  flex-direction: column;
-  gap: var(--sp-1);
-}
-
-.event-overview-bar:hover,
-.event-overview-bar.active {
-  border-color: var(--primary);
-  background: var(--primary-bg);
-}
-
-.ev-bar-hd {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--sp-2);
-  font-size: var(--fs-xs);
-}
-
-.ev-bar-title {
-  color: var(--text-2);
-  font-weight: 600;
-}
-
-.ev-bar-link {
-  color: var(--primary);
-  white-space: nowrap;
-}
-
-.ev-bar-metrics {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(0, 1.5fr);
-  gap: var(--sp-1);
-}
-
-.ev-metric {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-
-.ev-lbl {
-  font-size: var(--fs-tag);
-  color: var(--text-3);
-  line-height: 1.2;
-  white-space: nowrap;
-}
-
-.ev-val {
-  font-size: var(--fs-sm);
-  color: var(--text-1);
-  line-height: 1.3;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.ev-val-time {
-  font-size: var(--fs-xs);
-  font-weight: 600;
-}
-
-.rank-event-pill {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  padding: 0.14em 0.55em;
-  border-radius: var(--radius-sm);
-  background: var(--info-bg);
-  border: 1px solid var(--primary-border);
-  color: var(--info-text);
-  font-size: var(--fs-tag);
-  line-height: 1.25;
-  white-space: nowrap;
-  flex-shrink: 0;
 }
 
 .t-warning {
@@ -5406,168 +6638,6 @@ onBeforeUnmount(() => {
   line-height: 1.45;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-}
-
-/* ==================== 中栏顶部 6 格指标卡 ==================== */
-.kpi6 {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(clamp(88px, 6.2cqi, 210px), 1fr));
-  gap: var(--sp-3);
-}
-
-.kpi6 .box {
-  background: var(--bg-page);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: var(--sp-3) var(--sp-2);
-  text-align: center;
-  cursor: pointer;
-  transition: 0.15s;
-}
-
-.kpi6 .box:hover,
-.kpi6 .box.active {
-  border-color: var(--primary);
-  background: var(--primary-bg);
-}
-
-.kpi6 .num {
-  font-size: var(--fs-kpi);
-  font-weight: 700;
-  color: var(--primary);
-  font-family: var(--font-num);
-  line-height: 1.12;
-}
-
-.kpi6 .num.red {
-  color: var(--error);
-}
-
-.kpi6 .num.amber {
-  color: var(--warning-text);
-}
-
-.kpi6 .num.green {
-  color: var(--success-text);
-}
-
-.kpi6 .lbl {
-  font-size: var(--fs-xs);
-  color: var(--text-2);
-  margin-top: var(--sp-1);
-}
-
-/* ==================== 排行条 ==================== */
-.rank .row {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  padding: 0.42em var(--sp-2);
-  border-radius: var(--radius-sm);
-  font-size: var(--fs-sm);
-  color: var(--text-2);
-  cursor: pointer;
-}
-
-.rank .row:hover,
-.rank .row.selected {
-  background: var(--primary-bg);
-  color: var(--primary);
-}
-
-.rank .nm {
-  flex: 0 1 48%;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.rank .track {
-  flex: 1 1 25%;
-  min-width: 2.5em;
-  height: clamp(6px, 0.42em, 16px);
-  background: var(--border-2);
-  border-radius: var(--radius-sm);
-  overflow: hidden;
-}
-
-.rank .fill {
-  display: block;
-  height: 100%;
-  background: var(--primary);
-  border-radius: var(--radius-sm);
-}
-
-.rank .v {
-  min-width: 3.4em;
-  width: auto;
-  flex-shrink: 0;
-  text-align: right;
-  font-family: var(--font-num);
-  color: var(--text-1);
-  font-size: var(--fs-xs);
-  white-space: nowrap;
-}
-
-/* ==================== 清单 ==================== */
-.dlist .row {
-  display: flex;
-  align-items: center;
-  gap: var(--sp-3);
-  padding: 0.48em var(--sp-2);
-  border-bottom: 1px dashed var(--border-2);
-  color: var(--text-2);
-  font-size: var(--fs-sm);
-  cursor: pointer;
-}
-
-.dlist .row:hover {
-  background: var(--bg-hover);
-}
-
-.dlist .row .nm {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text-1);
-  font-size: var(--fs-body);
-}
-
-.dlist .row .meta {
-  color: var(--text-3);
-  font-size: var(--fs-xs);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.dlist .row .meta-warn {
-  color: var(--warning-text);
-  font-size: var(--fs-xs);
-  overflow-wrap: anywhere;
-}
-
-.scol-c .dlist .row {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  gap: var(--sp-1) var(--sp-2);
-  align-items: start;
-}
-
-.scol-c .dlist .badge {
-  grid-column: 1;
-  grid-row: 1;
-}
-
-.scol-c .dlist .nm,
-.scol-c .dlist .meta,
-.scol-c .dlist .meta-warn {
-  grid-column: 2;
-  white-space: normal;
-  overflow-wrap: anywhere;
-  word-break: break-word;
 }
 
 /* ==================== 徽标 ==================== */
@@ -5648,31 +6718,39 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-.drill-block-reason {
-  color: var(--warning-text);
-  margin-top: 0.2em;
-}
-
-/* 下钻项目表列宽 */
-.drill-proj-table .col-title { min-width: 10em; }
-.drill-proj-table .col-group { width: 13%; min-width: 5.5em; }
-.drill-proj-table .col-person { width: 11%; min-width: 5em; }
-.drill-proj-table .col-rate { width: 18%; min-width: 7.5em; }
-.drill-proj-table .col-num { width: 8%; min-width: 3.5em; }
-.drill-proj-table .col-link { width: 11%; min-width: 5em; }
-
-/* 下钻待办表列宽 */
-.drill-todo-table .col-title { min-width: 11em; }
-.drill-todo-table .col-proj { width: 19%; min-width: 7.5em; }
-.drill-todo-table .col-person { width: 11%; min-width: 5em; }
-.drill-todo-table .col-prio { width: 9%; min-width: 4.5em; }
-.drill-todo-table .col-date { width: 13%; min-width: 6.8em; }
-.drill-todo-table .col-status { width: 14%; min-width: 6.5em; }
-
 /* 汇报模式待办表列宽与行内控件 */
 .report-dtable .col-check {
   width: 2.2em;
   text-align: center;
+}
+
+.report-select-all span,
+.record-rows.report-dtable td.col-check::before {
+  display: none;
+}
+.report-dtable.record-rows .with-select-all,
+.report-dtable.record-rows .with-select-all tr,
+.report-dtable.record-rows th.col-check {
+  display: block;
+  width: auto;
+  text-align: left;
+}
+.record-rows .report-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  padding: var(--sp-1) var(--sp-2);
+}
+.record-rows .report-select-all span { display: inline; }
+.report-dtable.record-rows td.col-check {
+  position: absolute;
+  inset: var(--sp-3) auto auto var(--sp-4);
+}
+.report-dtable.record-rows td.col-check + td[data-field] {
+  padding-inline-start: 2em;
+}
+.report-dtable.record-rows :is(.inline-select, .inline-input) {
+  max-width: 100%;
 }
 
 .report-dtable .todo-title-col {
@@ -5996,10 +7074,18 @@ onBeforeUnmount(() => {
   border-top: 1px solid var(--border-2);
 }
 
+.report-secondary-grid.has-plans-col {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
 .report-secondary-item {
   padding-left: var(--sp-3);
   border-left: 3px solid var(--border);
   min-width: 0;
+}
+
+.report-secondary-item.has-plans {
+  border-left-color: var(--success);
 }
 
 .report-secondary-item.has-risk {
@@ -6280,6 +7366,11 @@ onBeforeUnmount(() => {
   margin: -0.15em -0.3em;
 }
 
+.record-rows .title-cell.editable {
+  margin-inline: 0;
+  padding-inline: 0;
+}
+
 .title-cell.editable:hover {
   background: var(--primary-bg);
   color: var(--primary);
@@ -6401,13 +7492,6 @@ onBeforeUnmount(() => {
   color: var(--primary);
 }
 
-.report-jira-error {
-  font-size: var(--fs-tag);
-  max-width: 14em;
-  margin-top: 0.25em;
-  overflow-wrap: anywhere;
-  word-break: break-word;
-}
 
 /* ==================== 上期遗留表格 ==================== */
 .report-carry-table .col-carry-status {
@@ -6494,16 +7578,1251 @@ onBeforeUnmount(() => {
   white-space: pre-wrap;
 }
 
-/* ==================== 容器断点 ==================== */
-@container (min-width: 820px) {
+/* ==================== 总览模式：统一排版令牌、顶栏核心指标带、三栏自适应与精细滚动 ==================== */
+.ov-main,
+.ov-loading-wrap {
+  --ov-fs-title: clamp(0.9375rem, 0.64rem + 0.34cqi, 1.4rem);
+  --ov-fs-item: clamp(0.8125rem, 0.58rem + 0.27cqi, 1.1875rem);
+  --ov-fs-sub: clamp(0.75rem, 0.54rem + 0.21cqi, 1.03125rem);
+  --ov-fs-num: clamp(0.875rem, 0.6rem + 0.31cqi, 1.28125rem);
+  --ov-fs-kpi: clamp(1.35rem, 0.85rem + 0.64cqi, 2.25rem);
+  --ov-gap: clamp(10px, 0.82cqi, 22px);
+  --ov-pad-y: clamp(11px, 0.82cqi, 20px);
+  --ov-pad-x: clamp(12px, 0.92cqi, 22px);
+  --ov-risk: color-mix(in srgb, var(--warning) 46%, var(--error));
+  --ov-risk-text: color-mix(in srgb, var(--warning-text) 44%, var(--error-text));
+  --ov-risk-bg: color-mix(in srgb, var(--warning-bg) 52%, var(--error-bg));
+  --ov-risk-border: color-mix(in srgb, var(--warning-border) 50%, var(--error-border));
+
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--ov-gap);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 顶部核心指标带（6 卡等宽横向排布，带悬停光晕与按压反馈） */
+.ov-kpi-strip {
+  flex-shrink: 0;
+  padding: 0 var(--screen-gap);
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--ov-gap);
+}
+
+.ov-kpi-skeleton {
+  min-height: 76px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+}
+
+.ov-kpi-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 2px;
+  min-width: 0;
+  padding: clamp(9px, 0.7cqi, 16px) clamp(11px, 0.88cqi, 20px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: linear-gradient(180deg, var(--bg-card) 0%, color-mix(in srgb, var(--bg-card) 82%, var(--primary-bg)) 100%);
+  box-shadow: var(--shadow-1);
+  text-align: left;
+  cursor: pointer;
+  color: var(--text-1);
+  font-family: inherit;
+  font-variant-numeric: tabular-nums;
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease,
+    background-color 0.15s ease,
+    transform 0.12s ease;
+}
+
+.ov-kpi-card::after {
+  content: '›';
+  position: absolute;
+  top: clamp(8px, 0.65cqi, 14px);
+  right: clamp(10px, 0.8cqi, 16px);
+  font-size: var(--ov-fs-title);
+  line-height: 1;
+  color: var(--text-3);
+  transition: color 0.15s ease, transform 0.15s ease;
+}
+
+.ov-kpi-card:hover {
+  border-color: var(--primary-border);
+  box-shadow:
+    0 4px 14px color-mix(in srgb, var(--primary) 14%, transparent),
+    0 1px 3px color-mix(in srgb, var(--primary) 8%, transparent);
+}
+
+.ov-kpi-card:hover::after {
+  color: var(--primary);
+  transform: translateX(2px);
+}
+
+.ov-kpi-card:active {
+  transform: translateY(1px);
+  box-shadow: inset 0 2px 4px color-mix(in srgb, var(--primary-active) 16%, transparent);
+}
+
+.ov-kpi-card.active,
+.ov-kpi-card[aria-pressed='true'] {
+  border-color: var(--primary);
+  background: linear-gradient(180deg, var(--primary-bg) 0%, var(--bg-card) 78%);
+  box-shadow:
+    0 0 0 1px var(--primary),
+    0 4px 12px color-mix(in srgb, var(--primary) 14%, transparent);
+}
+
+.ov-kpi-card.active::after,
+.ov-kpi-card[aria-pressed='true']::after {
+  content: '✓';
+  font-size: var(--ov-fs-sub);
+  font-weight: 700;
+  color: var(--primary);
+  transform: none;
+}
+
+.ov-kpi-card:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.ov-kpi-lbl {
+  font-size: var(--ov-fs-sub);
+  font-weight: 550;
+  color: var(--text-2);
+  line-height: 1.3;
+  padding-inline-end: 1.2em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 100%;
+}
+
+.ov-kpi-val {
+  font-size: var(--ov-fs-kpi);
+  font-weight: 700;
+  line-height: 1.18;
+  color: var(--primary-active);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ov-kpi-val.is-green {
+  color: var(--success-text);
+}
+
+.ov-kpi-val.is-orange {
+  color: var(--ov-risk-text);
+}
+
+.ov-kpi-val.is-amber {
+  color: var(--warning-text);
+}
+
+.ov-kpi-val.is-red {
+  color: var(--error-text);
+}
+
+.ov-kpi-slash {
+  font-size: 0.64em;
+  font-weight: 550;
+  color: var(--text-3);
+}
+
+.ov-kpi-sub {
+  font-size: var(--ov-fs-sub);
+  color: var(--text-3);
+  line-height: 1.32;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+
+/* 刷新失败保留上次成功结果提示条 & 首次加载失败显式重试面板 */
+.ov-stale-banner {
+  flex-shrink: 0;
+  margin: var(--sp-2) var(--screen-gap) 0;
+  padding: 0.52em 0.9em;
+  border-radius: var(--radius);
+  border: 1px solid var(--warning-border);
+  background: var(--warning-bg);
+  color: var(--text-1);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+  font-size: clamp(0.8125rem, 0.58rem + 0.25cqi, 1.125rem);
+}
+
+.ov-stale-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ov-stale-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--warning);
+  flex-shrink: 0;
+}
+
+.ov-stale-text {
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.ov-stale-text b {
+  color: var(--warning-text);
+  font-weight: 650;
+}
+
+.ov-stale-reason {
+  color: var(--text-2);
+}
+
+.ov-error-wrap {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: clamp(24px, 4dvh, 56px) var(--screen-gap);
+}
+
+.ov-error-card {
+  width: min(480px, 100%);
+  padding: clamp(22px, 2.2cqi, 36px);
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--error-border);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-2);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 10px;
+}
+
+.ov-error-dot {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--error);
+  box-shadow: 0 0 0 5px var(--error-bg);
+}
+
+.ov-error-title {
+  margin: 4px 0 0;
+  font-size: clamp(1.05rem, 0.78rem + 0.38cqi, 1.5rem);
+  font-weight: 650;
+  color: var(--text-1);
+}
+
+.ov-error-desc {
+  margin: 0;
+  font-size: clamp(0.875rem, 0.65rem + 0.26cqi, 1.1875rem);
+  color: var(--error-text);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.ov-error-hint {
+  margin: 0;
+  font-size: clamp(0.78rem, 0.58rem + 0.22cqi, 1.05rem);
+  color: var(--text-3);
+  line-height: 1.5;
+}
+
+.ov-error-actions {
+  margin-top: 6px;
+  display: flex;
+  gap: 10px;
+}
+
+/* 总览三栏主网格与卡片面板 */
+.ov-grid.screen-bd {
+  gap: var(--ov-gap);
+  padding: 0 var(--screen-gap) var(--screen-gap);
+  align-items: stretch;
+}
+
+.ov-grid .scol {
+  gap: var(--ov-gap);
+}
+
+.ov-panel {
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-1);
+  padding: var(--ov-pad-y) var(--ov-pad-x);
+  display: flex;
+  flex-direction: column;
+}
+
+.ov-panel-static {
+  flex: 0 0 auto;
+}
+
+.ov-panel-grow {
+  flex: 1 1 auto;
+}
+
+/* 无数据空态压缩：零留白，不撑高面板 */
+.ov-panel.is-empty {
+  flex: 0 0 auto !important;
+  min-height: 0 !important;
+}
+
+.ov-empty-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0.45em 0.7em;
+  border-radius: var(--radius);
+  background: var(--bg-page);
+  border: 1px dashed var(--border);
+  color: var(--text-3);
+  font-size: var(--ov-fs-sub);
+  line-height: 1.35;
+}
+
+.ov-empty-line::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--border);
+  flex-shrink: 0;
+}
+
+.ov-panel-drill {
+  flex: 1 1 auto;
+  min-height: clamp(280px, 46dvh, 680px);
+}
+
+.ov-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: clamp(8px, 0.6cqi, 14px);
+}
+
+.ov-panel.is-empty .ov-head {
+  margin-bottom: 6px;
+}
+
+.ov-head-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ov-title {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45em;
+  font-size: var(--ov-fs-title);
+  font-weight: 650;
+  line-height: 1.35;
+  color: var(--text-1);
+  min-width: 0;
+}
+
+.ov-title::before {
+  content: '';
+  width: 4px;
+  height: 1.02em;
+  border-radius: var(--radius-full);
+  background: var(--primary);
+  flex-shrink: 0;
+}
+
+.ov-title.is-risk::before {
+  background: var(--ov-risk);
+}
+
+.ov-title.is-danger::before {
+  background: var(--error);
+}
+
+.ov-title.is-warn::before {
+  background: var(--warning);
+}
+
+.ov-note {
+  font-size: var(--ov-fs-sub);
+  color: var(--text-3);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ov-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0.16em 0.62em;
+  border-radius: var(--radius);
+  background: var(--primary-bg);
+  color: var(--primary-active);
+  font-size: var(--ov-fs-sub);
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.ov-badge.is-danger {
+  background: var(--error-bg);
+  color: var(--error-text);
+}
+
+.ov-badge.is-warn {
+  background: var(--warning-bg);
+  color: var(--warning-text);
+}
+
+.ov-link-btn {
+  border: 1px solid transparent;
+  background: var(--bg-page);
+  color: var(--primary);
+  border-radius: var(--radius);
+  padding: 0.16em 0.58em;
+  font-size: var(--ov-fs-sub);
+  font-weight: 550;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+}
+
+.ov-link-btn:hover,
+.ov-link-btn.active {
+  background: var(--primary-bg);
+  border-color: var(--primary-border);
+  color: var(--primary-active);
+}
+
+.ov-link-btn:active {
+  transform: translateY(1px);
+}
+
+/* 精细独立滚动容器（overscroll-behavior: contain，右栏/中栏/左栏完全统一） */
+.u-scroll {
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: var(--primary-border) transparent;
+}
+
+.u-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.u-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.u-scroll::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text-3) 42%, var(--primary-border));
+  border-radius: var(--radius-full);
+}
+
+.u-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--primary);
+}
+
+.u-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: clamp(190px, 27dvh, 295px);
+  margin-inline: -4px;
+  padding-inline: 4px;
+}
+
+/* 统一列表行排版层级：序号、姓名/标题、所属项目副标题、进度条、右侧数字徽标 */
+.u-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: clamp(8px, 0.62cqi, 13px);
+  padding: clamp(7px, 0.55cqi, 11px) 6px;
+  min-height: clamp(44px, 3.2cqi, 60px);
+  border: 0;
+  border-bottom: 1px solid var(--border-2);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-1);
+  text-align: left;
+  text-decoration: none;
+  font-family: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition:
+    background-color 0.14s ease,
+    box-shadow 0.14s ease,
+    transform 0.12s ease;
+}
+
+.u-row-bar {
+  min-height: clamp(40px, 2.85cqi, 54px);
+  font-size: var(--ov-fs-item);
+}
+
+.u-row:last-child {
+  border-bottom-color: transparent;
+}
+
+.u-row::after {
+  content: '›';
+  flex-shrink: 0;
+  font-size: calc(var(--ov-fs-item) * 1.2);
+  line-height: 1;
+  color: var(--text-3);
+  transition: color 0.14s ease, transform 0.14s ease;
+}
+
+.u-row:hover {
+  background: color-mix(in srgb, var(--primary-bg) 68%, var(--bg-card));
+}
+
+.u-row:hover::after {
+  color: var(--primary);
+  transform: translateX(1px);
+}
+
+.u-row:active {
+  transform: translateY(1px);
+  background: var(--primary-bg);
+}
+
+.u-row.active,
+.u-row[aria-pressed='true'] {
+  background: var(--primary-bg);
+  box-shadow: inset 0 0 0 1px var(--primary-border);
+}
+
+.u-row:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+.u-num {
+  flex-shrink: 0;
+  min-width: 1.85em;
+  padding: 0.12em 0.3em;
+  border-radius: var(--radius-sm);
+  background: var(--bg-page);
+  color: var(--text-2);
+  font-size: var(--ov-fs-sub);
+  font-weight: 600;
+  line-height: 1.3;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.u-num.is-top {
+  background: var(--primary-bg);
+  color: var(--primary-active);
+}
+
+.u-who {
+  width: 34%;
+  min-width: 0;
+  flex-shrink: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--ov-fs-item);
+  font-weight: 550;
+  line-height: 1.35;
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.u-who-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.u-inline-alert {
+  flex-shrink: 0;
+  padding: 0.05em 0.36em;
+  border-radius: var(--radius-sm);
+  background: var(--error-bg);
+  color: var(--error-text);
+  font-size: calc(var(--ov-fs-sub) * 0.92);
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.u-bar {
+  flex: 1 1 auto;
+  min-width: 1.8em;
+  height: clamp(6px, 0.45cqi, 9px);
+  border-radius: var(--radius-full);
+  background: var(--border-2);
+  overflow: hidden;
+}
+
+.u-bar i {
+  display: block;
+  height: 100%;
+  border-radius: var(--radius-full);
+  background: var(--primary);
+  transition: width 0.22s ease;
+}
+
+.u-bar i.is-green {
+  background: var(--success);
+}
+
+.u-bar i.is-amber {
+  background: var(--warning);
+}
+
+.u-bar i.is-orange {
+  background: var(--ov-risk);
+}
+
+.u-bar i.is-red {
+  background: var(--error);
+}
+
+.u-txt {
+  display: grid;
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: 2px;
+}
+
+.u-txt strong {
+  font-size: var(--ov-fs-item);
+  font-weight: 550;
+  line-height: 1.35;
+  color: var(--text-1);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.u-txt small {
+  font-size: var(--ov-fs-sub);
+  font-weight: 400;
+  line-height: 1.35;
+  color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.u-qty {
+  flex-shrink: 0;
+  min-width: 3.5em;
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 3px;
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.u-qty b {
+  font-size: var(--ov-fs-num);
+  font-weight: 650;
+  line-height: 1.25;
+  color: var(--text-1);
+}
+
+.u-qty small {
+  font-size: var(--ov-fs-sub);
+  font-weight: 400;
+  color: var(--text-3);
+}
+
+.u-pill {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  padding: 0.2em 0.58em;
+  border-radius: var(--radius);
+  background: var(--bg-page);
+  color: var(--text-2);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.u-pill b {
+  font-size: var(--ov-fs-num);
+  font-weight: 650;
+  line-height: 1.2;
+}
+
+.u-pill small {
+  font-size: var(--ov-fs-sub);
+  font-weight: 400;
+  color: inherit;
+}
+
+.u-pill.is-danger {
+  background: var(--error-bg);
+  color: var(--error-text);
+}
+
+.u-pill.is-warn {
+  background: var(--warning-bg);
+  color: var(--warning-text);
+}
+
+.u-pill.is-info {
+  background: var(--primary-bg);
+  color: var(--primary-active);
+}
+
+/* 健康状态标签与事项类型短签 */
+.u-health-tag {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.14em 0.52em;
+  border-radius: var(--radius-sm);
+  font-size: var(--ov-fs-sub);
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.u-health-tag.health-normal {
+  background: var(--success-bg);
+  color: var(--success-text);
+  border: 1px solid var(--success-border);
+}
+
+.u-health-tag.health-attention {
+  background: var(--warning-bg);
+  color: var(--warning-text);
+  border: 1px solid var(--warning-border);
+}
+
+.u-health-tag.health-risk {
+  background: var(--ov-risk-bg);
+  color: var(--ov-risk-text);
+  border: 1px solid var(--ov-risk-border);
+}
+
+.u-health-tag.health-severe {
+  background: var(--error-bg);
+  color: var(--error-text);
+  border: 1px solid var(--error-border);
+}
+
+.u-kind-tag {
+  display: inline-block;
+  vertical-align: baseline;
+  margin-inline-end: 5px;
+  padding: 0.08em 0.44em;
+  border-radius: var(--radius-sm);
+  font-size: calc(var(--ov-fs-sub) * 0.94);
+  font-weight: 550;
+  line-height: 1.25;
+  background: var(--bg-page);
+  color: var(--text-2);
+}
+
+.u-kind-tag.is-short-fix {
+  background: var(--primary-bg);
+  color: var(--primary-active);
+}
+
+.u-kind-tag.is-long-fix {
+  background: var(--warning-bg);
+  color: var(--warning-text);
+}
+
+/* 左栏：项目健康分布四态比例条与可点击行 */
+.health-prop-bar {
+  display: flex;
+  width: 100%;
+  height: clamp(7px, 0.52cqi, 10px);
+  border-radius: var(--radius-full);
+  background: var(--border-2);
+  overflow: hidden;
+  gap: 2px;
+  margin-bottom: clamp(8px, 0.6cqi, 12px);
+}
+
+.health-prop-bar i {
+  display: block;
+  height: 100%;
+  min-width: 4px;
+}
+
+.health-prop-bar .seg-normal { background: var(--success); }
+.health-prop-bar .seg-attention { background: var(--warning); }
+.health-prop-bar .seg-risk { background: var(--ov-risk); }
+.health-prop-bar .seg-severe { background: var(--error); }
+
+.health-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.health-row,
+.rem-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0.34em 0.48em;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-1);
+  font-family: inherit;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  text-align: left;
+  transition:
+    background-color 0.14s ease,
+    border-color 0.14s ease,
+    transform 0.12s ease;
+}
+
+.health-row:hover,
+.rem-row:hover {
+  background: var(--bg-page);
+  border-color: var(--primary-border);
+}
+
+.health-row:active,
+.rem-row:active {
+  transform: translateY(1px);
+}
+
+.health-row.active,
+.rem-row.active {
+  background: var(--primary-bg);
+  border-color: var(--primary);
+}
+
+.health-row:focus-visible,
+.rem-row:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -1px;
+}
+
+.health-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.health-dot.is-normal { background: var(--success); }
+.health-dot.is-attention { background: var(--warning); }
+.health-dot.is-risk { background: var(--ov-risk); }
+.health-dot.is-severe { background: var(--error); }
+
+.health-name,
+.rem-lbl {
+  font-size: var(--ov-fs-item);
+  font-weight: 550;
+  color: var(--text-1);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.health-row .u-qty,
+.rem-row .u-qty {
+  min-width: 4.5em;
+}
+
+/* 左栏：事件整改概览 */
+.rem-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rem-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 10px;
+  margin-top: 4px;
+  padding-top: 7px;
+  border-top: 1px solid var(--border-2);
+  font-size: var(--ov-fs-sub);
+  color: var(--text-2);
+}
+
+.rem-foot b {
+  color: var(--text-1);
+  font-weight: 650;
+}
+
+.is-danger-text {
+  color: var(--error-text) !important;
+  font-weight: 600;
+}
+
+.is-warn-text {
+  color: var(--warning-text) !important;
+  font-weight: 600;
+}
+
+/* 中栏下钻明细面板与表格 */
+.ov-drill-head {
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 10px;
+  scroll-margin-block-start: var(--screen-shell-height, 56px);
+}
+
+.ov-drill-title-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ov-drill-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ov-seg-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-page);
+}
+
+.ov-seg-btn {
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--ov-fs-sub);
+  font-weight: 500;
+  padding: 0.24em 0.65em;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.ov-seg-btn:hover {
+  color: var(--primary);
+}
+
+.ov-seg-btn.on {
+  background: var(--bg-card);
+  color: var(--primary-active);
+  font-weight: 650;
+  box-shadow: var(--shadow-1);
+}
+
+.ov-drill-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  container-type: inline-size;
+  overflow-x: auto;
+  max-height: clamp(300px, 56dvh, 720px);
+}
+
+.ov-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--ov-fs-item);
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  text-align: left;
+  padding: 0.52em 0.62em;
+  background: var(--bg-page);
+  color: var(--text-2);
+  font-size: var(--ov-fs-sub);
+  font-weight: 600;
+  white-space: nowrap;
+  border-bottom: 1px solid var(--border);
+}
+
+.ov-table td {
+  padding: 0.54em 0.62em;
+  border-bottom: 1px solid var(--border-2);
+  color: var(--text-1);
+  vertical-align: middle;
+  line-height: 1.4;
+}
+
+.ov-table tbody tr:hover td {
+  background: color-mix(in srgb, var(--primary-bg) 55%, var(--bg-card));
+}
+
+.ov-cell-strong {
+  font-weight: 550;
+  color: var(--text-1);
+}
+
+.ov-cell-sub {
+  font-size: var(--ov-fs-sub);
+  color: var(--text-2);
+}
+
+.ov-cell-block {
+  margin-top: 2px;
+  font-size: var(--ov-fs-sub);
+  color: var(--warning-text);
+}
+
+.ov-num {
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-sep {
+  margin-inline: 2px;
+  color: var(--text-4);
+}
+
+.ov-table-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ov-row-link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--primary);
+  font-size: var(--ov-fs-sub);
+  font-weight: 550;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.ov-row-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.ov-st-cell {
+  display: inline-flex;
+  max-width: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.ov-table .col-p-name { min-width: 9em; }
+.ov-table .col-p-health { width: 10%; min-width: 4.4em; }
+.ov-table .col-p-reason { min-width: 10em; }
+.ov-table .col-p-owner { width: 11%; min-width: 4.8em; }
+.ov-table .col-p-rate { width: 15%; min-width: 6.5em; }
+.ov-table .col-p-nums { width: 14%; min-width: 6.2em; }
+.ov-table .col-p-ops { width: 12%; min-width: 5.5em; }
+
+.ov-table .col-w-title { min-width: 11em; }
+.ov-table .col-w-kind { width: 12%; min-width: 5.4em; }
+.ov-table .col-w-proj { width: 18%; min-width: 7em; }
+.ov-table .col-w-who { width: 12%; min-width: 4.8em; }
+.ov-table .col-w-due { width: 14%; min-width: 6.6em; }
+.ov-table .col-w-st { width: 16%; min-width: 6.4em; }
+
+/* The centre column can be narrower than a tablet even on a wide display. */
+@container (max-width: 48em) {
+  .ov-table, .ov-table tbody { display: block; }
+  .ov-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .ov-table .click-tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 0.45em 0.8em;
+    padding: 0.85em;
+    border-bottom: 1px solid var(--border-2);
+  }
+  .ov-table .click-tr td {
+    padding: 0;
+    border: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .ov-table .click-tr td:nth-child(3) {
+    grid-column: 1 / -1;
+  }
+  .ov-table .click-tr td:nth-child(3):empty { display: none; }
+  .ov-table [data-label]::before {
+    content: attr(data-label);
+    margin-right: 0.5em;
+    color: var(--text-2);
+    font-size: var(--ov-fs-sub);
+  }
+  .ov-table .ov-table-links { gap: 1.2em; }
+  .ov-table .ov-row-link { padding-block: 0.3em; }
+}
+
+.ov-table-empty {
+  text-align: center;
+  padding: 1.8em 1em !important;
+  color: var(--text-3) !important;
+  font-size: var(--ov-fs-sub);
+}
+
+/* ==================== 容器与视口断点（覆盖 1366×768、1440×900、1920×1080、2560×1440 及 80%~125% 缩放） ==================== */
+@container (min-width: 600px) {
+  .ov-kpi-strip {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@container (min-width: 760px) {
   .screen-bd {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     grid-template-areas: "center center" "left right";
   }
 }
 
+/* 920px 容器宽度以上启用标准顶栏 6 指标卡 + 左中右三栏布局（兼容 1366×768 在 100% 与 125% 缩放下带侧栏展示） */
+@container (min-width: 920px) {
+  .ov-kpi-strip {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+
+  .ov-grid.screen-bd {
+    grid-template-columns: minmax(0, 1.02fr) minmax(0, 1.44fr) minmax(0, 1.08fr);
+    grid-template-areas: "left center right";
+  }
+}
+
+/* 九块总览共享剩余高度。小窗口或高缩放下保留页面滚动，不裁切表头或操作项。 */
+@media (min-height: 700px) {
+  @container (min-width: 920px) {
+    .screen:not(.is-report) {
+      height: calc(100dvh - var(--screen-shell-height, 56px));
+    }
+
+    .ov-main,
+    .ov-loading-wrap {
+      flex: 1 1 0%;
+      min-height: 455px;
+    }
+
+    .ov-grid.screen-bd {
+      flex: 1 1 0%;
+      grid-template-rows: minmax(0, 1fr);
+      min-height: 0;
+    }
+
+    .ov-grid .scol {
+      overflow-y: auto;
+      overflow-x: hidden;
+      overscroll-behavior: contain;
+    }
+
+    .ov-grid .ov-panel:not(.is-empty) {
+      flex: 1 1 0%;
+      min-height: 0;
+      overflow: auto;
+      scrollbar-width: thin;
+    }
+
+    .health-list, .rem-box {
+      flex: 1;
+      justify-content: space-evenly;
+    }
+
+    .ov-panel-grow:not(.is-empty) .u-list, .ov-drill-body {
+      flex: 1 1 0%;
+      max-height: none;
+    }
+  }
+}
+
+@media (min-height: 700px) and (max-height: 879px) {
+  @container (min-width: 920px) {
+    .screen:not(.is-report) {
+      --screen-gap: 9px;
+    }
+    .ov-main {
+      --ov-gap: 8px;
+      --ov-pad-y: 8px;
+    }
+    .screen-hd, .screen:not(.is-report) .hd-bar {
+      padding-block: 5px;
+    }
+    .ov-kpi-card {
+      padding-block: 6px;
+    }
+    .ov-head, .health-prop-bar {
+      margin-bottom: 4px;
+    }
+    .health-list {
+      gap: 1px;
+    }
+    .health-row, .rem-row {
+      padding-block: 2px;
+    }
+    .u-row {
+      padding-block: 2px;
+      min-height: 36px;
+    }
+  }
+}
+
 @container (max-width: 860px) {
-  .report-secondary-grid {
+  .report-secondary-grid,
+  .report-secondary-grid.has-plans-col {
     grid-template-columns: minmax(0, 1fr);
     gap: var(--sp-3);
   }
@@ -6518,64 +8837,23 @@ onBeforeUnmount(() => {
   }
 }
 
-@container (min-width: 1360px) {
-  .screen:not(.is-report) {
-    height: max(640px, calc(100dvh - var(--screen-shell-height, 56px)));
-  }
-
-  .screen.is-report {
-    height: auto;
-    min-height: calc(100dvh - var(--screen-shell-height, 56px));
-  }
-
-  .screen-bd {
-    flex: 1 1 0%;
-    grid-template-columns: minmax(0, 1fr) minmax(0, 2.4fr) minmax(0, 1fr);
-    grid-template-areas: "left center right";
-    grid-template-rows: minmax(0, 1fr);
-  }
-
-  /* 三栏固定视口高度下，给每一栏外层纵向滚动兜底，防止任意长内容把下方面板挤归零 */
-  .scol {
-    overflow-y: auto;
-    overflow-x: hidden;
-    overscroll-behavior: contain;
-  }
-
-  .dpanel-fill {
-    flex: 1 1 0%;
-    min-height: clamp(220px, 28dvh, 520px);
-  }
-
-  .dpanel-todos,
-  .dpanel-drill {
-    min-height: clamp(300px, 42dvh, 760px);
-  }
-
-  .scroll-area {
-    flex: 1 1 0%;
-    min-height: 0;
-    max-height: none;
-  }
-
-  .scol-c .dlist .row {
-    grid-template-columns: auto minmax(0, 1fr) minmax(0, 42%);
-  }
-
-  .scol-c .dlist .meta {
-    grid-column: 3;
-    grid-row: 1;
-    text-align: right;
+@container (max-width: 655px) {
+  .ms-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
-@container (max-width: 655px) {
-  .kpi6 {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-
-  .ms-grid {
-    grid-template-columns: minmax(0, 1fr);
+@media (prefers-reduced-motion: reduce) {
+  .ov-kpi-card,
+  .ov-kpi-card::after,
+  .u-row,
+  .u-row::after,
+  .u-bar i,
+  .health-row,
+  .rem-row,
+  .ov-link-btn {
+    transition: none !important;
+    transform: none !important;
   }
 }
 </style>

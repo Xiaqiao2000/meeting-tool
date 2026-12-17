@@ -139,9 +139,13 @@ def events(request, data, project_id, pk=None):
             version(current, data)
             incident.occurred_at = record.occurred_at
             incident.save(update_fields=["occurred_at"])
-            ProjectEvent.objects.filter(incident=incident, occurred_at__isnull=True).exclude(pk=pk).update(
-                occurred_at=record.occurred_at, version=F("version") + 1, updated_at=timezone.now()
-            )
+            linked = ProjectEvent.objects.filter(incident=incident, occurred_at__isnull=True).exclude(pk=pk)
+            linked_ids = list(linked.values_list("pk", flat=True))
+            if linked_ids:
+                from .work_history import capture_event_updates
+
+                linked.update(occurred_at=record.occurred_at, version=F("version") + 1, updated_at=timezone.now())
+                capture_event_updates(ProjectEvent.objects.filter(pk__in=linked_ids))
     if not pk:
         require(record.occurred_at, "请填写故障发生时间")
     record.title = text_field(data, "title", record.title, 100, True)

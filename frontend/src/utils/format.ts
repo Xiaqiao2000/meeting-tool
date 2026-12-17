@@ -206,51 +206,83 @@ export function meetingStatusTagClass(s: MeetingStatus | string | undefined): st
   }
 }
 
-export function syncStateMeta(todo: Pick<Todo, 'jira_key' | 'sync_state' | 'sync_error' | 'jira_gateway' | 'jira_status' | 'jira_assignee_name' | 'jira_assignee_account'>): {
-  cls: string
-  label: string
-  tip: string
-} {
-  const st = todo.sync_state || 'unlinked'
+export type JiraFields = Pick<Todo,
+  'jira_key' | 'jira_status' | 'jira_gateway' | 'jira_assignee_name' | 'jira_assignee_account' |
+  'sync_state' | 'sync_error'
+>
+
+// 旧会议快照可能没有 Jira 字段。只取这些字段，不覆盖本地任务进度和操作权限。
+export function jiraFields(item: { id: number } & Partial<JiraFields>): JiraFields {
+  return {
+    jira_key: item.jira_key ?? null,
+    jira_status: item.jira_status ?? '',
+    jira_gateway: item.jira_gateway,
+    jira_assignee_name: item.jira_assignee_name,
+    jira_assignee_account: item.jira_assignee_account,
+    sync_state: item.sync_state || 'unlinked',
+    sync_error: item.sync_error ?? ''
+  }
+}
+
+// 日期查询命中的同类任务可能有较新的 Jira 回写。保留详情的本地字段和未命中行。
+export function mergeJiraFields<T extends { id: number } & JiraFields>(tasks: T[], hits: ({ id: number } & JiraFields)[]): T[] {
+  const byId = new Map(hits.map(hit => [hit.id, hit]))
+  return tasks.map(task => {
+    const hit = byId.get(task.id)
+    return hit ? { ...task, ...jiraFields(hit) } : task
+  })
+}
+
+export function jiraReadFailed(item: JiraFields): boolean {
+  return Boolean(item.jira_key && item.sync_state === 'synced' && item.sync_error?.trim())
+}
+
+export function jiraStatusText(item: JiraFields): string {
+  if (item.jira_status?.trim()) return item.jira_status
+  return item.jira_key ? '待回查' : '—'
+}
+
+// Match whole workflow labels only. Custom states keep their original text.
+export function jiraStatusClass(status?: string | null): string {
+  const label = status?.trim().toLowerCase() || ''
+  if (['待办', '待处理', '待开始', '待确认', '待验收', '待审核', '待验证', '待复核', '待测试', '待分配', '未开始', '新建', 'open', 'to do', 'todo', 'pending'].includes(label)) return 'tag-warning'
+  if (['进行中', '处理中', '实施中', '开发中', '测试中', '已重开', '重新打开', 'in progress', 'reopened'].includes(label)) return 'tag-processing'
+  if (['完成', '已完成', '已解决', '已关闭', '已办结', '已验收', 'done', 'resolved', 'closed'].includes(label)) return 'tag-success'
+  if (['阻塞', '已阻塞', '失败', '异常', '已驳回', '已拒绝', 'blocked', 'failed', 'rejected'].includes(label)) return 'tag-error'
+  return 'tag-default'
+}
+
+export function jiraAssigneeText(item: JiraFields): string {
+  const name = item.jira_assignee_name?.trim()
+  const account = item.jira_assignee_account?.trim()
+  if (name && account && name !== account) return `${name}（${account}）`
+  return name || account || ''
+}
+
+// 同步结果独立于 Jira 工作流状态，不能用“已关联”推断远端已完成。
+export function syncStateMeta(todo: JiraFields) {
+  const st = todo.sync_state
+  if (jiraReadFailed(todo)) {
+    return { cls: 'tag-warning', label: '查单失败', tip: todo.sync_error }
+  }
   if (st === 'failed') {
     return {
       cls: 'tag-error',
-      label: todo.jira_key ? `${todo.jira_key} · 同步失败` : '转Jira失败',
+      label: todo.jira_key ? '同步失败' : '建单失败',
       tip: todo.sync_error || 'Jira 同步失败'
     }
   }
   if (st === 'queued' || st === 'running' || st === 'pending') {
-    return {
-      cls: 'tag-processing',
-      label: todo.jira_key ? `${todo.jira_key} · 同步中` : '同步中…',
-      tip: '正在与 Jira 同步'
-    }
+    return { cls: 'tag-processing', label: '同步中…', tip: '正在与 Jira 同步' }
   }
   if (st === 'uncertain') {
     return {
       cls: 'tag-warning',
-      label: '状态待确认',
-      tip:
-        todo.sync_error ||
-        (todo.jira_gateway
-          ? 'Jira 同步结果待确认，请勿重复提交，先按请求编号核对日志'
-          : 'Jira 请求超时或状态不确定，可重试核对')
+      label: '同步待确认',
+      tip: todo.sync_error || (todo.jira_gateway
+        ? 'Jira 同步结果待确认，请勿重复提交，先按请求编号核对日志'
+        : 'Jira 请求超时或状态不确定，可重试核对')
     }
   }
-  if (todo.jira_key) {
-    return {
-      cls: 'tag-success',
-      label: todo.jira_gateway && todo.jira_status ? `${todo.jira_key} · ${todo.jira_status}` : todo.jira_key,
-      tip: todo.jira_gateway
-        ? (todo.jira_status
-          ? `Jira 经办人：${todo.jira_assignee_name || '未分配'}${todo.jira_assignee_account ? '（' + todo.jira_assignee_account + '）' : ''}`
-          : '已建单，等待读取 Jira 状态')
-        : '已关联 Jira'
-    }
-  }
-  return {
-    cls: 'tag-default',
-    label: '未转',
-    tip: ''
-  }
+  return { cls: 'tag-default', label: todo.jira_key ? '' : '未转', tip: '' }
 }

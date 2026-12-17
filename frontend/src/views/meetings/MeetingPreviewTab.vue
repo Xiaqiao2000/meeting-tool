@@ -1,9 +1,17 @@
 <script setup lang="ts">
+import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import { computed, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import AppDrawer from '@/components/AppDrawer.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
-import type { Meeting, MeetingProject, MeetingReviewItem, Project } from '@/api/types'
+import type {
+  Meeting,
+  MeetingConclusionTask,
+  MeetingProject,
+  MeetingReviewItem,
+  Project,
+  WorkItemKind
+} from '@/api/types'
 import { useClientPagination } from '@/composables/useClientPagination'
 import { useAppStore } from '@/stores/app'
 import { buildMeetingPath, buildProjectDetailLocation, parsePositiveIntQuery, restoredPageSize } from '@/router/navigation'
@@ -38,6 +46,14 @@ const canEditAgenda = computed(
 
 function canEditProjectReport(p: MeetingProject): boolean {
   return store.canEditMeetingReport(props.meeting, p)
+}
+
+function hasProjectReportContent(p: MeetingProject): boolean {
+  const r = p.report
+  if (!r) return false
+  return Boolean(
+    r.progress?.trim() || r.risk?.trim() || r.plans?.trim() || r.conclusion?.trim()
+  )
 }
 
 const projects = computed<MeetingProject[]>(() => props.meeting.projects || [])
@@ -96,6 +112,112 @@ const reviewFilter = ref<'all' | 'done' | 'open' | 'overdue'>(
 
 const hasPreviousMeeting = computed(() => Boolean(props.meeting.review?.meeting_id))
 const reviewItems = computed<MeetingReviewItem[]>(() => props.meeting.review?.items || [])
+const conclusionTasks = computed<MeetingConclusionTask[]>(
+  () => props.meeting.review?.conclusion_tasks || []
+)
+const conclusionReviewFilter = ref<'all' | 'open' | 'overdue' | 'done'>('all')
+const conclusionReviewExpanded = ref(true)
+
+function isConclusionTaskDone(task: MeetingConclusionTask): boolean {
+  return task.status === 'done' || Boolean(task.done)
+}
+
+function isConclusionTaskOverdue(task: MeetingConclusionTask): boolean {
+  return !isConclusionTaskDone(task) && task.status !== 'deleted' && Boolean(task.overdue)
+}
+
+const conclusionReviewSummary = computed(() => {
+  const list = conclusionTasks.value
+  let done = 0
+  let open = 0
+  let overdue = 0
+  for (const t of list) {
+    if (isConclusionTaskDone(t)) {
+      done++
+    } else {
+      open++
+      if (isConclusionTaskOverdue(t)) overdue++
+    }
+  }
+  return { total: list.length, done, open, overdue }
+})
+
+const filteredConclusionTasks = computed(() => {
+  const list = conclusionTasks.value
+  if (conclusionReviewFilter.value === 'done') return list.filter(isConclusionTaskDone)
+  if (conclusionReviewFilter.value === 'open') return list.filter((t) => !isConclusionTaskDone(t))
+  if (conclusionReviewFilter.value === 'overdue') return list.filter(isConclusionTaskOverdue)
+  return list
+})
+
+const conclusionPager = useClientPagination(filteredConclusionTasks, 8)
+
+watch(conclusionReviewFilter, () => {
+  conclusionPager.resetPage()
+})
+
+function conclusionKindLabel(kind: WorkItemKind | string | undefined): string {
+  if (kind === 'short_remediation') return '短期整改'
+  if (kind === 'long_remediation') return '长期整改'
+  return '普通待办'
+}
+
+function conclusionKindTagClass(kind: WorkItemKind | string | undefined): string {
+  if (kind === 'short_remediation') return 'tag-warning'
+  if (kind === 'long_remediation') return 'tag-processing'
+  return 'tag-default'
+}
+
+function conclusionStatusBadge(task: MeetingConclusionTask): { cls: string; label: string } {
+  if (isConclusionTaskDone(task)) return { cls: 'tag-success', label: '已完成' }
+  if (task.status === 'deleted') return { cls: 'tag-default', label: '已删除' }
+  if (task.overdue) return { cls: 'tag-error', label: '已逾期' }
+  if (task.status === 'doing') return { cls: 'tag-processing', label: '进行中' }
+  return { cls: 'tag-default', label: '未开始' }
+}
+
+function formatConclusionExecution(task: MeetingConclusionTask): string {
+  if (task.execution_summary) return task.execution_summary
+  if (task.status === 'deleted') return '已删除'
+  if (isConclusionTaskDone(task)) return '已完成'
+
+  let base = ''
+  if (task.overdue) {
+    const ov =
+      typeof task.overdue_days === 'number'
+        ? Math.abs(task.overdue_days)
+        : typeof task.remaining_days === 'number'
+          ? Math.abs(task.remaining_days)
+          : null
+    base = ov !== null && ov > 0 ? `逾期 ${ov} 天` : '已逾期'
+  } else if (typeof task.remaining_days === 'number') {
+    if (task.remaining_days === 0) base = '今日到期'
+    else if (task.remaining_days > 0) base = `剩余 ${task.remaining_days} 天`
+    else base = `逾期 ${Math.abs(task.remaining_days)} 天`
+  } else if (typeof task.days_left === 'number') {
+    if (task.days_left === 0) base = '今日到期'
+    else if (task.days_left > 0) base = `剩余 ${task.days_left} 天`
+    else base = `逾期 ${Math.abs(task.days_left)} 天`
+  } else if (task.end_date || task.due_date) {
+    base = `截止 ${shortDate(task.end_date || task.due_date)}`
+  } else {
+    base = task.status === 'doing' ? '进行中' : '待跟进'
+  }
+
+  if (task.block_reason) return `${base} · 阻塞：${task.block_reason}`
+  return base
+}
+
+function conclusionTaskLocationFor(task: MeetingConclusionTask) {
+  const baseLoc = projectDetailLocationFor(task.project_id)
+  if (task.item_kind !== 'todo' && task.event_id) {
+    return {
+      ...baseLoc,
+      query: { ...baseLoc.query, tab: 'events', event: String(task.event_id) }
+    }
+  }
+  return baseLoc
+}
 
 const reviewSummary = computed(() => {
   const items = reviewItems.value
@@ -286,6 +408,8 @@ watch(
     unpulledSearch.value = ''
     unpulledPager.resetPage()
     reviewPager.resetPage()
+    conclusionReviewFilter.value = 'all'
+    conclusionPager.resetPage()
   }
 )
 </script>
@@ -337,6 +461,147 @@ watch(
       </div>
     </div>
 
+    <!-- 上次会议结论执行跟踪表 -->
+    <div v-if="conclusionTasks.length > 0" class="panel mb-4" style="padding: 0; overflow: hidden">
+      <div
+        class="agenda-hd conclusion-review-hd"
+        @click="conclusionReviewExpanded = !conclusionReviewExpanded"
+      >
+        <div class="flex items-center gap-2" style="flex-wrap: wrap">
+          <span class="t-sm t-3">{{ conclusionReviewExpanded ? '▾' : '▸' }}</span>
+          <h3 class="t-h3">上次会议结论跟踪（{{ conclusionReviewSummary.total }}）</h3>
+          <span class="tag tag-success">已完成 {{ conclusionReviewSummary.done }}</span>
+          <span v-if="conclusionReviewSummary.overdue > 0" class="tag tag-error">
+            逾期 {{ conclusionReviewSummary.overdue }}
+          </span>
+        </div>
+        <div v-if="conclusionReviewExpanded" class="chip-group" @click.stop>
+          <button
+            type="button"
+            class="chip"
+            :class="{ active: conclusionReviewFilter === 'all' }"
+            @click="conclusionReviewFilter = 'all'"
+          >
+            <span>全部</span>
+            <span class="cnt">{{ conclusionReviewSummary.total }}</span>
+          </button>
+          <button
+            type="button"
+            class="chip"
+            :class="{ active: conclusionReviewFilter === 'open' }"
+            @click="conclusionReviewFilter = 'open'"
+          >
+            <span>未完成</span>
+            <span class="cnt">{{ conclusionReviewSummary.open }}</span>
+          </button>
+          <button
+            type="button"
+            class="chip"
+            :class="{ active: conclusionReviewFilter === 'overdue' }"
+            @click="conclusionReviewFilter = 'overdue'"
+          >
+            <span>已逾期</span>
+            <span class="cnt">{{ conclusionReviewSummary.overdue }}</span>
+          </button>
+          <button
+            type="button"
+            class="chip"
+            :class="{ active: conclusionReviewFilter === 'done' }"
+            @click="conclusionReviewFilter = 'done'"
+          >
+            <span>已完成</span>
+            <span class="cnt">{{ conclusionReviewSummary.done }}</span>
+          </button>
+        </div>
+      </div>
+
+      <div v-show="conclusionReviewExpanded">
+        <div
+          v-if="filteredConclusionTasks.length === 0"
+          class="t-sm t-3"
+          style="padding: var(--sp-4) var(--sp-5)"
+        >
+          当前筛选条件下暂无关联结论任务
+        </div>
+        <template v-else>
+          <div class="table-wrap">
+            <table class="table">
+              <thead>
+                <tr>
+                  <th>上次会议要求</th>
+                  <th style="width: 7em">跟进人</th>
+                  <th style="width: 6.5em">当前状态</th>
+                  <th style="width: 11em">执行情况</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr
+                  v-for="task in conclusionPager.items.value"
+                  :key="`${task.item_kind}-${task.todo_id ?? task.id}`"
+                >
+                  <td>
+                    <div class="flex items-center gap-1" style="flex-wrap: wrap">
+                      <RouterLink
+                        :to="conclusionTaskLocationFor(task)"
+                        class="t-xs"
+                        style="font-weight: 600"
+                      >
+                        [{{ task.project_name || projectNameById(task.project_id) }}]
+                      </RouterLink>
+                      <span
+                        class="tag conclusion-mini-tag"
+                        :class="conclusionKindTagClass(task.item_kind)"
+                      >
+                        {{ conclusionKindLabel(task.item_kind) }}
+                      </span>
+                      <span class="t-1" style="font-weight: 500">{{ task.title }}</span>
+                      <span
+                        v-if="task.jira_key"
+                        class="tag tag-default conclusion-mini-tag t-num"
+                      >
+                        {{ task.jira_key }}
+                      </span>
+                    </div>
+                    <div
+                      v-if="task.conclusion && task.conclusion.trim() !== task.title.trim()"
+                      class="t-xs t-3 mt-1"
+                    >
+                      上次结论：{{ task.conclusion }}
+                    </div>
+                  </td>
+                  <td class="t-sm t-2">
+                    {{ task.assignee_name || store.personName(task.assignee) }}
+                  </td>
+                  <td>
+                    <span class="tag" :class="conclusionStatusBadge(task).cls">
+                      {{ conclusionStatusBadge(task).label }}
+                    </span>
+                  </td>
+                  <td
+                    class="t-sm t-num"
+                    :class="{ 't-error': isConclusionTaskOverdue(task) }"
+                    :style="{ fontWeight: isConclusionTaskOverdue(task) ? 600 : 400 }"
+                  >
+                    {{ formatConclusionExecution(task) }}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div class="panel-pg-footer">
+            <CompactPagination
+              v-model:page="conclusionPager.page.value"
+              v-model:page-size="conclusionPager.pageSize.value"
+              :total="conclusionPager.total.value"
+              :page-sizes="[8, 15, 30]"
+              unit="条"
+              compact
+            />
+          </div>
+        </template>
+      </div>
+    </div>
+
     <!-- 本场议程表 -->
     <div class="panel" style="padding: 0; overflow: hidden">
       <div class="agenda-hd">
@@ -358,11 +623,11 @@ watch(
 
       <template v-else>
         <div class="table-wrap">
-          <table class="table agenda-table">
+          <ResponsiveTable :stack-below="815" class="agenda-table">
             <thead>
               <tr>
                 <th class="col-seq">#</th>
-                <th class="col-proj">项目名称</th>
+                <th data-full class="col-proj">项目名称</th>
                 <th class="col-reporter">汇报人</th>
                 <th class="col-num">待办</th>
                 <th class="col-num">逾期</th>
@@ -397,6 +662,40 @@ watch(
                     <RouterLink :to="projectDetailLocationFor(p.id)" class="t-xs">
                       项目详情
                     </RouterLink>
+                  </div>
+                  <div v-if="hasProjectReportContent(p)" class="agenda-report-preview mt-1">
+                    <div
+                      v-if="p.report?.progress?.trim()"
+                      class="agenda-report-line t-xs t-2"
+                      :title="p.report.progress"
+                    >
+                      <span class="agenda-report-lbl">进展：</span>
+                      <span>{{ p.report.progress }}</span>
+                    </div>
+                    <div
+                      v-if="p.report?.risk?.trim()"
+                      class="agenda-report-line t-xs t-error"
+                      :title="p.report.risk"
+                    >
+                      <span class="agenda-report-lbl">风险与问题：</span>
+                      <span>{{ p.report.risk }}</span>
+                    </div>
+                    <div
+                      v-if="p.report?.plans?.trim()"
+                      class="agenda-report-line t-xs t-2"
+                      :title="p.report.plans"
+                    >
+                      <span class="agenda-report-lbl">后续计划：</span>
+                      <span>{{ p.report.plans }}</span>
+                    </div>
+                    <div
+                      v-if="p.report?.conclusion?.trim()"
+                      class="agenda-report-line is-conclusion t-xs t-1"
+                      :title="p.report.conclusion"
+                    >
+                      <span class="agenda-report-lbl">会议结论：</span>
+                      <span>{{ p.report.conclusion }}</span>
+                    </div>
                   </div>
                 </td>
                 <td class="t-2">{{ store.personName(p.reporter) }}</td>
@@ -480,7 +779,7 @@ watch(
                 </td>
               </tr>
             </tbody>
-          </table>
+          </ResponsiveTable>
         </div>
 
         <div class="panel-pg-footer">
@@ -750,6 +1049,18 @@ watch(
 .agenda-table .col-seq {
   width: 2.8em;
 }
+.agenda-table.record-rows .col-seq {
+  position: absolute;
+  inset: var(--sp-3) var(--sp-4) auto auto;
+}
+.agenda-table.record-rows td.col-seq[data-field]::before {
+  display: inline;
+  margin-right: 2px;
+}
+.agenda-table.record-rows .agenda-op-group {
+  justify-content: flex-start;
+  flex-wrap: wrap;
+}
 
 .agenda-table .col-proj {
   min-width: 12em;
@@ -799,6 +1110,34 @@ watch(
 .proj-link:hover {
   color: var(--primary);
   text-decoration: underline;
+}
+
+.agenda-report-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-top: 6px;
+  padding: 5px 8px;
+  border-left: 2px solid var(--primary-border);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: var(--bg-page);
+}
+
+.agenda-report-line {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+  line-height: 1.45;
+}
+
+.agenda-report-lbl {
+  font-weight: 600;
+}
+
+.agenda-report-line.is-conclusion {
+  font-weight: 500;
 }
 
 .agenda-op-group {
@@ -871,5 +1210,17 @@ watch(
 .panel-pg-footer {
   padding: 0 var(--sp-5) var(--sp-2);
   border-top: 1px solid var(--border-2);
+}
+
+.conclusion-review-hd {
+  cursor: pointer;
+}
+
+.conclusion-mini-tag {
+  font-size: calc(var(--fs-xs) * 0.92);
+  min-height: var(--ctl-xs);
+  height: auto;
+  padding: 0.1em 5px;
+  line-height: 1.25;
 }
 </style>

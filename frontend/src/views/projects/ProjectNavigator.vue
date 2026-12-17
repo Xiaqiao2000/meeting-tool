@@ -42,6 +42,7 @@ const emit = defineEmits<{
 const store = useAppStore()
 const id = useId()
 const root = ref<HTMLElement | null>(null)
+const popover = ref<HTMLElement | null>(null)
 const trigger = ref<HTMLButtonElement | null>(null)
 const search = ref<HTMLInputElement | null>(null)
 const list = ref<HTMLElement | null>(null)
@@ -104,12 +105,19 @@ watch(navPagination.page, () => {
   })
 })
 
+function revealPopover() {
+  popover.value?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+}
+
 function show() {
   mode.value = 'groups'
   term.value = ''
   syncSelectionPage('groups')
   open.value = true
-  nextTick(() => search.value?.focus())
+  nextTick(() => {
+    search.value?.focus({ preventScroll: true })
+    revealPopover()
+  })
 }
 
 function close(restoreFocus = true) {
@@ -180,6 +188,11 @@ function onOutside(event: PointerEvent | FocusEvent) {
 
 onMounted(() => document.addEventListener('pointerdown', onOutside))
 onBeforeUnmount(() => document.removeEventListener('pointerdown', onOutside))
+watch(open, (visible, _, onCleanup) => {
+  if (!visible) return
+  window.addEventListener('resize', revealPopover)
+  onCleanup(() => window.removeEventListener('resize', revealPopover))
+})
 </script>
 
 <template>
@@ -206,6 +219,7 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onOutside))
     <div
       v-if="open"
       :id="`${id}-dialog`"
+      ref="popover"
       class="nav-popover"
       role="dialog"
       aria-label="项目导航"
@@ -310,6 +324,9 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onOutside))
   top: calc(100% + 6px);
   left: 0;
   width: min(clamp(430px, 28em, 560px), 100%);
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 12px;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);

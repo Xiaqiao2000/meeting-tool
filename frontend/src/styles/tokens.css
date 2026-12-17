@@ -27,6 +27,7 @@
   --text-4:#c9cdd4;   /* 不可用文本 */
   --border:#e5e6eb;   /* 主边框 */
   --border-2:#f2f3f5; /* 分割线 */
+  --fill-muted:var(--border-2); /* 禁用控件、灰色标签等底色，与分割线分开 */
   --bg-page:#f7f8fa;  /* 页面底色 */
   --bg-card:#ffffff;  /* 卡片底色 */
   --bg-hover:#f7f8fa; /* 悬停底色 */
@@ -109,6 +110,20 @@
   /* ===== 字体 ===== */
   --font-sans:-apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei","Helvetica Neue",Arial,sans-serif;
   --font-num:"SF Mono",Menlo,Consolas,"PingFang SC",monospace;
+}
+
+/* 普通业务界面及移到 body 的列表。投屏和打印沿用原来的配色。 */
+@media screen {
+  .layout:not(.screen-layout),
+  body > .drawer:not(.assistant-drawer),
+  body > :is(.followers-popover, .archive-followers-popover, .health-popover) {
+    --border:#cbd6e3;
+    --border-2:#d6dfea;
+    --table-head-bg:#edf3f9;
+    --table-head-line:#bdcddd;
+    --table-band:#f9fbfe;
+    --table-hover:#f0f6fd;
+  }
 }
 
 @media (min-width: 1920px){

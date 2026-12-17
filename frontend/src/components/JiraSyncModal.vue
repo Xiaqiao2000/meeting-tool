@@ -1,14 +1,17 @@
 <script setup lang="ts">
+import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import ConfirmedDateTime from '@/components/ConfirmedDateTime.vue'
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue'
 import AppModal from './AppModal.vue'
+import AiWritingPanel from './AiWritingPanel.vue'
 import JiraSystemPicker from './JiraSystemPicker.vue'
 import CompactPagination from './CompactPagination.vue'
 import { api, ApiError } from '@/api/client'
-import type { EventRemediationTask, JiraCreateOptions, JiraSubmitResultItem, JiraTodo, Meeting } from '@/api/types'
+import type { EventRemediationTask, JiraCreateOptions, JiraSubmitResultItem, JiraTodo, Meeting, WritingGenerateResponse } from '@/api/types'
 import { useClientPagination } from '@/composables/useClientPagination'
 import { useAppStore } from '@/stores/app'
-import { priorityLabel, priorityTagClass, shortDate, syncStateMeta } from '@/utils/format'
+import JiraStatus from '@/components/JiraStatus.vue'
+import { jiraAssigneeText, jiraReadFailed, jiraStatusText, priorityLabel, priorityTagClass, shortDate, syncStateMeta } from '@/utils/format'
 import { isTodoJiraUnlinked } from '@/utils/jiraActions'
 
 type RowField =
@@ -28,6 +31,7 @@ const rangeError = '截止日期不能早于开始日期'
 const props = defineProps<{
   open: boolean
   todos: JiraTodo[]
+  openOnly?: boolean
   meeting?: Meeting | null
   remediation?: { projectId: number; eventId: number; taskId: number; version: number; canRetry: boolean }
 }>()
@@ -89,6 +93,8 @@ const optionsError = ref('')
 const batchCategory = ref('')
 const batchCategoryId = useId()
 const confirmHintId = useId()
+const aiPickerId = useId()
+const focusedTodoId = ref<number | null>(null)
 const tableShellRef = ref<HTMLElement | null>(null)
 let session = 0
 
@@ -275,6 +281,143 @@ const displayRows = computed(() => {
 
 const rowsPagination = useClientPagination(displayRows, 10)
 
+const isRemediationMode = computed(() =>
+  Boolean(props.remediation && props.remediation.eventId > 0)
+)
+
+const availableDraftTodos = computed(() =>
+  displayRows.value.map((r) => r.todo).filter((t) => !deletedIds.value.has(t.id))
+)
+
+const effectiveFocusedTodo = computed<JiraTodo | null>(() => {
+  const pool = availableDraftTodos.value.length
+    ? availableDraftTodos.value
+    : displayRows.value.map((r) => r.todo)
+  if (!pool.length) return null
+  if (focusedTodoId.value !== null) {
+    const found = pool.find((t) => t.id === focusedTodoId.value)
+    if (found) return found
+  }
+  return pool[0] ?? null
+})
+
+watch(effectiveFocusedTodo, (cur) => {
+  if (cur && focusedTodoId.value !== cur.id) {
+    focusedTodoId.value = cur.id
+  }
+})
+
+const aiProjectId = computed<number | null>(() => {
+  if (isRemediationMode.value && props.remediation) {
+    return props.remediation.projectId > 0 ? props.remediation.projectId : null
+  }
+  const pid = effectiveFocusedTodo.value?.project_id
+  return pid && pid > 0 ? pid : null
+})
+
+const aiEventId = computed<number | null>(() => {
+  if (isRemediationMode.value && props.remediation && props.remediation.eventId > 0) {
+    return props.remediation.eventId
+  }
+  return null
+})
+
+const aiTaskId = computed<number | null>(() => {
+  if (isRemediationMode.value && props.remediation) {
+    const tid = effectiveFocusedTodo.value?.id || props.remediation.taskId
+    return tid && tid > 0 ? tid : null
+  }
+  return null
+})
+
+const aiTodoId = computed<number | null>(() => {
+  if (isRemediationMode.value) return null
+  const tid = effectiveFocusedTodo.value?.id
+  return tid && tid > 0 ? tid : null
+})
+
+const aiContextReady = computed<boolean>(() => {
+  if (isRemediationMode.value) {
+    return Boolean(
+      aiProjectId.value &&
+        aiEventId.value &&
+        aiTaskId.value &&
+        (!effectiveFocusedTodo.value || !deletedIds.value.has(effectiveFocusedTodo.value.id))
+    )
+  }
+  return Boolean(
+    aiProjectId.value &&
+      aiTodoId.value &&
+      effectiveFocusedTodo.value &&
+      !deletedIds.value.has(effectiveFocusedTodo.value.id)
+  )
+})
+
+const aiDisabledReason = computed<string>(() => {
+  if (!displayRows.value.length) return '当前未选择待办条目'
+  if (effectiveFocusedTodo.value && deletedIds.value.has(effectiveFocusedTodo.value.id)) {
+    return '该条目已被删除，无法生成工单描述'
+  }
+  return ''
+})
+
+const descriptionDrafts = ref<Record<number, string>>({})
+const descBoxOpen = ref(false)
+
+const focusedDescription = computed<string>({
+  get() {
+    const cur = effectiveFocusedTodo.value
+    if (!cur) return ''
+    if (cur.id in descriptionDrafts.value) return descriptionDrafts.value[cur.id]
+    return cur.description || ''
+  },
+  set(val: string) {
+    const cur = effectiveFocusedTodo.value
+    if (!cur) return
+    descriptionDrafts.value = { ...descriptionDrafts.value, [cur.id]: val }
+  }
+})
+
+function descriptionOverride(todo: JiraTodo) {
+  const text = descriptionDrafts.value[todo.id]?.trim()
+  return text && text !== (todo.description || '').trim() ? text : undefined
+}
+
+const focusedDescriptionModified = computed(() =>
+  Boolean(effectiveFocusedTodo.value && descriptionOverride(effectiveFocusedTodo.value))
+)
+
+// 将回填绑定到打开批次及目标行，避免切换后旧生成结果写进同号任务。
+const onApplyJiraDescription = computed(() => {
+  const opened = session
+  const id = effectiveFocusedTodo.value?.id
+  return (doc: WritingGenerateResponse, done: () => void) => {
+    if (!props.open || session !== opened || id !== effectiveFocusedTodo.value?.id) return
+    applyJiraDescription(doc, done)
+  }
+})
+
+function applyJiraDescription(doc: WritingGenerateResponse, done: () => void) {
+  const cur = effectiveFocusedTodo.value
+  if (!cur) return
+  const parts = (doc.sections || [])
+    .filter((s) => !['', '—', '暂无可核实记录。', '暂无可核实记录'].includes((s.text || '').trim()))
+    .map((s) => `【${s.label}】\n${s.text.trim()}`)
+  const text = parts.join('\n\n').trim()
+  if (!text) {
+    store.toast('当前生成结果为空，未覆盖工单描述', 'info')
+    return
+  }
+  if (text.length > 10000) {
+    store.toast('工单描述超过 10,000 字，请精简后再填入', 'error')
+    return
+  }
+  descriptionDrafts.value = { ...descriptionDrafts.value, [cur.id]: text }
+  descBoxOpen.value = true
+  done()
+  store.toast('已填入工单描述，提交前请核对', 'success')
+}
+
 const hasLinkedIssues = computed(() => displayRows.value.some(({ todo }) => Boolean(todo.jira_key)))
 const hasEditableMissingStartDate = computed(() =>
   displayRows.value.some(({ todo }) => needsStartDate(todo))
@@ -361,8 +504,15 @@ const confirmButtonText = computed(() => {
     : `确认批量转 Jira（${unsubmittedIds.value.length}）`
 })
 
+const selectionChanged = computed(() => {
+  if (!props.openOnly) return false
+  const valid = new Set(props.todos.map(t => t.id))
+  return unsubmittedIds.value.some(id => !valid.has(id))
+})
+
 const confirmDisabledReason = computed(() => {
   if (submitting.value) return '正在提交本次请求，请稍候。'
+  if (selectionChanged.value) return '部分待办已完成或不可选，请重新勾选。'
   if (loadingOptions.value) return '正在读取建单选项，加载完成后即可继续。'
   if (optionsError.value) return `${optionsError.value}，请重新加载。`
   if (gatewayBatch.value && !createUrlConfigured.value) {
@@ -592,6 +742,8 @@ watch(
   () => props.open,
   (val, prev) => {
     session++
+    descriptionDrafts.value = {}
+    descBoxOpen.value = false
     if (val && !prev) {
       stopPolling()
       submitting.value = false
@@ -613,6 +765,7 @@ watch(
 
       const snapshot = props.todos.map((t) => ({ ...t }))
       frozenBatch.value = snapshot
+      focusedTodoId.value = snapshot[0]?.id ?? null
       const meeting = props.meeting
       const delegatedIds = meeting ? snapshot.filter(todo => {
         if (!store.isLiveHostOfMeeting(meeting, todo.project_id)) return false
@@ -649,6 +802,7 @@ watch(
       }
     } else if (!val) {
       batchCategory.value = ''
+      focusedTodoId.value = null
       delegated.value = null
       frozenBatch.value = []
       rowsPagination.resetPage()
@@ -760,6 +914,8 @@ function validateGatewayRows(ids: number[]): {
       for (const field of dateFields) {
         if (!todo[field]) opt[field] = row[field]
       }
+      const description = descriptionOverride(todo)
+      if (description) opt.description = description
       options[todo.id] = opt
     }
   }
@@ -791,7 +947,7 @@ async function focusField(todoId: number, field: RowField) {
 }
 
 async function runSubmit(isRetry = false, specificIds?: number[]) {
-  if (submitting.value || authorizationExpired.value) return
+  if (submitting.value || authorizationExpired.value || (!isRetry && selectionChanged.value)) return
 
   let ids =
     specificIds && specificIds.length
@@ -825,6 +981,16 @@ async function runSubmit(isRetry = false, specificIds?: number[]) {
     }
     if (Object.keys(check.options).length > 0) {
       options = check.options
+    } else if (!gatewayBatch.value) {
+      const descOpts: Record<number, JiraCreateOptions> = {}
+      for (const id of ids) {
+        if (id in descriptionDrafts.value) {
+          const row = displayRows.value.find((r) => r.todo.id === id)
+          const description = row && descriptionOverride(row.todo)
+          if (description) descOpts[id] = { description } as JiraCreateOptions
+        }
+      }
+      if (Object.keys(descOpts).length > 0) options = descOpts
     }
   }
 
@@ -841,7 +1007,7 @@ async function runSubmit(isRetry = false, specificIds?: number[]) {
     const list = context
       ? [await api.submitRemediationJira(context.projectId, context.eventId, context.taskId,
           remediationVersion, isRetry, options?.[context.taskId], meetingId)]
-      : isRetry ? await api.retryJira(ids) : await api.submitJira(ids, options, meetingId)
+      : isRetry ? await api.retryJira(ids) : await api.submitJira(ids, options, meetingId, props.openOnly)
     if (opened !== session) return
     submittedOnce.value = true
     const next = { ...results.value }
@@ -865,22 +1031,8 @@ async function runSubmit(isRetry = false, specificIds?: number[]) {
   }
 }
 
-function formatQueriedJiraAssignee(todo: JiraTodo): string {
-  const name = (todo.jira_assignee_name || '').trim()
-  const account = (todo.jira_assignee_account || '').trim()
-  if (name && account) return name === account ? name : `${name}（${account}）`
-  return name || account || '未分配'
-}
-
 function formatResultAssignee(todo: JiraTodo): string {
-  if (todo.jira_gateway && todo.jira_status) {
-    return formatQueriedJiraAssignee(todo)
-  }
-  const name = (todo.jira_assignee_name || '').trim()
-  const account = (todo.jira_assignee_account || '').trim()
-  if (name || account) {
-    return name && account && name !== account ? `${name}（${account}）` : name || account
-  }
+  if (todo.jira_key) return jiraAssigneeText(todo) || '—'
   return store.personName(draft.value[todo.id]?.assignee || todo.assignee)
 }
 
@@ -893,6 +1045,10 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
       isError: true
     }
   }
+  if (jiraReadFailed(todo)) {
+    const meta = syncStateMeta(todo)
+    return { cls: meta.cls, text: meta.label, detail: meta.tip, isError: true }
+  }
   if (todo.sync_state === 'uncertain') {
     return {
       cls: 'tag-warning',
@@ -900,7 +1056,7 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
       detail:
         todo.sync_error ||
         (todo.jira_gateway
-          ? '生产 Jira 建单结果待核实，请勿重复提交，请按请求编号核对日志'
+          ? '建单结果待确认，请按请求编号核对日志，勿重复提交'
           : delegated.value?.ids.includes(todo.id)
             ? '请由有日常权限的人员核对建单结果'
             : 'Jira 响应超时或结果不确定，请点击重试核对'),
@@ -928,7 +1084,7 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
     (todo.sync_state === 'synced' || res?.state === 'linked' || !isTodoInFlight(todo, res))
   ) {
     return {
-      cls: 'tag-success',
+      cls: 'tag-default',
       text: '已关联',
       detail: '',
       isError: false
@@ -962,13 +1118,13 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
   >
     <div v-if="!confirmDisabledReason || polling" class="flex items-center justify-between mb-3" style="gap: 12px; flex-wrap: wrap">
       <p v-if="delegated" class="t-sm t-2" style="margin: 0">
-        主持人仅可在本场会议进行中代建 Jira。建单失败后，请由有日常权限的人员重试。
+        主持人仅能在会中代建。失败后由有日常建单权限的人员重试。
       </p>
       <p v-else-if="isSingle" class="t-sm t-2" style="margin: 0">
-        提交后自动刷新状态，失败可直接重试。
+        结果自动刷新。查单失败请勿重复建单。
       </p>
       <p v-else class="t-sm t-2" style="margin: 0">
-        共 <b class="t-num">{{ batchCount }}</b> 条待办，提交后自动刷新状态，失败可单条或批量重试。
+        共 <b class="t-num">{{ batchCount }}</b> 条。查单失败请勿重复建单。
       </p>
       <span v-if="polling" class="tag tag-processing">正在同步…</span>
     </div>
@@ -986,15 +1142,69 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
         </span>
         <span class="jira-meta-sep" aria-hidden="true">·</span>
         <span class="jira-meta-item t-2">
-          默认系统ID <b class="t-num t-1">{{ defaultProjectKey || 'YWFW' }}</b>（可编辑）
+          默认系统 <b class="t-num t-1">{{ defaultProjectKey || 'YWFW' }}</b>
         </span>
         <span class="jira-meta-sep" aria-hidden="true">·</span>
-        <span class="jira-meta-item t-2">预估工时留空默认 <b class="t-num t-1">2</b> 小时</span>
+        <span class="jira-meta-item t-2">默认工时 <b class="t-num t-1">2</b> 小时</span>
         <span class="jira-meta-sep" aria-hidden="true">·</span>
-        <span class="jira-meta-item t-2">经办人须为项目汇报人或跟进人中的在用人员</span>
+        <span class="jira-meta-item t-2">经办人限在用的汇报人或跟进人</span>
         <span class="jira-meta-sep" aria-hidden="true">·</span>
         <span class="jira-meta-item t-3"><span class="jira-req">*</span> 为必填</span>
       </div>
+    </div>
+
+    <div v-if="displayRows.length > 0" class="jira-ai-section mb-3">
+      <div
+        v-if="!isRemediationMode && availableDraftTodos.length > 1"
+        class="jira-ai-picker-bar"
+      >
+        <label :for="aiPickerId" class="jira-ai-picker-label t-xs t-2">
+          目标待办：
+        </label>
+        <select
+          :id="aiPickerId"
+          v-model.number="focusedTodoId"
+          class="select select-sm jira-ai-picker-select"
+        >
+          <option v-for="(t, idx) in availableDraftTodos" :key="t.id" :value="t.id">
+            {{ idx + 1 }}. {{ t.title }}{{ projectNames[t.project_id] ? `（${projectNames[t.project_id]}）` : '' }}
+          </option>
+        </select>
+      </div>
+      <AiWritingPanel
+        :key="session"
+        scene="jira"
+        compact
+        title="AI 生成工单描述"
+        generate-label="AI 生成描述"
+        regenerate-label="重新生成"
+        :default-open="false"
+        :project-id="aiProjectId"
+        :todo-id="aiTodoId"
+        :event-id="aiEventId"
+        :task-id="aiTaskId"
+        :context-ready="aiContextReady"
+        :disabled-reason="aiDisabledReason"
+        :apply-label="effectiveFocusedTodo && !submitting ? '填入工单描述' : ''"
+        @apply="onApplyJiraDescription"
+      />
+      <details v-if="effectiveFocusedTodo" class="jira-desc-box" :open="descBoxOpen || focusedDescriptionModified">
+        <summary class="jira-desc-summary">
+          <span>
+            工单描述（同步至 Jira）
+            <span v-if="availableDraftTodos.length > 1" class="t-xs t-3">· {{ effectiveFocusedTodo.title }}</span>
+          </span>
+          <span v-if="focusedDescriptionModified" class="tag tag-processing">已更新</span>
+        </summary>
+        <textarea
+          v-model="focusedDescription"
+          class="textarea jira-desc-textarea"
+          rows="4"
+          maxlength="10000"
+          :disabled="submitting"
+          placeholder="可点击上方 AI 生成并填入，或手动补充工单描述（留空沿用待办原描述）"
+        />
+      </details>
     </div>
 
     <div v-if="showBatchCategoryBar" class="jira-batch-bar mb-3" role="region" aria-label="批量填运维支持分类">
@@ -1260,7 +1470,10 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
 
             <template v-if="hasLinkedIssues">
               <td class="t-num">{{ todo.jira_key || '—' }}</td>
-              <td>{{ todo.jira_status || '—' }}</td>
+              <td class="jira-workflow">
+                <div v-if="jiraReadFailed(todo) && todo.jira_status?.trim()" class="t-xs t-2">上次读取</div>
+                <span>{{ jiraStatusText(todo) }}</span>
+              </td>
             </template>
             <td>
               <div class="jira-status-cell">
@@ -1293,15 +1506,15 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
 
     <!-- 非网关（传统）Jira 表格：保持原有 780px 与列结构不变 -->
     <div v-else-if="displayRows.length > 0" class="table-wrap">
-      <table class="table jira-classic-table">
+      <ResponsiveTable :stack-below="690" class="jira-classic-table">
         <thead>
           <tr>
-            <th>待办标题</th>
+            <th data-full>待办标题</th>
             <th class="col-classic-assignee">跟进人</th>
             <th class="col-classic-prio">优先级</th>
             <th class="col-classic-due">截止日期</th>
-            <th class="col-classic-key">Jira 单号</th>
-            <th class="col-classic-result">同步结果与说明</th>
+            <th class="col-classic-key">Jira 工单</th>
+            <th data-full class="col-classic-result">同步结果与说明</th>
             <th class="col-op col-classic-op">操作</th>
           </tr>
         </thead>
@@ -1317,17 +1530,14 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
               </span>
             </td>
             <td class="t-num t-sm">{{ shortDate(todo.end_date) }}</td>
-            <td class="t-num">
-              <span v-if="todo.jira_key" class="tag tag-success">{{ todo.jira_key }}</span>
+            <td>
+              <JiraStatus v-if="todo.jira_key" :item="todo" issue-only />
               <span v-else class="t-3">—</span>
             </td>
             <td>
               <span class="tag" :class="rowResultBadge(todo, res).cls">
-                {{ todo.jira_key && todo.sync_state === 'synced' ? `已关联 ${todo.jira_key}` : rowResultBadge(todo, res).text }}
+                {{ rowResultBadge(todo, res).text }}
               </span>
-              <div v-if="todo.jira_status" class="t-xs t-2 mt-1">
-                Jira 状态：{{ todo.jira_status }}
-              </div>
               <div
                 v-if="rowResultBadge(todo, res).detail"
                 class="t-xs mt-1"
@@ -1349,7 +1559,7 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
             </td>
           </tr>
         </tbody>
-      </table>
+      </ResponsiveTable>
     </div>
 
     <div v-else class="empty" style="padding: var(--sp-6)">
@@ -1377,7 +1587,7 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
       <button v-if="optionsError" type="button" class="btn" @click="loadOptions">
         重新加载
       </button>
-      <button type="button" class="btn" :disabled="submitting || refreshingStates" @click="handleManualRefresh">
+      <button type="button" class="btn" :disabled="submitting || refreshingStates" title="读取站内最新记录，不向 Jira 发起请求" @click="handleManualRefresh">
         {{ refreshingStates ? '刷新中…' : '刷新状态' }}
       </button>
       <button
@@ -1446,6 +1656,32 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
 .jira-req {
   color: var(--error);
   font-weight: 600;
+}
+
+.jira-ai-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.jira-ai-picker-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.jira-ai-picker-label {
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.jira-ai-picker-select {
+  width: auto;
+  min-width: 220px;
+  max-width: min(100%, 460px);
+  height: 28px;
+  font-size: var(--fs-xs);
 }
 
 .jira-batch-bar {
@@ -1572,7 +1808,7 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
 }
 
 .jira-date :deep(.jira-date-input:disabled) {
-  background: var(--border-2);
+  background: var(--fill-muted);
   color: var(--text-4);
   cursor: not-allowed;
 }
@@ -1628,6 +1864,11 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
   line-height: 1.4;
 }
 
+.jira-workflow > span {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .jira-status-cell {
   display: flex;
   flex-direction: column;
@@ -1644,6 +1885,29 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
   margin-top: var(--sp-1);
 }
 
+.jira-desc-box {
+  margin-top: var(--sp-2);
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-page);
+}
+.jira-desc-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  cursor: pointer;
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--text-1);
+}
+.jira-desc-textarea {
+  margin-top: 8px;
+  width: 100%;
+  font-size: var(--fs-xs);
+  line-height: 1.55;
+}
 .jira-pagination {
   margin-top: var(--sp-3);
   padding-top: var(--sp-2);

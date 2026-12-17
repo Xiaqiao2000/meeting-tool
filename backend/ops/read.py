@@ -1,3 +1,5 @@
+from datetime import datetime
+
 from django.db.models import Count, F, Max, Prefetch, Q
 from django.utils import timezone
 
@@ -5,6 +7,7 @@ from .http import require, stamp
 from .jira_create_api import gateway_enabled
 from .jira_permissions import linked_assignee
 from .models import (
+    Audit,
     Conclusion,
     CopiedReport,
     Meeting,
@@ -122,12 +125,15 @@ def milestone_json(m):
 
 
 def todo_json(t):
+    from .models import WORK_FIELDS
+
     return {
         "id": t.pk,
         "milestone_id": t.milestone_id,
         "project_id": t.milestone.project_id,
         "title": t.title,
         "description": t.description,
+        **{key: (t.work_notes or {}).get(key, "") for key in WORK_FIELDS},
         "assignee": t.assignee.username,
         "assignee_name": t.assignee.first_name,
         "start_date": stamp(t.start_date),
@@ -193,7 +199,7 @@ def stats(todos):
     }
 
 
-def project_detail(p, period=None):
+def project_detail(p, period=None, *, locked_at=None):
     tasks, milestones = [], []
     meeting_milestones = [] if period and p.group_id and p.group.kind == "events" else p.ordered_milestones
     for m in meeting_milestones:
@@ -205,9 +211,10 @@ def project_detail(p, period=None):
                 if t.status != "done"
                 or (
                     t.completed_at
-                    and period.start_date
-                    <= timezone.localdate(t.completed_at)
-                    <= period.end_date
+                    and (
+                        (locked_at and t.completed_at >= locked_at)
+                        or period.start_date <= timezone.localdate(t.completed_at) <= period.end_date
+                    )
                 )
             ]
         selected = [todo_json(t) for t in rows]
@@ -240,8 +247,22 @@ def meeting_json(m):
     }
 
 
+def agenda_locked_at(m):
+    if m.status not in ("locked", "live") or not m.agenda:
+        return None
+    # 同一场议程一次锁定。补开往期会议时，锁定后完成的任务仍需进入本场纪要。
+    if value := m.agenda[0].get("locked_at"):
+        return datetime.fromisoformat(value)
+    # 升级前已锁定的场次，尽量从原有审计恢复时间，不改历史快照。
+    return (
+        Audit.objects.filter(object_type="Meeting", object_id=str(m.pk), action__in=("lock", "start"), result="success")
+        .order_by("pk").values_list("at", flat=True).first()
+    )
+
+
 def meeting_projects(m):
     pinned = {row["project_id"]: row["minutes"] for row in m.agenda}
+    locked_at = agenda_locked_at(m)
     exclusions = set(m.excluded_ids)
     reports = {
         r.project_id: r
@@ -267,11 +288,11 @@ def meeting_projects(m):
     incident_rows = meeting_events([p.pk for p in projects if p.group_id and p.group.kind == "events"],
                                    m.start_date, m.end_date)
     for p in projects:
-        row = project_detail(p, m)
+        row = project_detail(p, m, locked_at=locked_at)
         if row["group_kind"] == "events":
             row["meeting_events"] = incident_rows.get(p.pk, [])
         report = reports.get(p.pk)
-        has_report = report and (report.progress or report.risk or report.submitted)
+        has_report = report and (report.progress or report.risk or report.plans or report.submitted)
         if p.pk not in pinned and not (row["todos"] or row.get("meeting_events") or has_report or conclusions.get(p.pk)):
             continue
         row.update(
@@ -279,6 +300,7 @@ def meeting_projects(m):
             report={
                 "progress": report.progress if report else "",
                 "risk": report.risk if report else "",
+                "plans": (report.plans or "") if report else "",
                 "submitted": report.submitted if report else False,
                 "version": report.version if report else 0,
                 "conclusion": conclusions.get(p.pk, ""),
@@ -299,7 +321,9 @@ def meeting_projects(m):
     return [rows[i] for i in ordered_ids]
 
 
-def review(m):
+def review(m, *, include_execution=True):
+    from .conclusion_links import execution_rows
+
     prev = (
         Meeting.objects.filter(kind=m.kind, status="ended", voided_at__isnull=True, end_date__lte=m.end_date)
         .filter(snapshot__projects__isnull=False)
@@ -308,7 +332,7 @@ def review(m):
         .first()
     )
     if not prev or not isinstance(prev.snapshot["projects"], list):
-        return {"meeting_id": None, "items": []}
+        return {"meeting_id": None, "items": [], **({"conclusion_tasks": []} if include_execution else {})}
     items = [
         t
         for p in prev.snapshot["projects"]
@@ -327,18 +351,48 @@ def review(m):
     return {
         "meeting_id": prev.pk,
         "items": [{**t, "current_status": current.get(str(t.get("id")), "deleted")} for t in items],
+        **({"conclusion_tasks": execution_rows(prev)} if include_execution else {}),
     }
 
 
-def meeting_detail(m):
+def _with_execution(m, detail):
+    from .conclusion_links import execution_rows
+
+    by_project = {}
+    for row in execution_rows(m):
+        by_project.setdefault(str(row["project_id"]), []).append(row)
+    # Copy nested dictionaries before attaching live data to a historical response.
+    projects = []
+    for project in detail["projects"]:
+        if isinstance(project, dict) and isinstance(project.get("report"), dict):
+            tasks = by_project.get(str(project.get("id")), [])
+            # Keep reports without any links identical to the frozen project timeline.
+            if tasks or m.status != "ended" or "conclusion_tasks" in project["report"]:
+                project = {**project, "report": {**project["report"], "conclusion_tasks": tasks}}
+        projects.append(project)
+    if m.status == "ended" and isinstance(detail.get("review"), dict):
+        previous = detail["review"]
+        pk = str(previous.get("meeting_id"))
+        tasks = []
+        if len(pk) <= 19 and pk.isascii() and pk.isdecimal() and 0 < int(pk) < 2**63:
+            prev = Meeting.objects.filter(pk=int(pk), status="ended", kind=m.kind, voided_at__isnull=True).first()
+            if prev:
+                tasks = execution_rows(prev)
+        detail = {**detail, "review": {**previous, "conclusion_tasks": tasks}}
+    return {**detail, "projects": projects}
+
+
+def meeting_detail(m, *, include_execution=True):
     if m.status == "ended":
         require(isinstance(m.snapshot, dict) and isinstance(m.snapshot.get("projects"), list), "未找到正式会议快照", 409)
-        return {**m.snapshot, "version": m.version, "voided_at": stamp(m.voided_at)}
-    rows = meeting_projects(m)
-    return {
-        **meeting_json(m),
-        "projects": rows,
-        "stats": stats([t for p in rows for t in p["todos"]]),
-        "review": review(m),
-        "excluded_ids": m.excluded_ids,
-    }
+        detail = {**m.snapshot, "version": m.version, "voided_at": stamp(m.voided_at)}
+    else:
+        rows = meeting_projects(m)
+        detail = {
+            **meeting_json(m),
+            "projects": rows,
+            "stats": stats([t for p in rows for t in p["todos"]]),
+            "review": review(m, include_execution=include_execution),
+            "excluded_ids": m.excluded_ids,
+        }
+    return _with_execution(m, detail) if include_execution else detail

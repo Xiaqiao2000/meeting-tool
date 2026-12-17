@@ -232,12 +232,12 @@ onBeforeUnmount(() => {
           下载待办模板
         </a>
         <p>
-          请在模板「待办导入」工作表中填写数据，必填列为
-          <code>里程碑ID</code>、<code>待办标题</code>、<code>跟进人账号</code>（模板已附当前用户可用的「里程碑参考」工作表，便于核对项目与里程碑 ID）。
+          「待办导入」表必填 <code>里程碑ID</code>、<code>待办标题</code>、<code>跟进人账号</code>。可用项目和 ID 见「里程碑参考」表。
         </p>
         <p class="t-xs t-3">
-          可选列：优先级（紧急 / 高 / 中 / 低，默认中）、开始日期、截止日期（YYYY-MM-DD）、说明、阻塞原因。单次最多导入 1000 条待办，文件不超过 2 MiB，仅支持新增。
+          选填优先级（紧急 / 高 / 中 / 低，默认中）、开始日期、截止日期（YYYY-MM-DD）、说明、阻塞原因。
         </p>
+        <p class="t-xs t-3">仅支持新增，每次最多 1000 条，文件不超过 2 MiB。</p>
       </div>
 
       <div class="excel-file">
@@ -253,7 +253,7 @@ onBeforeUnmount(() => {
           {{ file ? '更换待办文件' : '选择待办文件' }}
         </button>
         <span v-if="file" class="file-name">{{ file.name }}</span>
-        <span v-else class="t-2">选择 .xlsx 文件后将自动校验并预览结果。</span>
+        <span v-else class="t-2">选择 .xlsx 文件后自动校验并预览。</span>
         <button
           v-if="file"
           type="button"
@@ -459,7 +459,7 @@ onBeforeUnmount(() => {
   position: sticky;
   top: 0;
   z-index: 1;
-  background: var(--bg-page);
+  background: var(--table-head-bg, var(--bg-page));
   white-space: nowrap;
 }
 .excel-table .col-row {

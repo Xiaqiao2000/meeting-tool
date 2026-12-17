@@ -14,6 +14,7 @@ import CompactPagination from '@/components/CompactPagination.vue'
 import { api, ApiError } from '@/api/client'
 import type { Meeting, MeetingKind, MeetingViewMode, Project } from '@/api/types'
 import { useClientPagination } from '@/composables/useClientPagination'
+import { useLiveMeetingRefresh } from '@/composables/useLiveMeetingRefresh'
 import { normalizeMeetingView, parsePositiveIntQuery } from '@/router/navigation'
 import { useAppStore } from '@/stores/app'
 import {
@@ -325,18 +326,18 @@ const lockedOrLiveBannerText = computed(() => {
     return '主持人可更新议程内项目的汇报，为普通项目新增里程碑、维护待办，也可为普通待办和已有整改待办代建 Jira。'
   }
   if (store.isDedicatedAdmin.value) {
-    return '议程顺序已固定；汇报、里程碑与待办仍可直接编辑并实时同步项目。'
+    return '议程顺序固定，汇报、里程碑和待办仍可编辑并实时同步到项目。'
   }
   if (m.status === 'locked' && m.host === store.state.user?.id) {
     return '议程顺序已固定。开始会议后，主持人可更新项目汇报、为普通项目新增里程碑和维护待办，并为议程内项目代建 Jira。'
   }
-  return '议程顺序已固定；各项目按实际权限更新，修改实时同步项目。'
+  return '议程顺序固定。可按权限编辑，修改实时同步到项目。'
 })
 
 const endedBannerText = computed(() =>
   store.canReviseMinutes.value
-    ? '已冻结结会时的数据，可在会议纪要中查看、导出或修订。'
-    : '已冻结结会时的数据，可在会议纪要中查看或导出。'
+    ? '会议记录已冻结。可查看、导出或修订纪要。'
+    : '会议记录已冻结。可查看或导出纪要。'
 )
 
 const lockModalHintText = computed(() =>
@@ -415,34 +416,49 @@ function ensureValidCurrentProject(m: Meeting) {
 }
 
 let meetingReqSeq = 0
+const pendingMeetingRead = ref(0)
 
-function applyMeeting(updated: Meeting) {
-  ++meetingReqSeq
+function displayMeeting(updated: Meeting) {
   reporterTabRef.value?.preserveDraftBeforeMeetingUpdate?.(updated)
   overviewTabRef.value?.preserveDraftsBeforeMeetingUpdate?.(updated)
   meeting.value = updated
   ensureValidCurrentProject(updated)
 }
 
+function applyMeeting(updated: Meeting) {
+  ++meetingReqSeq
+  pendingMeetingRead.value = 0
+  loading.value = false
+  displayMeeting(updated)
+}
+
+useLiveMeetingRefresh(
+  () => !pendingMeetingRead.value && store.state.user && meeting.value?.id === meetingId.value
+    ? meeting.value : null,
+  applyMeeting,
+  () => { meeting.value = null }
+)
+
 async function loadMeeting(silent = false) {
   if (!meetingId.value) return
   const seq = ++meetingReqSeq
+  pendingMeetingRead.value = seq
   if (!silent) loading.value = true
   try {
     const data = await api.getMeeting(meetingId.value)
     if (seq !== meetingReqSeq) return
-    reporterTabRef.value?.preserveDraftBeforeMeetingUpdate?.(data)
-    overviewTabRef.value?.preserveDraftsBeforeMeetingUpdate?.(data)
-    meeting.value = data
-    ensureValidCurrentProject(data)
+    displayMeeting(data)
   } catch (err) {
     if (seq !== meetingReqSeq) return
-    if (err instanceof ApiError && err.status === 404) meeting.value = null
+    if (err instanceof ApiError && [401, 403, 404].includes(err.status)) meeting.value = null
     if (!silent) {
       store.notifyError(err, '加载会议详情失败')
     }
   } finally {
-    if (seq === meetingReqSeq && !silent) loading.value = false
+    if (pendingMeetingRead.value === seq) {
+      pendingMeetingRead.value = 0
+      loading.value = false
+    }
   }
 }
 
@@ -774,7 +790,17 @@ watch(
   }
 )
 
+watch(
+  () => (meeting.value ? { id: meeting.value.id, title: meeting.value.title } : null),
+  (m) => {
+    ;(store as unknown as { setActiveEntityContext?: (ctx: Record<string, unknown>) => void })
+      .setActiveEntityContext?.({ meeting: m })
+  },
+  { immediate: true }
+)
+
 onBeforeUnmount(() => {
+  ;(store as unknown as { clearActiveEntityContext?: () => void }).clearActiveEntityContext?.()
   ++meetingReqSeq
   window.removeEventListener('beforeunload', handleBeforeUnload)
   if (offLiveSync) offLiveSync()
@@ -964,7 +990,7 @@ onBeforeUnmount(() => {
         </div>
 
         <span v-if="isLockedOrLive && store.canControlMeeting(meeting)" class="t-xs t-3">
-          本地切换项目不影响大屏，需在「项目汇报」点击「投屏此项目」同步全场
+          大屏只在「项目汇报」点击「投屏此项目」后切换
         </span>
       </div>
 
@@ -1322,7 +1348,7 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: var(--sp-2);
-  background: var(--border-2);
+  background: var(--fill-muted);
   border: 1px solid var(--border);
   color: var(--text-2);
   border-radius: var(--radius);

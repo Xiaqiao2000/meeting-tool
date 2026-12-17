@@ -1,6 +1,7 @@
 import re
 import uuid
 from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import timedelta
 from itertools import chain
 from typing import ClassVar
@@ -10,10 +11,12 @@ from django.db import IntegrityError, transaction
 from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
 
-from .http import Problem, audit, dates, endpoint, integer, require, save_change
+from .http import Problem, audit, boolean, dates, endpoint, integer, require, save_change
 from .jira_client import Client, JiraError, business_fields
 from .jira_create_api import (
     DEFAULT_PROJECT_KEY,
+    PROJECT_KEY_PATTERN,
+    READBACK_FAILED,
     SUPPORT_CATEGORIES,
     create_issue,
     create_url_configured,
@@ -75,6 +78,16 @@ def project_assignee(owner, project, user):
     return account
 
 
+def optional_description(options):
+    if "description" not in options:
+        return None
+    desc = options["description"]
+    require(isinstance(desc, str), "工单描述格式无效")
+    desc = desc.replace("\r\n", "\n").strip()
+    require(len(desc) <= 10000 and "\x00" not in desc, "工单描述不能超过 10,000 字且不能包含空字符")
+    return desc
+
+
 def create_fields(assignee, project, user, options, start, end):
     require(
         start and end, "请先补全待办的计划开始日和截止日，再提交生产 Jira"
@@ -83,7 +96,7 @@ def create_fields(assignee, project, user, options, start, end):
     require(isinstance(project_key, str), "系统ID格式无效")
     project_key = project_key.strip().upper() or DEFAULT_PROJECT_KEY
     require(
-        len(project_key) <= 98 and re.fullmatch(r"[A-Z][A-Z0-9_]*", project_key),
+        PROJECT_KEY_PATTERN.fullmatch(project_key),
         "系统ID须以字母开头，使用字母、数字或下划线",
     )
     category = options.get("category")
@@ -97,7 +110,7 @@ def create_fields(assignee, project, user, options, start, end):
         and any(c in "123456789" for c in hours),
         "预估工时请填写大于零的小时数",
     )
-    return {
+    result = {
         "start_date": start.isoformat(),
         "end_date": end.isoformat(),
         "jira_assignee": owner,
@@ -106,11 +119,16 @@ def create_fields(assignee, project, user, options, start, end):
         "category": category,
         "project_key": project_key,
     }
+    desc = optional_description(options)
+    if desc is not None:
+        result["description"] = desc
+    return result
 
 
 def operate(request, data, retrying):
     ids = data.get("todo_ids")
     require(isinstance(ids, list) and 0 < len(ids) <= 200, "请选择 1 至 200 条待办")
+    open_only = not retrying and boolean(data.get("open_only", False), "open_only")
     for i in ids:
         integer(i, "todo_id")
     selected = {str(i) for i in ids}
@@ -155,6 +173,10 @@ def operate(request, data, retrying):
                     {"todo_id": i, "state": "failed", "error": "待办不存在或无权操作"}
                 )
                 continue
+            # 勾选到提交之间可能已被他人完成，在待办行锁内复核。行内单条建单独立。
+            if open_only and t.status == "done":
+                results.append({"todo_id": i, "state": "failed", "error": "待办已完成，已跳过，请重新勾选"})
+                continue
             job = (
                 JiraJob.objects.filter(todo=t)
                 .exclude(state="done")
@@ -196,8 +218,12 @@ def operate(request, data, retrying):
                         added_dates = fill_missing_dates(t, row_options)
                         fields = create_fields(t.assignee.username, project, request.user, row_options, t.start_date, t.end_date)
                     else:
-                        require(str(i) not in options, "建单接口配置已变化，请刷新")
+                        row_options = options.get(str(i), {})
+                        require(set(row_options) <= {"description"}, "建单接口配置已变化，请刷新")
                         project_assignee(t.assignee.username, project, request.user)
+                        desc = optional_description(row_options)
+                        if desc is not None:
+                            fields = {"description": desc}
                 except Problem as exc:
                     results.append({"todo_id": i, "state": "failed", "error": str(exc)})
                     continue
@@ -352,17 +378,13 @@ def next_job(client_factory=Client, *, readbacks=None):
             return True
         if result:
             t.jira_key, t.jira_baseline, t.jira_status = result
-            t.deleted = job.action == "delete"
+            fields = ["jira_key", "jira_baseline", "jira_status"]
+            if job.action == "delete":
+                t.deleted = True
+                fields.append("deleted")
             try:
                 with transaction.atomic():
-                    t.save(
-                        update_fields=[
-                            "jira_key",
-                            "jira_baseline",
-                            "jira_status",
-                            "deleted",
-                        ]
-                    )
+                    t.save(update_fields=fields)
             except IntegrityError:
                 if job.action != "create":
                     raise
@@ -430,33 +452,103 @@ class RefreshSummary:
               checked=self.checked, changed=self.changed, failures=dict(self.failures), examples=self.examples)
 
 
-def refresh_gateway_issue(t, report):
-    report.checked += 1
+GATEWAY_CONCURRENCY = 4
+GATEWAY_FIELDS = ("jira_status", "jira_assignee_account", "jira_assignee_name")
+
+
+def gateway_lookup(key):
+    # Network threads receive only a key. ORM and summary mutations stay on the caller.
     try:
-        fields = issue_status(t.jira_key)
+        return issue_status(key), None
     except JiraError as exc:
-        report.failed(exc.reason, t.jira_key)
-        return
-    if isinstance(t, RemediationJira):
-        rows = RemediationJira.objects.filter(pk=t.pk, state="synced")
-    else:
-        rows = Todo.objects.filter(pk=t.pk, deleted=False)
-    updated = rows.filter(jira_gateway=True, jira_key=t.jira_key).update(**fields)
-    if updated and any(getattr(t, field) != value for field, value in fields.items()):
-        report.changed += 1
+        return None, exc.reason
 
 
-def refresh_gateway_statuses():
-    report = RefreshSummary("gateway")
-    for t in Todo.objects.filter(
-        deleted=False, milestone__project__deleted_at__isnull=True, jira_gateway=True, jira_key__isnull=False
-    ).exclude(milestone__project__group__kind="events").iterator():
-        refresh_gateway_issue(t, report)
-    for job in RemediationJira.objects.filter(
+def apply_gateway_result(targets, report, fields, failure):
+    report.checked += 1
+    if failure:
+        report.failed(failure, targets[0].jira_key)
+    for t in targets:
+        remediation = isinstance(t, RemediationJira)
+        error_field = "detail" if remediation else "sync_error"
+        previous_error = getattr(t, error_field)
+        if failure:
+            if previous_error:
+                continue
+            changes = {error_field: READBACK_FAILED}
+        else:
+            changes = {k: v for k, v in fields.items() if getattr(t, k) != v}
+            if previous_error == READBACK_FAILED:
+                changes[error_field] = ""
+            if not changes:
+                continue
+        if remediation:
+            rows = RemediationJira.objects.filter(pk=t.pk, state="synced")
+        else:
+            if failure and t.sync_state != "synced":
+                continue
+            rows = Todo.objects.filter(pk=t.pk, deleted=False, sync_state=t.sync_state)
+        # A first readback or a new association may have won while this request was in flight.
+        original = {k: getattr(t, k) for k in GATEWAY_FIELDS}
+        if not failure and not previous_error:
+            # A valid response can supersede a concurrent failure for this same snapshot.
+            original[error_field + "__in"] = ("", READBACK_FAILED)
+            changes[error_field] = ""
+        else:
+            original[error_field] = previous_error
+        updated = rows.filter(jira_gateway=True, jira_key=t.jira_key, **original).update(**changes)
+        if updated and not failure:
+            report.changed += 1
+
+
+def refresh_gateway_issue(t, report):
+    apply_gateway_result([t], report, *gateway_lookup(t.jira_key))
+
+
+def linked_todos(*, gateway=None):
+    # Completed tasks can keep a real link after switching to an event group.
+    # Do not query orphaned issue keys on unlinked legacy event milestones.
+    rows = Todo.objects.filter(
+        ~Q(milestone__project__group__kind="events") | Q(status="done", sync_state="synced"),
+        deleted=False, milestone__deleted=False, milestone__project__deleted_at__isnull=True,
+        jira_key__isnull=False,
+    ).exclude(jira_key="")
+    return rows if gateway is None else rows.filter(jira_gateway=gateway)
+
+
+def gateway_links():
+    linked = linked_todos(gateway=True).only("jira_key", "sync_state", "sync_error", *GATEWAY_FIELDS)
+    remediations = RemediationJira.objects.filter(
         task__in=visible_tasks(), state="synced", jira_gateway=True, jira_key__isnull=False
-    ).iterator():
-        refresh_gateway_issue(job, report)
+    ).only("jira_key", "detail", *GATEWAY_FIELDS)
+    return linked, remediations
+
+
+def refresh_gateway_statuses(stop=None):
+    report = RefreshSummary("gateway")
+    linked, remediations = gateway_links()
+    by_key = {}
+    for t in chain(linked.iterator(), remediations.iterator()):
+        by_key.setdefault(t.jira_key, []).append(t)
+
+    # Keep at most one window in flight. A slow request never holds up faster results.
+    keys = iter(by_key)
+    pending = {}
+    with ThreadPoolExecutor(max_workers=GATEWAY_CONCURRENCY) as pool:
+        while stop is None or not stop.is_set():
+            while len(pending) < GATEWAY_CONCURRENCY:
+                key = next(keys, None)
+                if key is None:
+                    break
+                pending[pool.submit(gateway_lookup, key)] = key
+            if not pending:
+                break
+            completed, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in completed:
+                key = pending.pop(future)
+                apply_gateway_result(by_key[key], report, *future.result())
     report.finish()
+    return bool(report.failures)
 
 
 def local_issue_fields(remote):
@@ -475,9 +567,7 @@ def local_issue_fields(remote):
 
 def refresh_statuses(client=None):
     report = RefreshSummary("local")
-    linked = Todo.objects.filter(
-        deleted=False, milestone__project__deleted_at__isnull=True, jira_gateway=False, jira_key__isnull=False
-    ).exclude(milestone__project__group__kind="events")
+    linked = linked_todos(gateway=False)
     remediations = RemediationJira.objects.filter(
         task__in=visible_tasks(), state="synced", jira_gateway=False, jira_key__isnull=False
     )

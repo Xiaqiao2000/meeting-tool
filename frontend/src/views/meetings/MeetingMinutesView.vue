@@ -8,8 +8,11 @@ import type {
   MinutesEdition,
   MinutesResponse,
   MinutesRevisionMeta,
-  MinutesSection
+  MinutesSection,
+  WritingGenerateResponse
 } from '@/api/types'
+import AiWritingPanel from '@/components/AiWritingPanel.vue'
+import { focusDraftField } from '@/utils/personalDrafts'
 import AppModal from '@/components/AppModal.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import { useClientPagination } from '@/composables/useClientPagination'
@@ -99,6 +102,18 @@ let compareAbort: AbortController | null = null
 const isEnded = computed(() => meeting.value?.status === 'ended')
 const currentRevision = computed(() => minutes.value?.revision ?? 0)
 const latestRevision = computed(() => minutes.value?.latest_revision ?? 0)
+const activeRevisionNumber = computed<number | null>(() => {
+  if (isRevising.value && baseRevision.value > 0) {
+    return baseRevision.value
+  }
+  if (currentRevision.value > 0) {
+    return currentRevision.value
+  }
+  if (selectedRevision.value && selectedRevision.value > 0) {
+    return selectedRevision.value
+  }
+  return null
+})
 const revisions = computed<MinutesRevisionMeta[]>(() => minutes.value?.revisions ?? [])
 const allSections = computed<MinutesSection[]>(() => minutes.value?.sections ?? [])
 
@@ -490,7 +505,17 @@ onMounted(() => {
   })
 })
 
+watch(
+  () => (meeting.value ? { id: meeting.value.id, title: meeting.value.title } : null),
+  (m) => {
+    ;(store as unknown as { setActiveEntityContext?: (ctx: Record<string, unknown>) => void })
+      .setActiveEntityContext?.({ meeting: m })
+  },
+  { immediate: true }
+)
+
 onBeforeUnmount(() => {
+  ;(store as unknown as { clearActiveEntityContext?: () => void }).clearActiveEntityContext?.()
   window.removeEventListener('beforeunload', handleBeforeUnload)
   minutesAbort?.abort()
   compareAbort?.abort()
@@ -604,6 +629,70 @@ function clearValidationIfMatch(uid: number) {
     invalidSectionUid.value = null
     validationError.value = ''
   }
+}
+
+function onApplyMinutesDraft(doc: WritingGenerateResponse, done: () => void) {
+  if (!isRevising.value || publishing.value) return
+  const incoming: Array<{ heading: string; linesText: string }> = []
+  for (const sec of doc.sections || []) {
+    const heading = (sec.label || sec.key || '生成段落').trim()
+    const lines = parseLinesText(sec.text || '')
+      .filter((line) => line !== '—' && line !== '暂无可核实记录。' && line !== '暂无可核实记录')
+    if (!heading || lines.length === 0) continue
+    incoming.push({
+      heading,
+      linesText: lines.join('\n')
+    })
+  }
+  if (doc.suggestions?.length) {
+    const sugLines = doc.suggestions
+      .map((s) => (s || '').trim())
+      .filter((s) => s.length > 0 && s !== '暂无可核实记录。' && s !== '暂无可核实记录')
+    if (sugLines.length > 0) {
+      incoming.push({
+        heading: '建议与下一步',
+        linesText: sugLines.join('\n')
+      })
+    }
+  }
+  if (incoming.length === 0) {
+    store.toast('当前生成结果暂无可核实记录，未改动纪要内容', 'info')
+    return
+  }
+  if (incoming.some(item => item.heading.length > 255 || parseLinesText(item.linesText).some(line => line.length > 65535))) {
+    store.toast('未追加，原修订内容已保留。请将标题控制在 255 字内、每行正文控制在 65535 字内再试。', 'error')
+    return
+  }
+
+  const ok = window.confirm(
+    `确认将 ${incoming.length} 个生成段落追加至当前纪要编辑区吗？（仅更新本地修订内容，不会自动发布新版本）`
+  )
+  if (!ok) return
+
+  const hasOnlyEmptyPlaceholder =
+    draftSections.value.length === 1 &&
+    !draftSections.value[0].heading.trim() &&
+    !draftSections.value[0].linesText.trim()
+
+  const nextDraftItems: DraftSection[] = incoming.map((item) => ({
+    uid: draftUidSeq++,
+    heading: item.heading,
+    linesText: item.linesText
+  }))
+
+  let firstAddedIdx = draftSections.value.length
+  if (hasOnlyEmptyPlaceholder) {
+    draftSections.value = nextDraftItems
+    firstAddedIdx = 0
+  } else {
+    draftSections.value.push(...nextDraftItems)
+  }
+  validationError.value = ''
+  invalidSectionUid.value = null
+  editorPagination.goToIndex(firstAddedIdx)
+  done()
+  focusDraftField(`sec-lines-${nextDraftItems[0].uid}`)
+  store.toast('已追加生成段落至当前纪要编辑区，请核对后手动发布', 'success')
 }
 
 function validateDraft(): boolean {
@@ -1004,7 +1093,7 @@ async function handleCopyPreview() {
             :disabled="!isEnded || !minutes || loadingMinutes"
             :title="
               !isEnded
-                ? '会议未结束，结束会议冻结快照后可导出正式 Markdown 纪要'
+                ? '会议结束后可导出正式 Markdown 纪要'
                 : '将当前版本勾选的段落导出为 .md 文件'
             "
             @click="handleExportMarkdown"
@@ -1018,7 +1107,7 @@ async function handleCopyPreview() {
             :disabled="!isEnded || !minutes || exportingDocx || loadingMinutes"
             :title="
               !isEnded
-                ? '会议未结束，当前为实时预览；结束会议冻结快照后可导出正式 Word 纪要'
+                ? '会议结束后可导出正式 Word 纪要'
                 : '下载当前版本的正式 .docx Word 会议纪要'
             "
             @click="handleExportDocx"
@@ -1033,7 +1122,7 @@ async function handleCopyPreview() {
     <div v-if="!loadingMeeting && meeting && !isEnded" class="minutes-warn-banner">
       <div>
         <b>实时预览：</b>
-        会议未结束，结会冻结快照后可导出正式 Word / Markdown 纪要。
+        会议结束时冻结记录，之后可导出正式 Word 或 Markdown 纪要。
       </div>
       <RouterLink :to="`/meetings/${meetingId}`" class="link" style="margin-right: 0">
         返回会议详情 ›
@@ -1059,7 +1148,7 @@ async function handleCopyPreview() {
     >
       <span>
         <b>正式快照纪要<template v-if="versionBadge">（{{ versionBadge.label }}）</template>：</b>
-        已冻结结会快照，后续项目变更不影响本纪要。
+        会议结束时已冻结记录，后续项目变更不影响纪要。
       </span>
     </div>
 
@@ -1083,13 +1172,29 @@ async function handleCopyPreview() {
       role="status"
     >
       <div>
-        <b>检测到外部更新：</b>
-        本场会议数据已更新，已暂停自动刷新以保护您的本地草稿。
+        <b>会议记录已更新。</b>
+        为保留草稿，已暂停自动刷新。
       </div>
       <button type="button" class="btn btn-sm" @click="openLatestCompareModal">
         查看最新版
       </button>
     </div>
+
+    <!-- 会议纪要 AI 整理 -->
+    <AiWritingPanel
+      scene="minutes"
+      :meeting-id="meetingId"
+      :edition="edition"
+      :revision="activeRevisionNumber"
+      compact
+      :default-open="false"
+      title="AI 整理会议纪要"
+      generate-label="AI 生成纪要"
+      regenerate-label="重新生成"
+      :apply-label="isRevising ? '追加至当前纪要编辑区' : ''"
+      class="mb-4"
+      @apply="onApplyMinutesDraft"
+    />
 
     <div class="minutes-layout">
       <!-- 左侧控制面板：版式切换 + 版本历史 + 段落勾选 -->
@@ -1224,7 +1329,7 @@ async function handleCopyPreview() {
             修订中不可调整导出范围
           </template>
           <template v-else>
-            取消勾选将同步隐藏预览与导出内容，不修改快照
+            取消勾选仅影响预览和导出，不改变原记录
           </template>
         </div>
 
@@ -1481,7 +1586,7 @@ async function handleCopyPreview() {
           </header>
 
           <div v-if="visibleSections.length === 0" class="empty" style="padding: var(--sp-8)">
-            <p>已隐藏全部段落，请在左侧面板勾选需要显示的内容段落</p>
+            <p>请在左侧勾选要预览的段落</p>
             <button type="button" class="btn btn-sm" @click="selectAllSections">恢复全选</button>
           </div>
 

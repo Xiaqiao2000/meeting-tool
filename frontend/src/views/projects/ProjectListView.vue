@@ -4,46 +4,132 @@ import { useRoute, useRouter } from 'vue-router'
 import AppModal from '@/components/AppModal.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import ProgressBar from '@/components/ProgressBar.vue'
+import UnifiedDateFilterBar from '@/components/UnifiedDateFilterBar.vue'
+import ProjectAnalyticsPanel from './ProjectAnalyticsPanel.vue'
 import ProjectFormDrawer from './ProjectFormDrawer.vue'
 import ProjectNavigator from './ProjectNavigator.vue'
 import ProjectSummariesHub from './ProjectSummariesHub.vue'
 import { api, ApiError } from '@/api/client'
-import type { Project, ProjectListItem, ProjectStatus } from '@/api/types'
+import type { Project, ProjectHealthLevel, ProjectListItem, ProjectStatus } from '@/api/types'
 import { useClientPagination } from '@/composables/useClientPagination'
 import { buildProjectDetailLocation } from '@/router/navigation'
 import { useAppStore } from '@/stores/app'
+import {
+  defaultDateFilterState,
+  isDateFilterActive,
+  parseDateFilterFromQuery,
+  serializeDateFilterToQuery,
+  toWorkItemDateQuery,
+  type UnifiedDateFilterState
+} from '@/utils/dateRangeFilter'
 import { calcRate, formatDateTime, projectStatusLabel, projectStatusTagClass } from '@/utils/format'
 
 const store = useAppStore()
 const route = useRoute()
 const router = useRouter()
 
-type TopTab = 'list' | 'summaries'
+type TopTab = 'list' | 'summaries' | 'analytics'
+type TableHealthFilter = '' | 'abnormal' | ProjectHealthLevel
 
 const loading = ref(true)
+const listError = ref('')
 const allProjects = ref<ProjectListItem[]>([])
-const projects = computed(() =>
+const nonArchivedProjects = computed(() =>
   allProjects.value.filter((p) => !store.isArchivedProject(p))
 )
+
+function parseTaskDateQuery(q: Record<string, unknown>): UnifiedDateFilterState {
+  if (!q.task_date_by && q.date_by) {
+    return parseDateFilterFromQuery(q, '')
+  }
+  return parseDateFilterFromQuery(q, 'task_')
+}
+
+const taskDateFilter = ref<UnifiedDateFilterState>(
+  parseTaskDateQuery(route.query as Record<string, unknown>)
+)
+const isTaskDateActive = computed(() => isDateFilterActive(taskDateFilter.value))
+const taskDateQuerySignature = computed(() =>
+  JSON.stringify(toWorkItemDateQuery(taskDateFilter.value))
+)
+const taskHitsLoading = ref(false)
+const taskHitsError = ref('')
+const taskHitMap = ref<Map<number, number> | null>(null)
+let taskHitsSeq = 0
+let taskHitsAbortCtrl: AbortController | null = null
+
+const projects = computed(() => {
+  if (!isTaskDateActive.value) return nonArchivedProjects.value
+  if (!taskHitMap.value) return []
+  return nonArchivedProjects.value.filter((p) => taskHitMap.value!.has(p.id))
+})
 
 const activeTopTab = ref<TopTab>('list')
 const activeGroupId = ref<number | null>(null)
 const quickMine = ref(false)
+const searchHealthReasons = ref(false)
 
 // Draft filter inputs & applied filter state (supports both live input and explicit 查询 button)
 const draftFilter = reactive({
   keyword: '',
   reporter: '',
   follower: '',
-  status: '' as '' | 'active' | 'not_started'
+  status: '' as '' | 'active' | 'not_started',
+  health: '' as TableHealthFilter
 })
 
 const appliedFilter = reactive({
   keyword: '',
   reporter: '',
   follower: '',
-  status: '' as '' | 'active' | 'not_started'
+  status: '' as '' | 'active' | 'not_started',
+  health: '' as TableHealthFilter
 })
+
+const HEALTH_LABELS: Record<ProjectHealthLevel, string> = {
+  normal: '正常',
+  attention: '关注',
+  risk: '风险',
+  severe: '严重'
+}
+
+function parseHealthQuery(raw: unknown): TableHealthFilter {
+  return raw === 'abnormal' || isValidHealthLevel(raw) ? raw : ''
+}
+
+function isValidHealthLevel(raw: unknown): raw is ProjectHealthLevel {
+  return raw === 'normal' || raw === 'attention' || raw === 'risk' || raw === 'severe'
+}
+
+function healthOf(proj: Project): {
+  level: ProjectHealthLevel
+  label: string
+  reasons: string[]
+  daysSinceUpdate: number | null
+} | null {
+  if (!isValidHealthLevel(proj.health)) {
+    return null
+  }
+  const level = proj.health
+  const days =
+    typeof proj.days_since_update === 'number' ? proj.days_since_update : null
+  const rawReasons = Array.isArray(proj.health_reasons)
+    ? proj.health_reasons.filter((r) => Boolean(r && r.trim()))
+    : []
+  const reasons =
+    rawReasons.length > 0
+      ? rawReasons.slice()
+      : level === 'normal'
+        ? ['进度正常，无明显异常']
+        : []
+
+  return {
+    level,
+    label: HEALTH_LABELS[level],
+    reasons,
+    daysSinceUpdate: days
+  }
+}
 
 const drawerOpen = ref(false)
 const editingProject = ref<Project | null>(null)
@@ -81,30 +167,115 @@ const canConfirmDelete = computed(() =>
 
 function syncQueryToFilters() {
   const q = route.query
-  activeTopTab.value = q.tab === 'summaries' ? 'summaries' : 'list'
+  activeTopTab.value =
+    q.tab === 'summaries' ? 'summaries' : q.tab === 'analytics' ? 'analytics' : 'list'
   const kw = typeof q.q === 'string' ? q.q : typeof q.keyword === 'string' ? q.keyword : ''
+  searchHealthReasons.value = q.search === 'health' && Boolean(kw)
   const rep = typeof q.reporter === 'string' ? q.reporter : ''
   const fol = typeof q.follower === 'string' ? q.follower : ''
   const st =
     q.status === 'not_started' || q.status === 'active'
       ? (q.status as 'active' | 'not_started')
       : ''
+  const hl = parseHealthQuery(q.health)
   const gid = typeof q.group_id === 'string' && q.group_id !== '' ? Number(q.group_id) : null
   const isMine = q.filter === 'mine' || q.mine === '1' || q.mine === 'true'
 
-  draftFilter.keyword = kw
+  if (draftFilter.keyword.trim() !== kw || draftFilter.keyword === '') {
+    draftFilter.keyword = kw
+  }
   draftFilter.reporter = rep
   draftFilter.follower = fol
   draftFilter.status = st || (isMine && q.status !== 'all' ? 'active' : '')
+  draftFilter.health = hl
 
-  appliedFilter.keyword = draftFilter.keyword
+  appliedFilter.keyword = kw.trim()
   appliedFilter.reporter = draftFilter.reporter
   appliedFilter.follower = draftFilter.follower
   appliedFilter.status = draftFilter.status
+  appliedFilter.health = draftFilter.health
+
+  const parsedTaskDate = parseTaskDateQuery(q as Record<string, unknown>)
+  if (isDateFilterActive(parsedTaskDate) || isDateFilterActive(taskDateFilter.value)) {
+    const curSer = JSON.stringify(serializeDateFilterToQuery(taskDateFilter.value, 'task_'))
+    const nextSer = JSON.stringify(serializeDateFilterToQuery(parsedTaskDate, 'task_'))
+    if (curSer !== nextSer) {
+      taskDateFilter.value = parsedTaskDate
+    }
+  }
 
   activeGroupId.value = gid && !Number.isNaN(gid) ? gid : null
   quickMine.value = isMine
   projectPagination.resetPage()
+}
+
+function cancelTaskHitsRequest() {
+  taskHitsSeq += 1
+  if (taskHitsAbortCtrl) {
+    taskHitsAbortCtrl.abort()
+    taskHitsAbortCtrl = null
+  }
+  taskHitsLoading.value = false
+}
+
+async function loadTaskDateHits(silent = false) {
+  if (!isDateFilterActive(taskDateFilter.value)) {
+    cancelTaskHitsRequest()
+    taskHitsError.value = ''
+    taskHitMap.value = null
+    return
+  }
+  if (!store.state.user?.id || store.state.user.role === 'pending') {
+    cancelTaskHitsRequest()
+    taskHitsError.value = ''
+    taskHitMap.value = null
+    return
+  }
+
+  if (taskHitsAbortCtrl) {
+    taskHitsAbortCtrl.abort()
+  }
+  const ctrl = new AbortController()
+  taskHitsAbortCtrl = ctrl
+  const seq = ++taskHitsSeq
+
+  if (!silent) {
+    taskHitsLoading.value = true
+    taskHitsError.value = ''
+    taskHitMap.value = null
+  }
+
+  try {
+    const dateQuery = toWorkItemDateQuery(taskDateFilter.value)
+    const rows = await api.listWorkItemProjectCounts(dateQuery, ctrl.signal)
+    if (ctrl.signal.aborted || seq !== taskHitsSeq) return
+    const nextMap = new Map<number, number>()
+    for (const item of Array.isArray(rows) ? rows : []) {
+      const pid = Number(item.project_id)
+      const cnt = Number(item.count)
+      if (pid > 0 && cnt > 0) {
+        nextMap.set(pid, cnt)
+      }
+    }
+    taskHitMap.value = nextMap
+    taskHitsError.value = ''
+  } catch (err) {
+    if (ctrl.signal.aborted || seq !== taskHitsSeq) return
+    if (!silent || (err instanceof ApiError && (err.status === 401 || err.status === 403))) {
+      taskHitMap.value = null
+    }
+    taskHitsError.value =
+      err instanceof ApiError && err.message
+        ? err.message
+        : err instanceof Error && err.message
+          ? err.message
+          : '加载任务日期命中项目失败，请重试'
+  } finally {
+    if (seq === taskHitsSeq) {
+      taskHitsLoading.value = false
+      taskHitsAbortCtrl = null
+    }
+  }
 }
 
 let loadSequence = 0
@@ -113,9 +284,19 @@ async function loadData(silent = false) {
   if (!silent) loading.value = true
   try {
     const rows = await api.listProjects(silent ? 'fresh' : 'navigation')
-    if (seq === loadSequence) allProjects.value = rows
+    if (seq === loadSequence) {
+      allProjects.value = rows
+      listError.value = ''
+    }
   } catch (err) {
-    if (seq === loadSequence) store.notifyError(err, '加载项目列表失败')
+    if (seq === loadSequence) {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        allProjects.value = []
+      }
+      listError.value = allProjects.value.length
+        ? '刷新项目列表失败，当前显示上次加载结果。'
+        : '加载项目列表失败。'
+    }
   } finally {
     if (seq === loadSequence) loading.value = false
   }
@@ -153,46 +334,102 @@ function isEventsProject(proj: Project): boolean {
 
 const peopleOptions = computed(() => store.selectableBusinessPeople.value)
 
-function applySearch() {
+const healthCounts = computed(() => {
+  const counts: Record<ProjectHealthLevel, number> = {
+    normal: 0,
+    attention: 0,
+    risk: 0,
+    severe: 0
+  }
+  for (const p of projects.value) {
+    if (activeGroupId.value !== null && p.group_id !== activeGroupId.value) continue
+    const info = healthOf(p)
+    if (info) counts[info.level] += 1
+  }
+  return counts
+})
+
+function applySearch(syncUrl = false) {
   appliedFilter.keyword = draftFilter.keyword.trim()
+  if (!appliedFilter.keyword) searchHealthReasons.value = false
   appliedFilter.reporter = draftFilter.reporter
   appliedFilter.follower = draftFilter.follower
   appliedFilter.status = draftFilter.status
+  appliedFilter.health = draftFilter.health
   projectPagination.resetPage()
+  if (syncUrl && activeTopTab.value === 'list') {
+    void router.replace(currentListLocation())
+  }
+}
+
+function onHealthSelectChange() {
+  applySearch(true)
+}
+
+function onTaskDateFilterChange(next: UnifiedDateFilterState) {
+  taskDateFilter.value = next
+  projectPagination.resetPage()
+  if (activeTopTab.value === 'list') {
+    void router.replace(currentListLocation())
+  }
 }
 
 function resetFilters() {
+  searchHealthReasons.value = false
   draftFilter.keyword = ''
   draftFilter.reporter = ''
   draftFilter.follower = ''
   draftFilter.status = ''
+  draftFilter.health = ''
   appliedFilter.keyword = ''
   appliedFilter.reporter = ''
   appliedFilter.follower = ''
   appliedFilter.status = ''
+  appliedFilter.health = ''
   activeGroupId.value = null
   quickMine.value = false
+  taskDateFilter.value = defaultDateFilterState()
   projectPagination.resetPage()
+  const preserved: Record<string, string> = {}
+  if (typeof route.query.event_start_date === 'string' && route.query.event_start_date) {
+    preserved.event_start_date = route.query.event_start_date
+  }
+  if (typeof route.query.event_end_date === 'string' && route.query.event_end_date) {
+    preserved.event_end_date = route.query.event_end_date
+  }
   if (Object.keys(route.query).length > 0) {
-    router.replace({ path: '/projects' })
+    void router.replace({ path: '/projects', query: preserved })
   }
 }
 
 function currentListLocation() {
-  const query = { ...route.query }
+  const query: Record<string, unknown> = { ...route.query }
   delete query.keyword
   delete query.tab
+  delete query.health
   if (query.filter === 'mine') delete query.filter
+  delete query.task_date_by
+  delete query.task_date_preset
+  delete query.task_date_from
+  delete query.task_date_to
+  delete query.date_by
+  delete query.date_preset
+  delete query.date_from
+  delete query.date_to
+  const taskDateQuery = serializeDateFilterToQuery(taskDateFilter.value, 'task_')
   return {
     path: '/projects',
     query: {
-      ...query,
+      ...(query as Record<string, string | undefined>),
       group_id: activeGroupId.value ?? undefined,
       q: appliedFilter.keyword || undefined,
+      search: searchHealthReasons.value ? 'health' : undefined,
       reporter: appliedFilter.reporter || undefined,
       follower: appliedFilter.follower || undefined,
       status: appliedFilter.status || (quickMine.value ? 'all' : undefined),
-      mine: quickMine.value ? '1' : undefined
+      health: appliedFilter.health || undefined,
+      mine: quickMine.value ? '1' : undefined,
+      ...taskDateQuery
     }
   }
 }
@@ -201,12 +438,44 @@ function switchTopTab(tab: TopTab) {
   if (activeTopTab.value === tab) return
   activeTopTab.value = tab
   closeFollowersPopover(false)
+  closeHealthPopover(false)
   if (tab === 'summaries') {
     router.replace({ path: '/projects', query: { tab: 'summaries' } })
+  } else if (tab === 'analytics') {
+    router.replace({
+      path: '/projects',
+      query: {
+        tab: 'analytics',
+        health: appliedFilter.health || undefined
+      }
+    })
   } else {
     projectPagination.resetPage()
     router.replace(currentListLocation())
   }
+}
+
+function onAnalyticsHealthSync(nextHealth: TableHealthFilter) {
+  draftFilter.health = nextHealth
+  appliedFilter.health = nextHealth
+  router.replace({
+    path: '/projects',
+    query: {
+      tab: 'analytics',
+      health: nextHealth || undefined
+    }
+  })
+}
+
+function onAnalyticsViewInList(nextHealth: TableHealthFilter, keyword: string) {
+  void router.replace({
+    path: '/projects',
+    query: {
+      health: nextHealth || undefined,
+      q: keyword || undefined,
+      search: keyword ? 'health' : undefined
+    }
+  })
 }
 
 function selectGroup(gid: number | null) {
@@ -218,6 +487,9 @@ function selectGroup(gid: number | null) {
 function toggleQuickMine() {
   quickMine.value = !quickMine.value
   projectPagination.resetPage()
+  if (activeTopTab.value === 'list') {
+    void router.replace(currentListLocation())
+  }
 }
 
 const hasActiveSearchFilters = computed(() => {
@@ -226,7 +498,9 @@ const hasActiveSearchFilters = computed(() => {
       appliedFilter.reporter ||
       appliedFilter.follower ||
       appliedFilter.status ||
-      quickMine.value
+      appliedFilter.health ||
+      quickMine.value ||
+      isTaskDateActive.value
   )
 })
 
@@ -251,10 +525,15 @@ const filteredProjects = computed(() => {
     if (appliedFilter.status && p.status !== appliedFilter.status) {
       return false
     }
+    if (appliedFilter.health === 'abnormal') {
+      if (!isValidHealthLevel(p.health) || p.health === 'normal') return false
+    } else if (appliedFilter.health && p.health !== appliedFilter.health) {
+      return false
+    }
     if (kw) {
       const matchName = p.name.toLowerCase().includes(kw)
-      const matchMs = p.milestone_titles.some(title => title.toLowerCase().includes(kw))
-      if (!matchName && !matchMs) return false
+      const fields = searchHealthReasons.value ? p.health_reasons ?? [] : p.milestone_titles
+      if (!matchName && !fields.some((text) => text.toLowerCase().includes(kw))) return false
     }
     return true
   })
@@ -294,6 +573,111 @@ const followersPopoverStyle = reactive<{ top: string; left: string }>({
   top: '0px',
   left: '0px'
 })
+
+interface HealthPopoverState {
+  projectId: number
+  projectName: string
+  level: ProjectHealthLevel
+  label: string
+  reasons: string[]
+  daysSinceUpdate: number | null
+  triggerEl: HTMLElement
+}
+
+const healthPopoverId = useId()
+const healthPopoverTitleId = useId()
+const healthPopoverRef = ref<HTMLElement | null>(null)
+const activeHealthPopover = ref<HealthPopoverState | null>(null)
+const healthPopoverStyle = reactive<{ top: string; left: string }>({
+  top: '0px',
+  left: '0px'
+})
+
+function isHealthPopoverOpen(projectId: number): boolean {
+  return Boolean(activeHealthPopover.value && activeHealthPopover.value.projectId === projectId)
+}
+
+function positionHealthPopover() {
+  const cur = activeHealthPopover.value
+  const pop = healthPopoverRef.value
+  if (!cur || !pop) return
+  const rect = cur.triggerEl.getBoundingClientRect()
+  const popRect = pop.getBoundingClientRect()
+  const popW = popRect.width || 276
+  const popH = popRect.height || 136
+  const margin = 12
+  const gap = 6
+
+  const spaceBelow = window.innerHeight - rect.bottom - margin
+  const spaceAbove = rect.top - margin
+  let top = rect.bottom + gap
+  if (spaceBelow < popH + gap && spaceAbove > spaceBelow) {
+    top = Math.max(margin, rect.top - popH - gap)
+  } else {
+    top = Math.min(top, Math.max(margin, window.innerHeight - popH - margin))
+  }
+
+  let left = rect.left
+  const maxLeft = Math.max(margin, window.innerWidth - popW - margin)
+  left = Math.min(Math.max(margin, left), maxLeft)
+
+  healthPopoverStyle.top = `${Math.round(top)}px`
+  healthPopoverStyle.left = `${Math.round(left)}px`
+}
+
+function closeHealthPopover(restoreFocus = false) {
+  const cur = activeHealthPopover.value
+  if (!cur) return
+  const pop = healthPopoverRef.value
+  try {
+    if (pop && typeof pop.hidePopover === 'function' && pop.matches(':popover-open')) {
+      pop.hidePopover()
+    }
+  } catch {
+    // ignore if browser lacks popover support or already hidden
+  }
+  const triggerEl = cur.triggerEl
+  activeHealthPopover.value = null
+  if (restoreFocus && triggerEl.isConnected) {
+    triggerEl.focus({ preventScroll: true })
+  }
+}
+
+async function toggleHealthPopover(proj: Project, event: MouseEvent) {
+  const triggerEl = event.currentTarget as HTMLElement | null
+  if (!triggerEl) return
+
+  if (isHealthPopoverOpen(proj.id)) {
+    closeHealthPopover(false)
+    return
+  }
+
+  closeFollowersPopover(false)
+  const info = healthOf(proj)
+  if (!info) return
+  activeHealthPopover.value = {
+    projectId: proj.id,
+    projectName: proj.name,
+    level: info.level,
+    label: info.label,
+    reasons: info.reasons,
+    daysSinceUpdate: info.daysSinceUpdate,
+    triggerEl
+  }
+
+  await nextTick()
+  const pop = healthPopoverRef.value
+  if (!pop || !activeHealthPopover.value) return
+  try {
+    if (typeof pop.showPopover === 'function' && !pop.matches(':popover-open')) {
+      pop.showPopover()
+    }
+  } catch {
+    // fallback to fixed teleported overlay
+  }
+  positionHealthPopover()
+  pop.focus({ preventScroll: true })
+}
 
 function reporterName(proj: Project): string {
   const fromApi = proj.reporter_name?.trim()
@@ -389,6 +773,7 @@ async function toggleFollowersPopover(
     return
   }
 
+  closeHealthPopover(false)
   activeFollowersPopover.value = {
     projectId: proj.id,
     projectName: proj.name,
@@ -413,50 +798,84 @@ async function toggleFollowersPopover(
 }
 
 function onGlobalPointerDown(event: PointerEvent) {
-  const cur = activeFollowersPopover.value
-  if (!cur) return
   const target = event.target as Node | null
   if (!target) return
-  if (followersPopoverRef.value?.contains(target) || cur.triggerEl.contains(target)) {
-    return
+  const curFollowers = activeFollowersPopover.value
+  if (
+    curFollowers &&
+    !followersPopoverRef.value?.contains(target) &&
+    !curFollowers.triggerEl.contains(target)
+  ) {
+    closeFollowersPopover(false)
   }
-  closeFollowersPopover(false)
+  const curHealth = activeHealthPopover.value
+  if (
+    curHealth &&
+    !healthPopoverRef.value?.contains(target) &&
+    !curHealth.triggerEl.contains(target)
+  ) {
+    closeHealthPopover(false)
+  }
 }
 
 function onGlobalKeyDown(event: KeyboardEvent) {
-  if (event.key === 'Escape' && activeFollowersPopover.value) {
-    event.preventDefault()
-    event.stopPropagation()
-    closeFollowersPopover(true)
+  if (event.key === 'Escape') {
+    if (activeHealthPopover.value) {
+      event.preventDefault()
+      event.stopPropagation()
+      closeHealthPopover(true)
+      return
+    }
+    if (activeFollowersPopover.value) {
+      event.preventDefault()
+      event.stopPropagation()
+      closeFollowersPopover(true)
+    }
   }
 }
 
 function onGlobalScroll(event: Event) {
-  if (!activeFollowersPopover.value) return
   const target = event.target
-  if (target instanceof Node && followersPopoverRef.value?.contains(target)) {
-    return
+  if (activeFollowersPopover.value) {
+    if (!(target instanceof Node && followersPopoverRef.value?.contains(target))) {
+      closeFollowersPopover(false)
+    }
   }
-  closeFollowersPopover(false)
+  if (activeHealthPopover.value) {
+    if (!(target instanceof Node && healthPopoverRef.value?.contains(target))) {
+      closeHealthPopover(false)
+    }
+  }
 }
 
 function onWindowResize() {
   if (activeFollowersPopover.value) {
     closeFollowersPopover(false)
   }
+  if (activeHealthPopover.value) {
+    closeHealthPopover(false)
+  }
 }
 
 async function goDetail(projectId: number) {
   closeFollowersPopover(false)
+  closeHealthPopover(false)
   const returnPath = router.resolve(currentListLocation()).fullPath
   if (route.fullPath !== returnPath) await router.replace(returnPath)
   const detailLoc = buildProjectDetailLocation(projectId, { from: returnPath })
+  const project = projects.value.find((row) => row.id === projectId)
+  if (project && isTaskDateActive.value) {
+    const events = isEventsProject(project)
+    detailLoc.query.tab = events ? 'events' : 'milestones'
+    Object.assign(detailLoc.query, serializeDateFilterToQuery(taskDateFilter.value, events ? 'rem_' : ''))
+  }
   router.push({ ...detailLoc, state: { projectListReturn: returnPath } })
 }
 
 function openCreateDrawer() {
   if (!store.canCreateProject.value) return
   closeFollowersPopover(false)
+  closeHealthPopover(false)
   editingProject.value = null
   drawerOpen.value = true
 }
@@ -464,6 +883,7 @@ function openCreateDrawer() {
 function openEditDrawer(proj: Project) {
   if (!store.canManageProject(proj)) return
   closeFollowersPopover(false)
+  closeHealthPopover(false)
   editingProject.value = proj
   drawerOpen.value = true
 }
@@ -471,6 +891,7 @@ function openEditDrawer(proj: Project) {
 function openArchiveModal(proj: Project) {
   if (!store.canManageProject(proj)) return
   closeFollowersPopover(false)
+  closeHealthPopover(false)
   archiveModal.project = proj
   archiveModal.targetStatus = 'completed'
   archiveModal.open = true
@@ -521,6 +942,7 @@ async function restoreActive(proj: Project) {
 function openDeleteModal(proj: ProjectListItem) {
   if (!store.canDeleteProject(proj)) return
   closeFollowersPopover(false)
+  closeHealthPopover(false)
   deleteModal.project = proj
   deleteModal.confirmName = ''
   deleteModal.error = ''
@@ -556,7 +978,7 @@ async function confirmDeleteProject() {
 function onDrawerSaved(saved: Project) {
   if (store.isArchivedProject(saved)) {
     allProjects.value = allProjects.value.map((item) =>
-      item.id === saved.id ? { ...item, status: saved.status } : item
+      item.id === saved.id ? { ...item, status: saved.status, archived_at: saved.archived_at } : item
     )
     store.toast('已归档，移入归档管理', 'info')
   }
@@ -565,17 +987,47 @@ function onDrawerSaved(saved: Project) {
 
 
 watch(
+  taskDateQuerySignature,
+  () => {
+    void loadTaskDateHits(false)
+  },
+  { immediate: true }
+)
+
+watch(
+  [() => store.state.user?.id, () => store.state.user?.role],
+  ([nextUid, role]) => {
+    ++loadSequence
+    cancelTaskHitsRequest()
+    closeFollowersPopover(false)
+    closeHealthPopover(false)
+    allProjects.value = []
+    listError.value = ''
+    taskHitMap.value = null
+    taskHitsError.value = ''
+    if (nextUid && role !== 'pending') {
+      void loadData(false)
+      if (isDateFilterActive(taskDateFilter.value)) {
+        void loadTaskDateHits(false)
+      }
+    }
+  }
+)
+
+watch(
   () => route.query,
   () => {
     closeFollowersPopover(false)
+    closeHealthPopover(false)
     syncQueryToFilters()
   }
 )
 
 watch(
-  [activeGroupId, quickMine, () => appliedFilter.keyword, () => appliedFilter.reporter, () => appliedFilter.follower, () => appliedFilter.status, projects, projectPagination.page, projectPagination.pageSize],
+  [activeGroupId, quickMine, () => appliedFilter.keyword, () => appliedFilter.reporter, () => appliedFilter.follower, () => appliedFilter.status, () => appliedFilter.health, projects, projectPagination.page, projectPagination.pageSize],
   () => {
     closeFollowersPopover(false)
+    closeHealthPopover(false)
   }
 )
 
@@ -595,14 +1047,20 @@ onMounted(() => {
   window.addEventListener('scroll', onGlobalScroll, true)
   window.addEventListener('resize', onWindowResize)
   offLiveSync = store.onLiveSync((ev) => {
-    if (ev.kind === 'project' || ev.kind === 'todo' || ev.kind === 'catalog' || ev.kind === 'event') {
+    if (ev.kind === 'project' || ev.kind === 'todo' || ev.kind === 'catalog' ||
+        ev.kind === 'event' || ev.kind === 'meeting' || ev.kind === 'summary') {
       loadData(true)
+      if (isDateFilterActive(taskDateFilter.value)) {
+        void loadTaskDateHits(true)
+      }
     }
   })
 })
 
 onBeforeUnmount(() => {
+  cancelTaskHitsRequest()
   closeFollowersPopover(false)
+  closeHealthPopover(false)
   document.removeEventListener('pointerdown', onGlobalPointerDown)
   window.removeEventListener('keydown', onGlobalKeyDown, true)
   window.removeEventListener('scroll', onGlobalScroll, true)
@@ -650,13 +1108,35 @@ onBeforeUnmount(() => {
       >
         项目总结
       </button>
+      <button
+        type="button"
+        role="tab"
+        class="tab"
+        :class="{ active: activeTopTab === 'analytics' }"
+        :aria-selected="activeTopTab === 'analytics'"
+        @click="switchTopTab('analytics')"
+      >
+        管理分析
+      </button>
     </div>
 
-    <template v-if="activeTopTab === 'summaries'">
+    <div v-if="listError && activeTopTab !== 'analytics'" class="panel mb-3 flex items-center gap-2" role="alert">
+      <span>{{ listError }}</span>
+      <button class="btn btn-sm" type="button" :disabled="loading" @click="loadData()">重试</button>
+    </div>
+    <template v-if="activeTopTab === 'summaries' && (!listError || allProjects.length)">
       <ProjectSummariesHub :projects="allProjects" />
     </template>
 
-    <template v-else>
+    <template v-else-if="activeTopTab === 'analytics'">
+      <ProjectAnalyticsPanel
+        :health-filter="appliedFilter.health"
+        @update:health-filter="onAnalyticsHealthSync"
+        @view-in-list="onAnalyticsViewInList"
+      />
+    </template>
+
+    <template v-else-if="!listError || allProjects.length">
     <ProjectNavigator
       :group-id="activeGroupId"
       :groups="groupCapsules"
@@ -667,30 +1147,45 @@ onBeforeUnmount(() => {
     />
 
     <!-- 筛选栏 -->
-    <form class="filter-bar" @submit.prevent="applySearch">
+    <form class="filter-bar" @submit.prevent="applySearch(true)">
       <input
         v-model="draftFilter.keyword"
         type="text"
         class="input"
-        placeholder="搜索项目名或里程碑"
-        @input="applySearch"
+        :placeholder="searchHealthReasons ? '搜索项目或风险依据' : '搜索项目名或里程碑'"
+        :aria-label="searchHealthReasons ? '搜索项目或风险依据' : '搜索项目名或里程碑'"
+        @input="applySearch(false)"
+        @change="applySearch(true)"
       />
-      <select v-model="draftFilter.reporter" class="select filter-select-person" @change="applySearch">
+      <select v-model="draftFilter.reporter" class="select filter-select-person" @change="applySearch(true)">
         <option value="">全部汇报人</option>
         <option v-for="p in peopleOptions" :key="p.id" :value="p.id">
           {{ p.name }}
         </option>
       </select>
-      <select v-model="draftFilter.follower" class="select filter-select-person" @change="applySearch">
+      <select v-model="draftFilter.follower" class="select filter-select-person" @change="applySearch(true)">
         <option value="">全部跟进人</option>
         <option v-for="p in peopleOptions" :key="p.id" :value="p.id">
           {{ p.name }}
         </option>
       </select>
-      <select v-model="draftFilter.status" class="select filter-select-status" @change="applySearch">
+      <select v-model="draftFilter.status" class="select filter-select-status" @change="applySearch(true)">
         <option value="">全部状态</option>
         <option value="active">进行中</option>
         <option value="not_started">未开始</option>
+      </select>
+      <select
+        v-model="draftFilter.health"
+        class="select filter-select-health"
+        aria-label="健康状态筛选"
+        @change="onHealthSelectChange"
+      >
+        <option value="">全部健康状态</option>
+        <option value="abnormal">需关注 ({{ healthCounts.attention + healthCounts.risk + healthCounts.severe }})</option>
+        <option value="normal">正常 ({{ healthCounts.normal }})</option>
+        <option value="attention">关注 ({{ healthCounts.attention }})</option>
+        <option value="risk">风险 ({{ healthCounts.risk }})</option>
+        <option value="severe">严重 ({{ healthCounts.severe }})</option>
       </select>
       <button
         type="button"
@@ -704,13 +1199,53 @@ onBeforeUnmount(() => {
       <button type="button" class="btn" @click="resetFilters">重置</button>
     </form>
 
+    <UnifiedDateFilterBar
+      v-model="taskDateFilter"
+      label="任务日期"
+      compact
+      class="mb-3"
+      @change="onTaskDateFilterChange"
+    />
+
+    <div
+      v-if="isTaskDateActive && taskHitsError"
+      class="panel mb-3 flex items-center justify-between gap-2 task-hit-error-banner"
+      role="alert"
+    >
+      <span>{{ taskHitsError }}</span>
+      <button
+        type="button"
+        class="btn btn-sm"
+        :disabled="taskHitsLoading"
+        @click="loadTaskDateHits(false)"
+      >
+        {{ taskHitsLoading ? '重试中…' : '重试' }}
+      </button>
+    </div>
+
     <!-- 列表表格 -->
     <div class="panel" style="padding: 0; overflow: hidden">
-      <div v-if="loading" style="padding: var(--sp-6)">
+      <div v-if="loading || (isTaskDateActive && taskHitsLoading && !taskHitMap)" style="padding: var(--sp-6)">
         <div class="skeleton" style="width: 45%" />
         <div class="skeleton" style="width: 90%" />
         <div class="skeleton" style="width: 75%" />
         <div class="skeleton" style="width: 60%" />
+      </div>
+
+      <div
+        v-else-if="isTaskDateActive && taskHitsError && !taskHitMap"
+        class="empty"
+      >
+        <div class="ico">!</div>
+        <p>{{ taskHitsError }}</p>
+        <button
+          type="button"
+          class="btn btn-primary btn-sm"
+          :disabled="taskHitsLoading"
+          @click="loadTaskDateHits(false)"
+        >
+          {{ taskHitsLoading ? '重试中…' : '重试加载' }}
+        </button>
       </div>
 
       <div
@@ -729,7 +1264,7 @@ onBeforeUnmount(() => {
             + 新建项目
           </button>
         </template>
-        <template v-else-if="!hasActiveSearchFilters && projects.length === 0">
+        <template v-else-if="!hasActiveSearchFilters && nonArchivedProjects.length === 0">
           <p>当前还没有任何项目</p>
           <button
             v-if="store.canCreateProject.value"
@@ -754,6 +1289,7 @@ onBeforeUnmount(() => {
               <th class="col-reporter col-compact-hide">汇报人</th>
               <th class="col-followers col-compact-hide">跟进人</th>
               <th class="col-summary">{{ summaryHeading }}</th>
+              <th class="col-health">健康度</th>
               <th class="col-status">状态</th>
               <th class="col-op">操作</th>
             </tr>
@@ -769,6 +1305,13 @@ onBeforeUnmount(() => {
                 <div class="pname-row">
                   <span class="pname">{{ p.name }}</span>
                   <span v-if="isEventsProject(p)" class="tag tag-processing">事件维护</span>
+                  <span
+                    v-if="isTaskDateActive && (taskHitMap?.get(p.id) ?? 0) > 0"
+                    class="tag tag-processing t-num"
+                    :title="`当前任务日期筛选下命中 ${taskHitMap?.get(p.id) ?? 0} 项任务`"
+                  >
+                    命中任务 {{ taskHitMap?.get(p.id) ?? 0 }}
+                  </span>
                   <span
                     v-if="p.risk"
                     class="tag tag-warning"
@@ -894,6 +1437,40 @@ onBeforeUnmount(() => {
                 </dl>
               </td>
 
+              <td class="col-health" @click.stop>
+                <template v-if="healthOf(p)">
+                  <button
+                    type="button"
+                    class="health-trigger"
+                    :class="[`ht-${healthOf(p)!.level}`, { active: isHealthPopoverOpen(p.id) }]"
+                    aria-haspopup="dialog"
+                    :aria-expanded="isHealthPopoverOpen(p.id)"
+                    :aria-controls="isHealthPopoverOpen(p.id) ? healthPopoverId : undefined"
+                    :aria-label="`查看${p.name}的健康度判断依据：${healthOf(p)!.label}`"
+                    @click.stop="toggleHealthPopover(p, $event)"
+                    @keydown.stop
+                  >
+                    <span
+                      class="health-dot"
+                      :class="`hd-${healthOf(p)!.level}`"
+                      aria-hidden="true"
+                    />
+                    <span>{{ healthOf(p)!.label }}</span>
+                  </button>
+                  <div
+                    v-if="
+                      p.days_since_update !== null &&
+                      p.days_since_update !== undefined &&
+                      p.days_since_update >= 14
+                    "
+                    class="health-stale-sub t-num"
+                  >
+                    {{ p.days_since_update }} 天未更新
+                  </div>
+                </template>
+                <span v-else class="t-3">—</span>
+              </td>
+
               <td class="col-status">
                 <span class="tag" :class="projectStatusTagClass(p.status)">
                   {{ projectStatusLabel(p.status) }}
@@ -1008,6 +1585,69 @@ onBeforeUnmount(() => {
       </div>
     </Teleport>
 
+    <!-- 项目健康度判断依据弹层（Teleport + 原生 Top-Layer Popover） -->
+    <Teleport to="body">
+      <div
+        v-if="activeHealthPopover"
+        :id="healthPopoverId"
+        ref="healthPopoverRef"
+        popover="manual"
+        class="health-popover"
+        role="dialog"
+        :aria-labelledby="healthPopoverTitleId"
+        tabindex="-1"
+        :style="healthPopoverStyle"
+        @click.stop
+        @keydown.esc.stop.prevent="closeHealthPopover(true)"
+      >
+        <div class="health-popover-hd">
+          <div :id="healthPopoverTitleId" class="health-popover-title">
+            <span>健康度判断依据</span>
+            <span class="health-pop-badge" :class="`hpb-${activeHealthPopover.level}`">
+              <span
+                class="health-dot"
+                :class="`hd-${activeHealthPopover.level}`"
+                aria-hidden="true"
+              />
+              <span>{{ activeHealthPopover.label }}</span>
+            </span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-text followers-popover-close"
+            aria-label="关闭健康度说明"
+            @click="closeHealthPopover(true)"
+          >
+            ✕
+          </button>
+        </div>
+        <div class="health-popover-proj ellipsis" :title="activeHealthPopover.projectName">
+          {{ activeHealthPopover.projectName }}
+        </div>
+        <div
+          v-if="activeHealthPopover.daysSinceUpdate !== null"
+          class="health-popover-age t-num"
+          :class="{ stale: activeHealthPopover.daysSinceUpdate >= 14 }"
+        >
+          最近更新：{{
+            activeHealthPopover.daysSinceUpdate <= 0
+              ? '今天已更新'
+              : `距今 ${activeHealthPopover.daysSinceUpdate} 天未更新`
+          }}
+        </div>
+        <ul v-if="activeHealthPopover.reasons.length > 0" class="health-popover-reasons">
+          <li
+            v-for="(reason, idx) in activeHealthPopover.reasons"
+            :key="idx"
+            class="health-popover-reason"
+          >
+            {{ reason }}
+          </li>
+        </ul>
+        <div v-else class="t-xs t-3">暂无具体判断依据</div>
+      </div>
+    </Teleport>
+
     <!-- 新建/编辑项目抽屉 -->
     <ProjectFormDrawer
       :open="drawerOpen"
@@ -1112,7 +1752,8 @@ onBeforeUnmount(() => {
 .project-top-tabs .tab {
   white-space: nowrap;
 }
-.delete-error-banner {
+.delete-error-banner,
+.task-hit-error-banner {
   background: var(--error-bg);
   border: 1px solid var(--error-border);
   color: var(--error-text);
@@ -1125,7 +1766,10 @@ onBeforeUnmount(() => {
   width: clamp(156px, 10.5em, 240px);
 }
 .filter-select-status {
-  width: clamp(144px, 9.5em, 210px);
+  width: clamp(136px, 9em, 196px);
+}
+.filter-select-health {
+  width: clamp(156px, 10.5em, 220px);
 }
 .filter-mine-chip {
   min-height: var(--ctl-md);
@@ -1153,7 +1797,7 @@ onBeforeUnmount(() => {
   width: clamp(88px, 6.2em, 136px);
 }
 .project-table .col-followers {
-  width: clamp(176px, 12.5em, 260px);
+  width: clamp(152px, 11em, 236px);
 }
 .reporter-name,
 .follower-single {
@@ -1226,8 +1870,88 @@ onBeforeUnmount(() => {
   background: var(--bg-card);
 }
 .project-table .col-summary {
-  width: clamp(290px, 31%, 540px);
+  width: clamp(244px, 26%, 468px);
   white-space: normal;
+}
+.project-table .col-health {
+  width: clamp(118px, 8.4em, 152px);
+  white-space: nowrap;
+}
+.health-trigger {
+  --ht-risk-dot: color-mix(in srgb, var(--warning) 52%, var(--error) 48%);
+  --ht-risk-bg: color-mix(in srgb, var(--warning-bg) 55%, var(--error-bg) 45%);
+  --ht-risk-border: color-mix(in srgb, var(--warning-border) 50%, var(--error-border) 50%);
+  --ht-risk-text: color-mix(in srgb, var(--warning-text) 46%, var(--error-text) 54%);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: var(--ctl-xs);
+  padding: 0.14em var(--sp-2);
+  border-radius: var(--radius-full);
+  border: 1px solid transparent;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: box-shadow 0.15s ease, transform 0.12s ease, border-color 0.15s ease;
+}
+.health-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.health-dot.hd-normal {
+  background: var(--success);
+}
+.health-dot.hd-attention {
+  background: var(--warning);
+}
+.health-dot.hd-risk {
+  background: var(--ht-risk-dot);
+}
+.health-dot.hd-severe {
+  background: var(--error);
+}
+.health-trigger:hover,
+.health-trigger.active {
+  box-shadow: var(--shadow-1);
+  transform: translateY(-1px);
+}
+.health-trigger:active {
+  transform: translateY(0);
+}
+.health-trigger:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+.health-trigger.ht-normal {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+.health-trigger.ht-attention {
+  background: var(--warning-bg);
+  border-color: var(--warning-border);
+  color: var(--warning-text);
+}
+.health-trigger.ht-risk {
+  background: var(--ht-risk-bg);
+  border-color: var(--ht-risk-border);
+  color: var(--ht-risk-text);
+}
+.health-trigger.ht-severe {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+  color: var(--error-text);
+}
+.health-stale-sub {
+  margin-top: 3px;
+  font-size: var(--fs-xs);
+  color: var(--warning-text);
+  line-height: 1.25;
+  white-space: nowrap;
 }
 .project-summary {
   display: grid;
@@ -1272,10 +1996,10 @@ onBeforeUnmount(() => {
   color: var(--info-text);
 }
 .project-table .col-status {
-  width: clamp(88px, 6em, 132px);
+  width: clamp(82px, 5.8em, 120px);
 }
 .project-table .col-op {
-  width: clamp(190px, 13.5em, 270px);
+  width: clamp(176px, 12.8em, 256px);
 }
 .pname-row {
   display: flex;
@@ -1369,7 +2093,10 @@ onBeforeUnmount(() => {
     display: flex;
   }
   .project-table .col-summary {
-    width: 36%;
+    width: 30%;
+  }
+  .project-table .col-health {
+    width: clamp(106px, 7.6em, 132px);
   }
   .project-table .col-status {
     width: clamp(78px, 5.5em, 112px);
@@ -1382,6 +2109,34 @@ onBeforeUnmount(() => {
     flex-wrap: wrap;
     gap: 4px 10px;
   }
+}
+
+@container (max-width: 680px) {
+  .project-table, .project-table tbody { display: block; }
+  .project-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .project-table .project-row {
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr);
+    align-items: center;
+    gap: 10px var(--sp-3);
+    padding: var(--sp-3);
+    border-bottom: 1px solid var(--border);
+  }
+  .project-table .project-row td {
+    width: auto;
+    padding: 0;
+    border: 0;
+  }
+  .project-table .col-name, .project-table .col-summary {
+    grid-column: 1 / -1;
+  }
+  .project-table .pname { font-weight: 600; }
 }
 </style>
 
@@ -1460,5 +2215,125 @@ onBeforeUnmount(() => {
   margin-top: var(--sp-2);
   padding-top: var(--sp-2);
   border-top: 1px solid var(--border-2);
+}
+.health-popover {
+  --hpb-risk-dot: color-mix(in srgb, var(--warning) 52%, var(--error) 48%);
+  --hpb-risk-bg: color-mix(in srgb, var(--warning-bg) 55%, var(--error-bg) 45%);
+  --hpb-risk-border: color-mix(in srgb, var(--warning-border) 50%, var(--error-border) 50%);
+  --hpb-risk-text: color-mix(in srgb, var(--warning-text) 46%, var(--error-text) 54%);
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  z-index: 86;
+  width: max-content;
+  min-width: clamp(220px, 16em, 300px);
+  max-width: min(clamp(300px, 24em, 400px), calc(100vw - 24px));
+  padding: var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-2);
+  color: var(--text-1);
+  user-select: text;
+}
+.health-popover:focus {
+  outline: none;
+}
+.health-popover:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+.health-popover-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding-bottom: var(--sp-2);
+  margin-bottom: var(--sp-2);
+  border-bottom: 1px solid var(--border-2);
+}
+.health-popover-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  color: var(--text-2);
+}
+.health-pop-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px var(--sp-2);
+  border-radius: var(--radius-full);
+  border: 1px solid transparent;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+}
+.health-popover .health-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.health-popover .health-dot.hd-normal {
+  background: var(--success);
+}
+.health-popover .health-dot.hd-attention {
+  background: var(--warning);
+}
+.health-popover .health-dot.hd-risk {
+  background: var(--hpb-risk-dot);
+}
+.health-popover .health-dot.hd-severe {
+  background: var(--error);
+}
+.health-pop-badge.hpb-normal {
+  background: var(--success-bg);
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+.health-pop-badge.hpb-attention {
+  background: var(--warning-bg);
+  border-color: var(--warning-border);
+  color: var(--warning-text);
+}
+.health-pop-badge.hpb-risk {
+  background: var(--hpb-risk-bg);
+  border-color: var(--hpb-risk-border);
+  color: var(--hpb-risk-text);
+}
+.health-pop-badge.hpb-severe {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+  color: var(--error-text);
+}
+.health-popover-proj {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-1);
+  margin-bottom: var(--sp-1);
+}
+.health-popover-age {
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  margin-bottom: var(--sp-2);
+}
+.health-popover-age.stale {
+  color: var(--warning-text);
+  font-weight: 500;
+}
+.health-popover-reasons {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  list-style: disc;
+  padding-left: var(--sp-4);
+}
+.health-popover-reason {
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 </style>

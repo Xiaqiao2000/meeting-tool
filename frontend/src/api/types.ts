@@ -87,6 +87,10 @@ export interface Todo {
   project_id: number
   title: string
   description: string
+  progress?: string
+  outcome?: string
+  impact?: string
+  next_steps?: string
   assignee: string
   assignee_name?: string
   start_date: string | null
@@ -111,7 +115,9 @@ export type JiraTodo = Pick<Todo,
   'id' | 'project_id' | 'title' | 'priority' | 'assignee' | 'start_date' | 'end_date' |
   'jira_key' | 'jira_status' | 'jira_gateway' | 'jira_assignee_account' | 'jira_assignee_name' |
   'sync_state' | 'sync_error'
->
+> & { description?: string }
+
+export type JiraStatusRecord = Pick<Todo, 'id' | 'jira_key' | 'jira_status' | 'sync_state' | 'sync_error'>
 
 export interface TodoListQuery {
   others_only?: boolean
@@ -168,6 +174,9 @@ export interface Project {
   end_date: string | null
   risk: string
   version: number
+  health?: ProjectHealthLevel
+  health_reasons?: string[]
+  days_since_update?: number | null
   milestones?: Milestone[]
   todos?: Todo[]
   stats?: StatsSummary
@@ -231,6 +240,8 @@ export interface EventRemediationTask extends Omit<JiraTodo, 'project_id'> {
   assignee_name: string
   priority: TodoPriority
   due_date: string | null
+  created_at?: string | null
+  completed_at?: string | null
   block_reason: string
   done: boolean
   can_toggle: boolean
@@ -256,6 +267,7 @@ export interface ProjectSummary {
   end_date: string
   progress: string
   risk: string
+  plans?: string
   version: number
   updated_at?: string
   created_by?: string
@@ -263,12 +275,20 @@ export interface ProjectSummary {
 }
 
 export interface ProjectSummaryOverview {
+  as_of?: string
+  warnings?: string[]
   created: number
   completed: number
   open: number
   blocked: number
   overdue: number
   events: number
+  carry?: number
+  involved?: number
+  future?: number
+  fixes?: number
+  reopened?: number
+  unverified?: number
 }
 
 export type ProjectNoteCategory =
@@ -292,10 +312,18 @@ export interface ProjectNoteAttachment {
 export interface ProjectNote {
   id: number
   project_id: number
+  project_name?: string
   title: string
   category: ProjectNoteCategory
   content: string
   pinned: boolean
+  favorite?: boolean
+  tags?: string[]
+  event_ids?: number[]
+  remediation_ids?: number[]
+  jira_keys?: string[]
+  events?: Array<{ id: number; title: string; occurred_at?: string | null }>
+  remediations?: Array<{ id: number; title: string; event_id: number; plan: EventRemediationPlanType }>
   author: string
   author_name: string
   updated_by: string | null
@@ -307,6 +335,9 @@ export interface ProjectNote {
   can_delete: boolean
   can_pin: boolean
   attachments?: ProjectNoteAttachment[]
+  match_excerpt?: string
+  match_fields?: string[]
+  matched_terms?: string[]
 }
 
 export type MeetingKind = 'week' | 'month'
@@ -316,9 +347,12 @@ export type MeetingViewMode = 'preview' | 'reporter' | 'overview'
 export interface MeetingReport {
   progress: string
   risk: string
+  plans?: string
   conclusion: string
   submitted: boolean
   version?: number
+  conclusion_tasks?: MeetingConclusionTask[]
+  conclusion_links?: MeetingConclusionTask[]
 }
 
 export interface MeetingEvent extends ProjectEvent {
@@ -343,11 +377,22 @@ export interface MeetingProject extends Project {
 
 export interface MeetingReviewItem extends Todo {
   current_status: TodoStatus | 'deleted' | string
+  item_kind?: WorkItemKind
+  requirement?: string
+  conclusion?: string
+  execution_text?: string
+  execution_summary?: string
+  days_left?: number | null
+  overdue_days?: number | null
+  event_id?: number | null
+  due_date?: string | null
 }
 
 export interface MeetingReview {
   meeting_id: number | null
   items: MeetingReviewItem[]
+  conclusion_tasks?: MeetingConclusionTask[]
+  conclusion_items?: MeetingReviewItem[]
 }
 
 export interface Meeting {
@@ -459,6 +504,7 @@ export interface JiraCreateOptions {
   estimate_hours: string
   start_date?: string
   end_date?: string
+  description?: string
 }
 
 export interface JiraSubmitResultItem {
@@ -466,4 +512,647 @@ export interface JiraSubmitResultItem {
   state: 'queued' | 'linked' | 'pending' | 'failed' | string
   error?: string
   jira_key?: string | null
+}
+
+// ==================== 季度总结 ====================
+export type QuarterlyScope = 'personal' | 'project'
+export type QuarterlyStatus = 'draft' | 'final'
+export type QuarterlyStyle = 'compact' | 'detail'
+export type QuarterlySectionKey = 'overview' | 'results' | 'risks' | 'plans'
+
+export interface QuarterlyProjectOption {
+  id: number
+  name: string
+  can_write: boolean
+  group_kind?: GroupKind
+  status?: ProjectStatus
+}
+
+export interface QuarterlyMetric {
+  key: string
+  label: string
+  value: number
+}
+
+export interface QuarterlyTopic {
+  key?: string
+  name: string
+  body: string
+  count?: number
+}
+
+export interface QuarterlySection {
+  key: QuarterlySectionKey | string
+  label: string
+  text: string
+  edited: boolean
+  topics?: QuarterlyTopic[]
+}
+
+export interface QuarterlyHistoryEntry {
+  edition: number
+  at: string
+  editor?: string | null
+  editor_name?: string
+}
+
+export interface QuarterlyProjectRow {
+  id: number
+  name: string
+  carry: number
+  created: number
+  involved: number
+  completed: number
+  open: number
+  late: number
+  blocked: number
+  future: number
+  fixes: number
+  reopened?: number
+  unverified?: number
+}
+
+export interface QuarterlySummaryResponse {
+  scope: QuarterlyScope
+  year: number
+  quarter: number
+  project_id: number | null
+  group_kind?: GroupKind
+  title: string
+  start_date: string
+  end_date: string
+  as_of: string
+  ended: boolean
+  can_write: boolean
+  status: QuarterlyStatus
+  version: number
+  edition: number
+  style: QuarterlyStyle
+  metrics: QuarterlyMetric[]
+  project_rows?: QuarterlyProjectRow[]
+  sections: QuarterlySection[]
+  warnings: string[]
+  rules?: string[]
+  history: QuarterlyHistoryEntry[]
+}
+
+export interface QuarterlyEvidenceProjectRef {
+  id: number
+  name: string
+}
+
+export interface QuarterlyEvidenceItem {
+  id: string | number
+  title: string
+  kind: 'task' | 'fix' | 'open' | 'note' | string
+  source: string
+  day: string
+  due_date: string | null
+  late: boolean
+  assignee: string
+  assignee_name?: string
+  projects: QuarterlyEvidenceProjectRef[]
+  status: string
+  incident?: string | null
+  detail?: string
+  time_unverified?: boolean
+  jira_key?: string | null
+}
+
+export interface QuarterlyEvidenceResponse {
+  items: QuarterlyEvidenceItem[]
+  total: number
+  page: number
+  page_size: number
+}
+
+export type QuarterlyWritePayload =
+  | {
+      action: 'save'
+      version: number
+      changes: Record<string, string>
+    }
+  | {
+      action: 'generate'
+      version: number
+      style: QuarterlyStyle
+      reset_keys?: string[]
+    }
+  | {
+      action: 'finalize'
+      version: number
+    }
+  | {
+      action: 'revise'
+      version: number
+    }
+
+// ==================== 统一待办、健康度分析、会议结论、知识库与运行监控 ====================
+export type ProjectHealthLevel = 'normal' | 'attention' | 'risk' | 'severe'
+export type WorkItemKind = 'todo' | 'short_remediation' | 'long_remediation'
+export type WorkItemFilter = 'pending' | 'today' | 'due_soon' | 'overdue' | 'blocked' | 'jira_error'
+
+export interface WorkItem extends Todo {
+  item_kind: WorkItemKind
+  project_name?: string
+  project_names?: string[]
+  project_ids?: number[]
+  event_id?: number | null
+  event_title?: string
+  plan?: EventRemediationPlanType
+  can_toggle?: boolean
+  can_edit?: boolean
+  can_create_jira?: boolean
+  due_date?: string | null
+}
+
+export type DateFilterBy = 'period' | 'created' | 'due' | 'completed' | 'unscheduled'
+export type DateFilterPreset =
+  | 'all'
+  | 'today'
+  | 'this_week'
+  | 'last_week'
+  | 'this_month'
+  | 'last_month'
+  | 'this_quarter'
+  | 'last_quarter'
+  | 'this_year'
+  | '7d'
+  | '30d'
+  | 'custom'
+
+export interface WorkItemListQuery {
+  scope?: 'mine' | 'team' | 'all'
+  others_only?: 1 | boolean
+  project_id?: number
+  archived?: 1 | boolean
+  kind?: 'all' | WorkItemKind
+  status?: TodoStatus | string
+  priority?: TodoPriority | string
+  filter?: WorkItemFilter | string
+  assignee?: string
+  q?: string
+  date_by?: DateFilterBy
+  date_from?: string
+  date_to?: string
+}
+
+export interface MeetingConclusionTask {
+  id: number
+  todo_id?: number
+  item_kind: WorkItemKind
+  project_id: number
+  project_name?: string
+  conclusion?: string
+  title: string
+  assignee: string
+  assignee_name?: string
+  end_date: string | null
+  due_date?: string | null
+  status: 'open' | 'doing' | 'done' | 'deleted' | string
+  done?: boolean
+  overdue: boolean
+  remaining_days: number | null
+  block_reason?: string
+  jira_key: string | null
+  event_id: number | null
+  execution_summary?: string
+  days_left?: number | null
+  overdue_days?: number | null
+}
+
+export type MeetingConclusionLinkPayload =
+  | {
+      project_id: number
+      version: number
+      action: 'link' | 'unlink'
+      item_kind: WorkItemKind
+      todo_id: number
+    }
+  | {
+      project_id: number
+      version: number
+      action: 'create'
+      item_kind: 'todo'
+      todo: {
+        milestone_id: number
+        title: string
+        assignee: string
+        description?: string
+        start_date?: string | null
+        end_date?: string | null
+        priority?: TodoPriority
+        status?: TodoStatus
+        block_reason?: string
+      }
+    }
+  | {
+      project_id: number
+      version: number
+      action: 'create'
+      item_kind: 'short_remediation' | 'long_remediation'
+      event_id: number
+      todo: {
+        plan: EventRemediationPlanType
+        title: string
+        assignee: string
+        priority: TodoPriority
+        due_date: string | null
+        block_reason: string
+      }
+    }
+
+export interface ProjectNoteOptionsResponse {
+  events: Array<{ id: number; title: string }>
+  remediations: Array<{
+    id: number
+    title: string
+    event_id: number
+    plan: EventRemediationPlanType
+  }>
+  jira_keys: string[]
+}
+
+export interface ProjectNoteHistoryEntry {
+  version: number
+  at: string | null
+  editor: string
+  editor_name?: string
+  title: string
+  content: string
+  category: ProjectNoteCategory
+  pinned: boolean
+  tags: string[]
+  event_ids: number[]
+  remediation_ids: number[]
+  jira_keys: string[]
+  attachments: string[]
+  attachments_known?: boolean
+}
+
+export interface ProjectHandoverResponse {
+  project_id: number
+  project_name: string
+  reporter: string
+  reporter_name?: string
+  followers: string[]
+  risk: string
+  counts: {
+    notes: number
+    attachments: number
+    pinned: number
+  }
+  items: ProjectNote[]
+  text: string
+}
+
+export interface KnowledgePageQuery {
+  q?: string
+  smart?: 1 | 0 | boolean
+  project_id?: number
+  category?: ProjectNoteCategory | ''
+  tag?: string
+  favorite?: 1 | boolean
+  pinned?: 1 | boolean
+  page?: number
+  page_size?: number
+}
+
+export interface KnowledgePageResponse {
+  items: ProjectNote[]
+  total: number
+  page: number
+  page_size: number
+}
+
+export interface WorkbenchRow {
+  id: string | number
+  title: string
+  subtitle: string
+  route: string
+}
+
+export interface WorkbenchStatItem {
+  key: string
+  label: string
+  count: number
+  rows: WorkbenchRow[]
+}
+
+export interface WorkbenchGroup {
+  key: 'mine' | 'today' | 'risks' | string
+  label: string
+  items: WorkbenchStatItem[]
+}
+
+export interface WorkbenchOverviewResponse {
+  today: string
+  groups: WorkbenchGroup[]
+}
+
+export interface AnalyticsProjectItem {
+  id: number
+  name: string
+  health: ProjectHealthLevel
+  health_reasons: string[]
+  days_since_update: number | null
+  total: number
+  done: number
+  overdue: number
+  blocked: number
+  due_soon: number
+  rate: number | null
+}
+
+export interface AnalyticsTrendPoint {
+  month: string
+  delayed: number
+  rate: number | null
+}
+
+export interface AnalyticsLoadItem {
+  assignee: string
+  name: string
+  open: number
+  overdue: number
+  blocked: number
+}
+
+export interface AnalyticsOverdueBucket {
+  label: string
+  count: number
+}
+
+export interface AnalyticsStaleProject {
+  id: number
+  name: string
+  days_since_update: number | null
+}
+
+export interface AnalyticsRemediationSummary {
+  total: number
+  done: number
+  rate: number | null
+  short_total: number
+  short_done: number
+  long_total: number
+  long_done: number
+}
+
+export interface AnalyticsRepeatedIncident {
+  title: string
+  count: number
+  projects: Array<{ id: number; name: string }>
+}
+
+export interface AnalyticsOverviewResponse {
+  as_of: string
+  event_counts: { all: number; active: number }
+  health: {
+    normal: number
+    attention: number
+    risk: number
+    severe: number
+  }
+  projects: AnalyticsProjectItem[]
+  trend: AnalyticsTrendPoint[]
+  load: AnalyticsLoadItem[]
+  overdue_distribution: AnalyticsOverdueBucket[]
+  stale_projects: AnalyticsStaleProject[]
+  remediation: AnalyticsRemediationSummary
+  repeated_incidents: AnalyticsRepeatedIncident[]
+  warnings: string[]
+}
+
+export type SystemStatusItemState = 'ok' | 'warning' | 'error' | 'idle'
+
+export interface SystemStatusMetric {
+  label: string
+  value: string | number
+}
+
+export interface SystemStatusItem {
+  key: string
+  label: string
+  state: SystemStatusItemState
+  summary: string
+  last_run_at: string | null
+  last_success_at: string | null
+  last_failure_at: string | null
+  last_error: string
+  metrics: SystemStatusMetric[]
+}
+
+export interface SystemStatusResponse {
+  checked_at: string
+  items: SystemStatusItem[]
+}
+
+// ==================== AI 写作预览、工作总结中心与写作设置 ====================
+export type WritingScene =
+  | 'summary'
+  | 'quarterly'
+  | 'workbench'
+  | 'todos'
+  | 'project'
+  | 'progress'
+  | 'analytics'
+  | 'event'
+  | 'remediation'
+  | 'agenda'
+  | 'minutes'
+  | 'conclusion'
+  | 'knowledge'
+  | 'handover'
+  | 'jira'
+  | 'screen'
+  | 'push'
+
+export type WritingScope = 'personal' | 'project' | 'team'
+export type WritingPeriod = 'day' | 'week' | 'month' | 'quarter' | 'year' | 'custom'
+export type WritingStyle = 'formal' | 'brief' | 'detail' | 'review'
+export type WritingAction = 'generate' | 'shorten' | 'expand' | 'polish' | 'formal' | 'supplement'
+export type WritingSectionKey = 'overview' | 'results' | 'risks' | 'plans'
+
+export interface WritingGeneratePayload {
+  layout?: 'projects'
+  model_id?: string
+  scene: WritingScene
+  scope?: WritingScope
+  project_id?: number | null
+  meeting_id?: number | null
+  event_id?: number | null
+  todo_id?: number | null
+  task_id?: number | null
+  note_id?: number | null
+  note_ids?: number[]
+  draft_title?: string
+  draft_content?: string
+  draft_name?: string
+  draft_message?: string
+  custom_instruction?: string
+  rule_id?: number | null
+  edition?: MinutesEdition
+  revision?: number | null
+  start_date?: string | null
+  end_date?: string | null
+  period?: WritingPeriod
+  style?: WritingStyle
+  section?: WritingSectionKey | string
+  action?: WritingAction
+  text?: string
+  filters?: Record<string, string>
+}
+
+export interface WritingSection {
+  key: WritingSectionKey | string
+  label: string
+  text: string
+  source?: 'llm' | 'records'
+}
+
+export interface WritingCitation {
+  title: string
+  subtitle: string
+  route: string
+}
+
+export interface WorkItemProjectCount {
+  project_id: number
+  count: number
+}
+
+export interface WritingOutlineItem {
+  title: string
+  owner: string
+  due_date: string
+  status: string
+  flags: string[]
+  detail: string
+  route: string
+}
+
+export interface WritingOutlineStage {
+  title: string
+  items: WritingOutlineItem[]
+}
+
+export interface WritingOutlineGroup {
+  title: string
+  urgent: boolean
+  stages: WritingOutlineStage[]
+}
+
+export interface WritingGenerateResponse {
+  layout?: 'projects'
+  title: string
+  scene: WritingScene | string
+  scope: WritingScope | string
+  period: WritingPeriod | string
+  start_date: string
+  end_date: string
+  as_of: string
+  project_id: number | null
+  mode: 'llm' | 'local'
+  // Reports created before generation provenance was recorded only have mode.
+  generation?: {
+    action: WritingAction
+    section: string
+    submitted: number
+    accepted: number
+    limited: boolean
+    model_id?: string
+    model_label?: string
+    failure_detail?: string
+    fallback_from_unavailable?: boolean
+  }
+  stale_during_generation?: boolean
+  style: WritingStyle | string
+  template_name?: string
+  template_version?: string
+  brief?: string
+  analysis?: (WritingSection & { source: 'llm' | 'records' })[]
+  outline?: WritingOutlineGroup[]
+  sections: WritingSection[]
+  project_rows?: QuarterlyProjectRow[]
+  metrics: QuarterlyMetric[]
+  warnings: string[]
+  suggestions: string[]
+  citations: WritingCitation[]
+  digest: string
+  [key: string]: unknown
+}
+
+export interface WritingReportListItem {
+  id: number
+  version: number
+  status: 'draft' | 'final'
+  title: string
+  scope: WritingScope
+  project_id: number | null
+  start_date: string
+  end_date: string
+  period: WritingPeriod | string
+  updated_at: string
+  scene: WritingScene | string
+  preview?: string
+}
+
+export interface QuarterlyHistoryCard {
+  source: 'quarterly'
+  scope: QuarterlyScope
+  project_id: number | null
+  year: number
+  quarter: 1 | 2 | 3 | 4
+  title: string
+  status: 'draft' | 'final'
+  edition: number
+}
+
+export type SummaryHistoryItem = WritingReportListItem | QuarterlyHistoryCard
+
+export interface WritingReportDetail extends WritingReportListItem {
+  document: WritingGenerateResponse
+  stale: boolean
+}
+
+export type WritingReportAction = 'save' | 'finalize' | 'revise' | 'delete' | 'convert'
+
+export interface WritingSettingsScene {
+  key: string
+  label: string
+  enabled: boolean
+}
+
+export type WritingScheduleKey =
+  | 'daily'
+  | 'weekly'
+  | 'monthly'
+  | 'quarterly'
+  | 'yearly'
+  | 'before_meeting'
+  | 'after_meeting'
+  | 'after_remediation'
+
+export interface WritingSettingsSchedule {
+  key: WritingScheduleKey | string
+  label: string
+  enabled: boolean
+  time: string
+}
+
+export interface WritingSettingsResponse {
+  version: number
+  scenes: WritingSettingsScene[]
+  schedules: WritingSettingsSchedule[]
+}
+
+export interface WritingSettingsSavePayload {
+  version: number
+  enabled_scenes: string[]
+  schedules: Array<{
+    key: string
+    enabled: boolean
+    time: string
+  }>
 }

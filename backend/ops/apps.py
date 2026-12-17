@@ -27,9 +27,8 @@ class OpsConfig(AppConfig):
         class_prepared.connect(assign_table_name, dispatch_uid="ops.table_names")
 
     def ready(self):
-        from django.conf import settings
+        from . import work_history
+        from .relations import register_checks
 
-        if settings.DATABASES["default"]["ENGINE"] == "config.mysql_relations":
-            from .relations import register_checks
-
-            register_checks()
+        work_history.register()
+        register_checks()

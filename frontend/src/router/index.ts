@@ -1,6 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { postLoginPath, warmPageLists } from './navigation'
 import AppLayout from '@/components/AppLayout.vue'
+import { PRODUCT_NAME } from '@/content/product'
 import { bootstrapSession, useAppStore } from '@/stores/app'
 import { appBasePath } from '@/utils/basePath'
 
@@ -34,6 +35,28 @@ const router = createRouter({
           meta: { title: '工作台' }
         },
         {
+          path: 'work-summaries',
+          name: 'work-summaries',
+          component: () => import('@/views/summaries/WorkSummaryCenterView.vue'),
+          meta: { title: '工作总结' }
+        },
+        {
+          path: 'quarterly',
+          redirect: '/work-summaries/quarter'
+        },
+        {
+          path: 'work-summaries/quarter',
+          name: 'quarterly',
+          component: () => import('@/views/quarterly/QuarterlySummaryView.vue'),
+          meta: { title: '工作总结' }
+        },
+        {
+          path: 'models',
+          name: 'model-preferences',
+          component: () => import('@/views/common/ModelPreferencesView.vue'),
+          meta: { title: '模型配置' }
+        },
+        {
           path: 'projects',
           name: 'projects',
           component: () => import('@/views/projects/ProjectListView.vue'),
@@ -50,6 +73,12 @@ const router = createRouter({
           name: 'project-timeline',
           component: () => import('@/views/projects/ProjectTimelineView.vue'),
           meta: { title: '项目时间线' }
+        },
+        {
+          path: 'knowledge',
+          name: 'knowledge',
+          component: () => import('@/views/knowledge/KnowledgeBaseView.vue'),
+          meta: { title: '经验知识库' }
         },
         {
           path: 'archives',
@@ -143,6 +172,20 @@ router.beforeEach(async (to, from) => {
     return true
   }
 
+  // A saved private report must continue to open by ID, even if its period is a quarter.
+  if (to.name === 'work-summaries' && to.query.period === 'quarter' &&
+      to.query.scope !== 'team' && !to.query.report_id) {
+    const { start_date, scope, project_id } = to.query
+    const match = typeof start_date === 'string' && /^(\d{4})-(0[1-9]|1[0-2])-\d{2}$/.exec(start_date)
+    return {
+      name: 'quarterly',
+      query: {
+        scope, project_id,
+        ...(match && { year: match[1], quarter: String(Math.ceil(Number(match[2]) / 3)) })
+      }
+    }
+  }
+
   if (to.meta.requiresAudit && !store.canAccessAudit.value) {
     store.toast('仅系统管理员或系统 SRE 可查看审计日志', 'error')
     return '/workbench'
@@ -162,6 +205,13 @@ router.beforeEach(async (to, from) => {
     warmPageLists(to.path, typeof to.query.mid === 'string' && /^[1-9]\d*$/.test(to.query.mid))
   }
   return true
+})
+
+router.afterEach((to) => {
+  if (typeof document !== 'undefined') {
+    const pageTitle = typeof to.meta.title === 'string' && to.meta.title ? to.meta.title : ''
+    document.title = pageTitle ? `${pageTitle} · ${PRODUCT_NAME}` : PRODUCT_NAME
+  }
 })
 
 export default router

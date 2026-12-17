@@ -20,6 +20,41 @@ dialog.native-dialog[open] {
   flex-direction: column;
 }
 
+.native-dialog > .modal-hd,
+.drawer > .drawer-hd,
+:is(.native-dialog, .drawer) > .modal-ft {
+  flex: none;
+  gap: var(--sp-2);
+  overflow-wrap: anywhere;
+}
+
+:is(.native-dialog, .drawer) > .modal-ft {
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.native-dialog > .modal-bd,
+.drawer > .drawer-bd {
+  min-height: 0;
+  overscroll-behavior: contain;
+}
+
+.modal-close {
+  flex: none;
+}
+
+@media (max-height: 600px) {
+  dialog.native-dialog:not(.modal-screen-scale) {
+    max-height: calc(100dvh - 24px);
+  }
+  .native-dialog:not(.modal-screen-scale) > .modal-bd {
+    max-height: none;
+  }
+  :is(.native-dialog:not(.modal-screen-scale), .drawer) > :is(.modal-hd, .drawer-hd, .modal-ft) {
+    padding-block: var(--sp-2);
+  }
+}
+
 dialog:modal {
   overscroll-behavior: contain;
 }
@@ -35,7 +70,11 @@ dialog::backdrop {
   overflow-x: auto;
   max-inline-size: 100%;
   container-type: inline-size;
+  overscroll-behavior-inline: contain;
 }
+
+.table .text-right { text-align: right; }
+.table .text-center { text-align: center; }
 
 .table thead {
   position: sticky;
@@ -121,16 +160,18 @@ dialog::backdrop {
   left: 50%;
   transform: translateX(-50%);
   z-index: 999;
+  width: max-content;
+  max-width: min(520px, calc(100vw - 2 * var(--sp-4)));
   display: flex;
   flex-direction: column;
+  align-items: center;
   gap: var(--sp-2);
   pointer-events: none;
 }
 
 .toast-item {
-  pointer-events: auto;
-  min-width: 220px;
-  max-width: 520px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   padding: 10px 18px;
   border-radius: var(--radius);
   background: rgba(31, 35, 41, 0.9);
@@ -143,6 +184,8 @@ dialog::backdrop {
 }
 
 .toast-item.toast-error {
+  pointer-events: auto;
+  user-select: text;
   background: #cf1322;
 }
 
@@ -172,6 +215,7 @@ dialog::backdrop {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-height: 36px;
   padding: 4px 8px;
   border-radius: var(--radius-sm);
   background: var(--bg-card);
@@ -179,14 +223,161 @@ dialog::backdrop {
   font-size: var(--fs-sm);
   cursor: pointer;
   user-select: none;
+  transition:
+    border-color 0.14s ease,
+    background-color 0.14s ease,
+    color 0.14s ease;
+}
+
+.person-check input[type="checkbox"] {
+  accent-color: var(--primary);
 }
 
 .person-check:hover {
   border-color: var(--primary-border);
+  background: var(--primary-bg);
+}
+
+.person-check:focus-within {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
 }
 
 .person-check.checked {
   background: var(--primary-bg);
   border-color: var(--primary);
   color: var(--primary);
+}
+
+/* ============================================================
+   Unified Desktop Interaction Feedback & Accessibility
+   ============================================================ */
+
+/* Keyboard focus-visible outlines (zero-specificity default so component overrides win cleanly) */
+:where(
+  button,
+  [role="button"],
+  a[href],
+  input[type="checkbox"],
+  input[type="radio"],
+  .btn,
+  .chip,
+  .pagination .pg,
+  .tabs .tab,
+  .tabs-pill .tab
+):focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.screen-stage :where(button, [role="button"], a[href]):focus-visible {
+  outline-color: var(--screen-cyan);
+}
+
+/* Button & capsule micro-press feedback */
+.btn {
+  transition:
+    border-color 0.14s ease,
+    background-color 0.14s ease,
+    color 0.14s ease,
+    box-shadow 0.14s ease,
+    transform 0.1s ease;
+}
+
+.btn:not(:disabled):not([disabled]):not([aria-disabled="true"]):hover {
+  box-shadow: var(--shadow-1);
+}
+
+.btn:not(:disabled):not([disabled]):not([aria-disabled="true"]):active,
+.chip:not(:disabled):not([aria-disabled="true"]):active,
+.pagination .pg:not(:disabled):not([aria-disabled="true"]):active {
+  transform: translateY(1px);
+  box-shadow: none;
+}
+
+/* Clickable cards unified hover elevation, press feedback & focus ring */
+:is(
+  button.card,
+  a.card,
+  [role="button"].card,
+  .card-clickable,
+  .clickable-card,
+  .kpi-card,
+  .scope-card,
+  .entry-card
+) {
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease,
+    background-color 0.15s ease,
+    transform 0.12s ease;
+}
+
+:is(
+  button.card,
+  a.card,
+  [role="button"].card,
+  .card-clickable,
+  .clickable-card,
+  .kpi-card,
+  .scope-card
+):hover:not(:disabled):not([aria-disabled="true"]) {
+  border-color: var(--primary-border);
+  box-shadow: var(--shadow-2);
+}
+
+:is(
+  button.card,
+  a.card,
+  [role="button"].card,
+  .card-clickable,
+  .clickable-card,
+  .kpi-card,
+  .scope-card,
+  .entry-card
+):active:not(:disabled):not([aria-disabled="true"]) {
+  transform: translateY(1px);
+}
+
+:is(
+  button.card,
+  a.card,
+  [role="button"].card,
+  .card-clickable,
+  .clickable-card,
+  .kpi-card,
+  .scope-card,
+  .entry-card
+):focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+/* Reduced motion accessibility fallback (preserves layout transforms on .modal / .drawer / .screen) */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .btn:active,
+  .chip:active,
+  .pagination .pg:active,
+  .entry-card:hover,
+  :is(
+    button.card,
+    a.card,
+    [role="button"].card,
+    .card-clickable,
+    .clickable-card,
+    .kpi-card,
+    .scope-card,
+    .entry-card
+  ):active {
+    transform: none !important;
+  }
 }

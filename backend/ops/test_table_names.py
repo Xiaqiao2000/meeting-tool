@@ -15,8 +15,7 @@ from .schema_names import RECORDER, legacy_name
 
 class TableNamespaceTests(TestCase):
     def test_application_managed_references_and_indexes(self):
-        if connection.features.supports_foreign_keys:
-            self.skipTest("仅适用于应用维护关联的部署")
+        self.assertFalse(connection.features.supports_foreign_keys)
         from ops.relations import foreign_keys
 
         expected = {(model._meta.db_table, field.column)
@@ -30,7 +29,17 @@ class TableNamespaceTests(TestCase):
         self.assertIn(("omt_projectnote", "updated_by_id"), expected)
         self.assertIn(("omt_projectnoteattachment", "note_id"), expected)
         self.assertIn(("omt_projectnoteattachment", "uploader_id"), expected)
-        self.assertEqual(len(expected), 45)
+        self.assertIn(("omt_quarterlysummary", "owner_id"), expected)
+        self.assertIn(("omt_quarterlysummary", "project_id"), expected)
+        self.assertIn(("omt_quarterlyedition", "summary_id"), expected)
+        self.assertIn(("omt_quarterlyedition", "editor_id"), expected)
+        self.assertIn(("omt_projectnotemetadata", "note_id"), expected)
+        self.assertIn(("omt_projectnote_favorites", "person_id"), expected)
+        self.assertIn(("omt_projectnote_favorites", "projectnote_id"), expected)
+        self.assertIn(("omt_conclusionlink", "conclusion_id"), expected)
+        self.assertIn(("omt_writingreport", "owner_id"), expected)
+        self.assertIn(("omt_writingreport", "project_id"), expected)
+        self.assertEqual(len(expected), 55)
         with connection.cursor() as cursor:
             cursor.execute("SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE "
                            "WHERE TABLE_SCHEMA=DATABASE() AND LEFT(TABLE_NAME,4)='omt_' "
@@ -46,6 +55,20 @@ class TableNamespaceTests(TestCase):
         project = Project.objects.create(name="验证关联", reporter=reporter)
         with self.assertRaises(ValidationError):
             project.followers.add(missing)
+
+    def test_migration_rejects_an_engine_that_would_create_constraints(self):
+        with patch.object(connection.features, "supports_foreign_keys", True):
+            with self.assertRaisesMessage(CommandError, "禁止创建物理外键"):
+                call_command("migrate", interactive=False, stdout=StringIO())
+
+    def test_writing_table_ddl_contains_only_application_managed_relations(self):
+        out = StringIO()
+        call_command("sqlmigrate", "ops", "0022", stdout=out)
+        sql = out.getvalue().upper()
+        self.assertIn("OMT_WRITING_PROJECT", sql)
+        self.assertIn("OMT_WRITING_HISTORY", sql)
+        self.assertNotIn("FOREIGN KEY", sql)
+        self.assertNotIn("REFERENCES", sql)
 
     def test_migration_history_orm_and_physical_tables_agree(self):
         runtime = {m._meta.db_table for m in apps.get_models(include_auto_created=True)}
@@ -100,14 +123,15 @@ class LegacyRenameTests(TransactionTestCase):
 
 class SharedBootstrapTests(TransactionTestCase):
     def test_plan_rejects_foreign_table_referencing_app_table(self):
-        with connection.cursor() as cursor:
-            cursor.execute("CREATE TABLE portal_fixture_project (id BIGINT PRIMARY KEY, "
-                           "project_id BIGINT, FOREIGN KEY (project_id) REFERENCES omt_project(id))")
-            try:
-                with self.assertRaises(CommandError):
-                    call_command("bootstrap_deployment", plan=True, stdout=StringIO())
-            finally:
-                cursor.execute("DROP TABLE portal_fixture_project")
+        # Simulate the external information_schema row without REFERENCES privileges.
+        def external_reference(execute, query, params, many, context):
+            if query.startswith("SELECT TABLE_NAME, REFERENCED_TABLE_NAME FROM information_schema.KEY_COLUMN_USAGE"):
+                return execute("SELECT 'portal_fixture_project', 'omt_project'", (), many, context)
+            return execute(query, params, many, context)
+
+        with connection.execute_wrapper(external_reference):
+            with self.assertRaisesMessage(CommandError, "检测到跨越 omt_ 范围的外键"):
+                call_command("bootstrap_deployment", plan=True, stdout=StringIO())
 
     def test_plan_rejects_case_variant_of_reserved_table(self):
         with connection.cursor() as cursor:

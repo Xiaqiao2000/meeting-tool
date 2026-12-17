@@ -18,6 +18,8 @@ _last_config = None
 _config_lock = Lock()
 
 DEFAULT_PROJECT_KEY = "YWFW"
+PROJECT_KEY_PATTERN = re.compile(r"[A-Z][A-Z0-9_]{0,97}")
+READBACK_FAILED = "Jira 状态查询失败，请稍后刷新查看"
 SUPPORT_CATEGORIES = (
     "应急支持",
     "批次支持及处置",
@@ -165,30 +167,29 @@ def create_issue(job, *, request_id=None):
     return key
 
 
-def issue_status(key):
-    data = _post(_config().get("query_url"), {"issue_key": key})
-    if data.get("key", key) != key:
-        raise JiraError("生产 Jira 查询返回的工单号不符", reason="key_mismatch")
+def _issue_text(value, limit):
+    if not isinstance(value, str) or len(value) > limit or not value.strip():
+        return ""
+    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", value):
+        return ""
     try:
-        fields = data["fields"]
-        status = fields["status"]["name"]
-        assignee = fields["assignee"]
-        account = "" if assignee is None else assignee["name"]
-        name = "" if assignee is None else assignee["displayName"]
-        if not (
-            isinstance(status, str)
-            and 0 < len(status.strip())
-            and len(status) <= 100
-            and isinstance(account, str)
-            and len(account) <= 150
-            and isinstance(name, str)
-            and len(name) <= 255
-        ):
-            raise ValueError
-    except (KeyError, TypeError, ValueError):
-        raise JiraError("生产 Jira 查询缺少有效状态或经办人字段", reason="response_schema") from None
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return ""
+    return value
+
+
+def issue_status(key):
+    data = _post(_config().get("query_url"), {"issue_key": key, "format": "yes"})
+    if data.get("工单号") != key:
+        raise JiraError("生产 Jira 查询返回的工单号不符", reason="key_mismatch")
+    status = _issue_text(data.get("状态"), 100)
+    if not status:
+        raise JiraError("生产 Jira 查询缺少有效状态", reason="response_schema")
+    # Formatted issues expose a display name only. Never grant access by name
+    # or retain an account from a previous assignment.
     return {
         "jira_status": status,
-        "jira_assignee_account": account,
-        "jira_assignee_name": name,
+        "jira_assignee_account": "",
+        "jira_assignee_name": _issue_text(data.get("经办人"), 255),
     }

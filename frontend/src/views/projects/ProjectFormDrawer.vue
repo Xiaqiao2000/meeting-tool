@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import ConfirmedDateTime from '@/components/ConfirmedDateTime.vue'
-import { computed, reactive, ref, useId, watch } from 'vue'
+import { computed, nextTick, reactive, ref, useId, watch } from 'vue'
 import AppDrawer from '@/components/AppDrawer.vue'
 import AppModal from '@/components/AppModal.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
@@ -33,6 +33,7 @@ const store = useAppStore()
 
 const saving = ref(false)
 const personKeyword = ref('')
+const followerGridRef = ref<HTMLElement | null>(null)
 const systemIdInput = ref('')
 const cachedProjectTodos = ref<Todo[]>([])
 const openedVersion = ref(0)
@@ -156,12 +157,23 @@ const filteredActivePeople = computed(() => {
   )
 })
 
-const peoplePagination = useClientPagination(filteredActivePeople, 18)
 const interceptTodosSource = computed(() => interceptModal.todos)
 const interceptTodosPagination = useClientPagination(interceptTodosSource, 8)
 
+const allFilteredFollowersSelected = computed(
+  () =>
+    filteredActivePeople.value.length > 0 &&
+    filteredActivePeople.value.every((p) => form.followers.includes(p.id))
+)
+
+const removableFollowersCount = computed(
+  () => form.followers.filter((uid) => !store.isPickerHiddenPerson(uid)).length
+)
+
 watch(personKeyword, () => {
-  peoplePagination.resetPage()
+  if (followerGridRef.value) {
+    followerGridRef.value.scrollTop = 0
+  }
 })
 
 const effectiveProjectTodos = computed(() => {
@@ -202,7 +214,11 @@ watch(
     refreshingConflict.value = false
     personKeyword.value = ''
     systemIdInput.value = ''
-    peoplePagination.resetPage()
+    void nextTick(() => {
+      if (followerGridRef.value) {
+        followerGridRef.value.scrollTop = 0
+      }
+    })
     cachedProjectTodos.value = []
     if (props.project) {
       openedVersion.value = props.project.version
@@ -302,6 +318,58 @@ function removeFollowerChip(username: string) {
   if (store.isPickerHiddenPerson(username)) return
   if (!form.followers.includes(username)) return
   toggleFollower(username)
+}
+
+function onFollowerCheckboxChange(username: string, ev: Event) {
+  toggleFollower(username)
+  const target = ev.target as HTMLInputElement | null
+  if (target) {
+    target.checked = form.followers.includes(username)
+  }
+}
+
+function selectAllFilteredFollowers() {
+  let added = false
+  for (const p of filteredActivePeople.value) {
+    if (store.isPickerHiddenPerson(p.id)) continue
+    if (!form.followers.includes(p.id)) {
+      form.followers.push(p.id)
+      added = true
+    }
+  }
+  if (added) {
+    errors.followers = ''
+  }
+}
+
+function clearAllFollowers() {
+  const kept: string[] = []
+  let firstBlockedUid = ''
+  let firstBlockedTodos: Todo[] = []
+  for (const uid of form.followers) {
+    if (store.isPickerHiddenPerson(uid)) {
+      kept.push(uid)
+      continue
+    }
+    if (isEdit.value) {
+      const openList = unfinishedTodosOf(uid)
+      if (openList.length > 0) {
+        kept.push(uid)
+        if (!firstBlockedUid) {
+          firstBlockedUid = uid
+          firstBlockedTodos = openList
+        }
+        continue
+      }
+    }
+  }
+  form.followers = kept
+  if (firstBlockedUid) {
+    interceptModal.personId = firstBlockedUid
+    interceptModal.todos = firstBlockedTodos
+    interceptTodosPagination.resetPage()
+    interceptModal.open = true
+  }
 }
 
 function addSelfAsFollower() {
@@ -676,67 +744,82 @@ async function handleSave() {
         <div class="followers-hd mb-2">
           <label class="form-label" style="margin-bottom: 0">
             跟进人<span class="req">*</span>
-            <span class="t-xs t-3">（已选 {{ form.followers.length }} 人{{ isSelectedEventsGroup ? '' : '，待办仅可指派给跟进人' }}）</span>
+            <span v-if="!isSelectedEventsGroup" class="t-xs t-3">（待办仅可指派给跟进人）</span>
           </label>
-          <input
-            v-model="personKeyword"
-            type="text"
-            class="input picker-search-input"
-            placeholder="搜索姓名或账号…"
-          />
+          <div class="followers-hd-ops">
+            <span class="t-xs t-2 t-num">已选 <b>{{ form.followers.length }}</b> 人</span>
+            <button
+              type="button"
+              class="follower-quick-btn"
+              :disabled="filteredActivePeople.length === 0 || allFilteredFollowersSelected"
+              @click="selectAllFilteredFollowers"
+            >
+              {{ personKeyword.trim() ? '全选匹配' : '全选' }}
+            </button>
+            <button
+              type="button"
+              class="follower-quick-btn"
+              :disabled="removableFollowersCount === 0"
+              @click="clearAllFollowers"
+            >
+              清空
+            </button>
+          </div>
         </div>
 
-        <div class="person-picker-list">
+        <input
+          v-model="personKeyword"
+          type="search"
+          class="input follower-search-input mb-2"
+          placeholder="搜索姓名或账号"
+          aria-label="搜索跟进人"
+        />
+
+        <div ref="followerGridRef" class="follower-picker-grid">
           <label
-            v-for="p in peoplePagination.items.value"
+            v-for="p in filteredActivePeople"
             :key="p.id"
-            class="person-check"
-            :class="{
-              checked: form.followers.includes(p.id)
-            }"
-            @click.prevent="toggleFollower(p.id)"
+            class="follower-option"
+            :class="{ checked: form.followers.includes(p.id) }"
+            :title="`${p.name} (${p.id})`"
           >
             <input
               type="checkbox"
               :checked="form.followers.includes(p.id)"
-              tabindex="-1"
-              style="pointer-events: none"
+              @change="onFollowerCheckboxChange(p.id, $event)"
             />
-            <span class="ellipsis" :title="`${p.name} (${p.id})`">{{ p.name }}</span>
+            <span class="ellipsis">{{ p.name }}</span>
           </label>
-          <div v-if="filteredActivePeople.length === 0" class="t-xs t-3" style="grid-column: 1 / -1; padding: 8px">
-            无匹配的启用成员
+          <div v-if="filteredActivePeople.length === 0" class="follower-empty t-xs t-3">
+            无匹配人员
           </div>
         </div>
-        <CompactPagination
-          v-if="filteredActivePeople.length > 0"
-          v-model:page="peoplePagination.page.value"
-          :page-size="peoplePagination.pageSize.value"
-          :total="peoplePagination.total.value"
-          unit="人"
-          compact
-        />
 
-        <div v-if="form.followers.length > 0" class="chip-group mt-2">
-          <span
-            v-for="uid in form.followers"
-            :key="uid"
-            class="tag follower-chip"
-            :class="store.isPickerHiddenPerson(uid) ? 'tag-default follower-chip-readonly' : 'tag-processing'"
-            :title="store.isPickerHiddenPerson(uid) ? '历史保留账号，仅管理员可调整' : undefined"
-          >
-            <span>{{ store.personName(uid) }}{{ store.isPickerHiddenPerson(uid) ? '（历史保留）' : '' }}</span>
-            <span
-              v-if="!store.isPickerHiddenPerson(uid)"
-              class="follower-chip-remove"
-              title="移出跟进人"
-              @click="removeFollowerChip(uid)"
-            >
-              ✕
-            </span>
-          </span>
+        <div class="selected-followers-sec">
+          <span class="t-xs t-3 selected-followers-lbl">已选人员</span>
+          <div v-if="form.followers.length > 0" class="selected-follower-chips">
+            <template v-for="uid in form.followers" :key="uid">
+              <span
+                v-if="store.isPickerHiddenPerson(uid)"
+                class="follower-pill is-readonly"
+                title="历史保留账号，仅管理员可调整"
+              >
+                <span>{{ store.personName(uid) }}（历史保留）</span>
+              </span>
+              <button
+                v-else
+                type="button"
+                class="follower-pill"
+                :aria-label="`移除${store.personName(uid)}`"
+                @click="removeFollowerChip(uid)"
+              >
+                <span>{{ store.personName(uid) }}</span>
+                <span class="follower-pill-x" aria-hidden="true">×</span>
+              </button>
+            </template>
+          </div>
+          <div v-else class="form-tip">尚未选择跟进人（请至少勾选一名项目跟进人）</div>
         </div>
-        <div v-else class="form-tip">请至少勾选一名项目跟进人</div>
         <div class="form-error" :class="{ show: Boolean(errors.followers) }">{{ errors.followers }}</div>
       </div>
 
@@ -916,12 +999,145 @@ async function handleSave() {
   align-items: center;
   gap: var(--sp-2);
 }
-.picker-search-input {
-  width: clamp(180px, 13em, 260px);
-  min-height: var(--ctl-sm);
-  height: auto;
-  padding-block: 0.2em;
+.followers-hd-ops {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.follower-quick-btn {
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--primary);
+  border-radius: var(--radius-sm);
+  padding: 2px 8px;
   font-size: var(--fs-xs);
+  line-height: 1.4;
+  cursor: pointer;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
+}
+.follower-quick-btn:hover:not(:disabled) {
+  border-color: var(--primary);
+  background: var(--primary-bg);
+}
+.follower-quick-btn:disabled {
+  color: var(--text-4);
+  background: var(--fill-muted);
+  cursor: not-allowed;
+}
+.follower-search-input {
+  width: 100%;
+  min-height: 36px;
+  height: 36px;
+  font-size: var(--fs-sm);
+}
+.follower-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  max-height: 230px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  align-content: start;
+  padding: var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-page);
+}
+.follower-option {
+  height: 38px;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+  color: var(--text-1);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  user-select: none;
+  transition:
+    border-color 0.14s ease,
+    background-color 0.14s ease,
+    color 0.14s ease,
+    box-shadow 0.14s ease;
+}
+.follower-option input[type='checkbox'] {
+  margin: 0;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+.follower-option:hover {
+  background: var(--primary-bg);
+  border-color: var(--primary-border);
+  color: var(--info-text);
+}
+.follower-option.checked,
+.follower-option:has(:checked) {
+  background: var(--primary-bg);
+  border-color: var(--primary);
+  color: var(--primary);
+  font-weight: 500;
+}
+.follower-option:focus-within {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+}
+.follower-empty {
+  grid-column: 1 / -1;
+  padding: var(--sp-3);
+  text-align: center;
+}
+.selected-followers-sec {
+  margin-top: var(--sp-2);
+}
+.selected-followers-lbl {
+  display: block;
+}
+.selected-follower-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 84px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin-top: 6px;
+}
+.follower-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border: 1px solid var(--primary-border);
+  border-radius: var(--radius);
+  background: var(--primary-bg);
+  color: var(--info-text);
+  font-size: var(--fs-xs);
+  line-height: 1.3;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+.follower-pill:hover:not(.is-readonly) {
+  background: var(--bg-card);
+  border-color: var(--primary);
+  color: var(--primary);
+}
+.follower-pill.is-readonly {
+  border-color: var(--border);
+  background: var(--fill-muted);
+  color: var(--text-2);
+  cursor: default;
+  opacity: 0.9;
+}
+.follower-pill-x {
+  font-size: var(--fs-sm);
+  line-height: 1;
+  font-weight: 600;
 }
 .follower-chip {
   gap: 4px;
@@ -929,6 +1145,11 @@ async function handleSave() {
 .follower-chip-remove {
   cursor: pointer;
   font-weight: 600;
+}
+@media (max-width: 560px) {
+  .follower-picker-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 .form-two-col {
   display: flex;

@@ -19,6 +19,7 @@ from .http import (
     positive_query_int,
     require,
     save_change,
+    stamp,
     text_field,
     version,
 )
@@ -28,6 +29,7 @@ from .models import (
     RemediationTask, Todo,
 )
 from .read import (
+    agenda_locked_at,
     group_json,
     milestone_json,
     project_detail,
@@ -81,7 +83,7 @@ def is_live_host(meeting, user):
     return meeting is not None and meeting.status == "live" and meeting.host_id == user.pk
 
 
-def check_project_type_change(project, previous_kind):
+def check_project_type_change(project, previous_kind, linked_ids):
     kind = project.group.kind if project.group_id else "standard"
     if previous_kind == kind:
         return
@@ -92,9 +94,6 @@ def check_project_type_change(project, previous_kind):
                 "请先处理普通待办的 Jira 同步任务", 409)
         return
 
-    # Lock shared incidents in a fixed order before checking whether another entry remains.
-    links = project.events.exclude(incident_id=None).order_by().values("incident_id")
-    linked_ids = list(Incident.objects.select_for_update().filter(pk__in=links).order_by("pk").values_list("pk", flat=True))
     elsewhere = ProjectEvent.objects.filter(
         incident_id__in=linked_ids, project__deleted_at__isnull=True, project__group__kind="events"
     ).exclude(project=project).order_by().values("incident_id")
@@ -110,11 +109,33 @@ def check_project_type_change(project, previous_kind):
 
 
 @endpoint("GET POST PATCH DELETE")
-@transaction.atomic
 def projects(request, data, pk=None):
+    if request.method == "DELETE":
+        permit(request.user.effective_role == "admin")
+        require(pk is not None, "请选择项目")
+    elif request.method != "GET":
+        require((request.method == "POST") == (pk is None), "无效路径", 405)
+    linked_ids = None
+    changing_group = request.method == "PATCH" and ("group_id" in data or "group_name" in data)
+    if request.method == "DELETE" or changing_group:
+        # Discover lock targets outside the transaction. Under REPEATABLE READ an
+        # earlier consistent read would keep seeing links removed while waiting.
+        linked_ids = _incident_ids(pk)
+    return _projects(request, data, pk, linked_ids)
+
+
+def _incident_ids(project_id):
+    return list(ProjectEvent.objects.filter(project_id=project_id, incident_id__isnull=False)
+                .order_by("incident_id").values_list("incident_id", flat=True))
+
+
+@transaction.atomic
+def _projects(request, data, pk, linked_ids):
     if request.method == "GET":
+        from .analytics import add_health
+
         if pk:
-            return project_detail(projects_query().get(pk=pk))
+            return add_health([project_detail(projects_query().get(pk=pk))], request.user)[0]
         if request.GET.get("deleted") == "1":
             permit(request.user.effective_role == "admin")
             return project_list(project_list_query(Project.all_objects.filter(deleted_at__isnull=False)))
@@ -140,11 +161,15 @@ def projects(request, data, pk=None):
                 qs = qs.filter(**{field: value})
         if request.GET.get("q"):
             qs = qs.filter(name__icontains=request.GET["q"])
-        return project_list(qs)
-    if request.method == "DELETE":
-        permit(request.user.effective_role == "admin")
-        require(pk is not None, "请选择项目")
+        return add_health(project_list(qs), request.user)
+    if pk:
         project = Project.objects.select_for_update().get(pk=pk)
+        if linked_ids is not None and (request.method == "DELETE" or "group_name" in data
+                                       or data.get("group_id") != project.group_id):
+            list(Incident.objects.select_for_update().filter(pk__in=linked_ids)
+                 .order_by("pk").values_list("pk", flat=True))
+            require(linked_ids == _incident_ids(pk), "项目关联事件已变化，请刷新后重试", 409)
+    if request.method == "DELETE":
         version(project, data)
         meetings = Meeting.objects.filter(voided_at__isnull=True).exclude(status="ended")
         require(not meetings.filter(agenda__contains=[{"project_id": pk}]).exists(),
@@ -157,12 +182,7 @@ def projects(request, data, pk=None):
         save_change(project)
         audit(request.user, "delete", project, before={"name": project.name, "status": project.status})
         return None, 204
-    require((request.method == "POST") == (pk is None), "无效路径", 405)
-    p = (
-        Project.objects.select_for_update().get(pk=pk)
-        if pk
-        else Project(reporter=request.user)
-    )
+    p = project if pk else Project(reporter=request.user)
     permit(can_manage_project(request.user, p) if pk else manager(request.user))
     if pk:
         version(p, data)
@@ -209,7 +229,7 @@ def projects(request, data, pk=None):
                 else None
             )
     if before:
-        check_project_type_change(p, before["group_kind"])
+        check_project_type_change(p, before["group_kind"], linked_ids)
     if "event_system_ids" in data:
         systems = data["event_system_ids"]
         require(isinstance(systems, list) and len(systems) <= 100 and all(
@@ -372,6 +392,9 @@ def queue_job(t, action, transition=None, *, create_fields=None):
 
 
 def filter_todos(qs, user, params):
+    from .work_items import date_range, dated_todos
+
+    qs = dated_todos(qs, date_range(params))
     scope = params.get("scope", "")
     require(scope in ("", "mine", "team"), "待办范围无效")
     if scope == "mine":
@@ -490,6 +513,11 @@ def write_todo(request, data, pk, m, *, validate_only=False):
     sync_sdk = linked and not t.jira_gateway and daily_access and can_manage_jira(request.user, t, p)
     t.title = text_field(data, "title", t.title, 60, True)
     t.description = text_field(data, "description", t.description)
+    from .models import WORK_FIELDS
+
+    if any(key in data for key in WORK_FIELDS):
+        notes = {key: text_field(data, key, (t.work_notes or {}).get(key, "")) for key in WORK_FIELDS}
+        t.work_notes = {key: value for key, value in notes.items() if value} or None
     t.block_reason = text_field(data, "block_reason", t.block_reason, 200)
     t.priority = choice(
         data, "priority", t.priority, ("urgent", "high", "medium", "low")
@@ -507,12 +535,23 @@ def write_todo(request, data, pk, m, *, validate_only=False):
     previous = t.status
     if status != previous and (status == "done" or previous == "done"):
         permit(pk and (manager(request.user) or live_host or request.user.pk == t.assignee_id))
+        require(previous != "done" or not p.group_id or p.group.kind != "events",
+                "此项目已转为事件项目，请在对应事件下新建整改待办", 409)
         require(previous != "done" or status == "open", "取消完成后回到未开始")
         t.completed_at = timezone.now() if status == "done" else None
     t.assignee, t.status = owner, status
     dates(t, data)
     if validate_only:
         return
+    if (
+        meeting and meeting.status in ("locked", "live") and previous != status and status == "done"
+        and not meeting.agenda[0].get("locked_at")
+    ):
+        # 旧会议无锁定记录时，从本场首次确认完成起保留。check_meeting 已锁住会议行。
+        locked_at = stamp(agenda_locked_at(meeting) or t.completed_at)
+        for row in meeting.agenda:
+            row["locked_at"] = locked_at
+        meeting.save(update_fields=["agenda"])
     if pk:
         save_change(t)
     else:

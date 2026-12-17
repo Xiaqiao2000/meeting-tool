@@ -7,22 +7,45 @@ from django.db.models import Q
 from django.utils import timezone
 
 from .http import audit, date_field, endpoint, permit, require, version
-from .jira import check_create_meeting, create_fields, execute, project_assignee
+from .jira import (
+    RefreshSummary,
+    check_create_meeting,
+    create_fields,
+    execute,
+    optional_description,
+    project_assignee,
+    refresh_gateway_issue,
+)
 from .jira_client import Client, JiraError
-from .jira_create_api import create_issue, create_url_configured, gateway_enabled, issue_status
+from .jira_create_api import create_issue, create_url_configured, gateway_enabled
 from .models import Project, RemediationJira
 from .remediation import assignee, can_manage, changed, source_and_case
 from .runtime_log import event, request_id
 
 
 @endpoint("POST")
-@transaction.atomic
 def submit(request, data, project_id, pk, task_id):
     require(task_id <= 2**63 - 1, "待办不存在", 404)
     retrying = data.get("retry", False)
     options = data.get("options", {})
     require(type(retrying) is bool and isinstance(options, dict), "建单选项格式无效")
+    # The hint must not establish the write transaction's REPEATABLE READ snapshot.
+    origin_id = None
+    if retrying:
+        origin_id = RemediationJira.objects.filter(task_id=task_id, state="failed", verify_only=False).values_list(
+            "payload__project_id", flat=True
+        ).first()
+    return _submit(request, data, project_id, pk, task_id, retrying, options, origin_id)
+
+
+@transaction.atomic
+def _submit(request, data, project_id, pk, task_id, retrying, options, origin_id):
     meeting = None if retrying else check_create_meeting(data, project_id, request.user)
+    if origin_id and origin_id != project_id:
+        # Lock both rows in collection order, even during a group switch or restore.
+        # The source and frozen origin are checked for eligibility below.
+        list(Project.all_objects.select_for_update().filter(pk__in=(project_id, origin_id))
+             .order_by("pk").values_list("pk", flat=True))
     source, case = source_and_case(project_id, pk, write=True)
     require(case is not None, "待办不存在", 404)
     task = case.tasks.select_for_update().get(pk=task_id)
@@ -33,9 +56,9 @@ def submit(request, data, project_id, pk, task_id):
         if retrying and (job.state == "failed" or (job.state == "uncertain" and not job.jira_gateway)):
             if job.state == "failed" and not job.verify_only:
                 # A different project may display this task. The frozen request belongs to its original link.
-                origin = Project.objects.select_for_update().filter(
-                    pk=job.payload.get("project_id"), group__kind="events"
-                ).first()
+                frozen_id = job.payload.get("project_id")
+                require(frozen_id in (project_id, origin_id), "原建单项目已变化，请刷新后重试", 409)
+                origin = Project.objects.filter(pk=frozen_id, group__kind="events").first()
                 require(origin and (origin.pk == project_id or (
                     source.incident_id and origin.events.filter(incident_id=source.incident_id).exists()
                 )), "原建单项目已移除，请先恢复项目或事件关联", 409)
@@ -69,7 +92,10 @@ def submit(request, data, project_id, pk, task_id):
                 audit(request.user, "update", task, before={"due_date": None, "project_id": project_id},
                       after={"due_date": end.isoformat(), "project_id": project_id})
         else:
-            require(not options, "建单接口配置已变化，请刷新")
+            require(set(options) <= {"description"}, "建单接口配置已变化，请刷新")
+            description = optional_description(options)
+            if description is not None:
+                payload["description"] = description
             if meeting:
                 project_assignee(task.assignee.username, source.project, request.user)
             else:
@@ -101,10 +127,6 @@ def next_remediation_job(client_factory=Client):
     try:
         if job.jira_gateway:
             key = create_issue(job, request_id=job.link_label.hex)
-            try:
-                fields = issue_status(key)
-            except JiraError as exc:
-                event("worker", "remediation_jira.readback_failed", "WARNING", task_id=job.task_id, reason=exc.reason)
         else:
             key, baseline, fields["jira_status"] = execute(job, client_factory(), target=job)
             fields["jira_assignee_account"] = (baseline.get("assignee") or {}).get("name") or ""
@@ -120,6 +142,7 @@ def next_remediation_job(client_factory=Client):
             try:
                 with transaction.atomic():
                     RemediationJira.objects.filter(pk=job.pk).update(jira_key=key, **fields)
+                    job.jira_key = key
             except IntegrityError:
                 state, message = "uncertain", f"Jira 返回的工单号 {key} 已被使用，请人工核对"
         job.state = state
@@ -129,4 +152,9 @@ def next_remediation_job(client_factory=Client):
               after={"action": "create", "jira_key": key, "detail": job.detail, "project_id": job.payload.get("project_id")})
     event("worker", "remediation_jira.result", "INFO" if state == "synced" else "ERROR",
           task_id=job.task_id, result=state, request_id=job.payload.get("_request_id"), job_ref=job.link_label.hex)
+    if job.jira_gateway and state == "synced":
+        # Commit the link before querying. The periodic worker can resume a lost readback.
+        report = RefreshSummary("remediation_readback")
+        refresh_gateway_issue(job, report)
+        report.finish()
     return True

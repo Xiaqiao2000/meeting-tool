@@ -43,6 +43,8 @@ async function show(initialQuery = '') {
   window.addEventListener('scroll', place, true)
 }
 function close(restoreFocus = false, syncField = true) {
+  // Return focus while show() still sees an open menu.
+  if (restoreFocus) field.value?.focus({ preventScroll: true })
   open.value = false
   const el = menu.value
   if (el?.hidePopover && el.isConnected && el.matches(':popover-open')) el.hidePopover()
@@ -51,7 +53,7 @@ function close(restoreFocus = false, syncField = true) {
   if (syncField && props.searchable && field.value) {
     field.value.value = props.modelValue || ''
   }
-  if (restoreFocus) field.value?.focus({ preventScroll: true })
+  if (restoreFocus) field.value?.select()
 }
 function input(event: Event) {
   const value = (event.target as HTMLInputElement).value

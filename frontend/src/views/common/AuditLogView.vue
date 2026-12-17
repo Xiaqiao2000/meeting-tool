@@ -1,10 +1,12 @@
 <script setup lang="ts">
+import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import ConfirmedDateTime from '@/components/ConfirmedDateTime.vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import { api } from '@/api/client'
 import type { AuditEntry, Meeting, Project, Todo } from '@/api/types'
 import AppModal from '@/components/AppModal.vue'
+import AuditRetentionControl from './AuditRetentionControl.vue'
 import { useAppStore } from '@/stores/app'
 import {
   formatDateTime,
@@ -78,6 +80,7 @@ interface ObjectInfo {
 }
 
 const ACTION_META: Record<string, ActionMeta> = {
+  retention: { label: '修改保留期限', cls: 'tag-warning', result: '成功', resultCls: 'tag-success' },
   emergency_setup: { label: '初始化应急管理员', cls: 'tag-warning', result: '成功', resultCls: 'tag-success' },
   emergency_reset: { label: '重设应急管理员密码', cls: 'tag-warning', result: '成功', resultCls: 'tag-success' },
   emergency_login: {
@@ -111,6 +114,30 @@ const ACTION_META: Record<string, ActionMeta> = {
     result: '成功',
     resultCls: 'tag-success'
   },
+  conclusion_link: {
+    label: '关联执行任务',
+    cls: 'tag-processing',
+    result: '成功',
+    resultCls: 'tag-success'
+  },
+  conclusion_unlink: {
+    label: '解除执行任务关联',
+    cls: 'tag-warning',
+    result: '成功',
+    resultCls: 'tag-success'
+  },
+  finalize: {
+    label: '确认定稿',
+    cls: 'tag-success',
+    result: '成功',
+    resultCls: 'tag-success'
+  },
+  revise: {
+    label: '开启修订',
+    cls: 'tag-processing',
+    result: '成功',
+    resultCls: 'tag-success'
+  },
   jira_submit: {
     label: '提交转 Jira',
     cls: 'tag-processing',
@@ -132,6 +159,7 @@ const ACTION_META: Record<string, ActionMeta> = {
     result: '待同步',
     resultCls: 'tag-warning'
   },
+  writing_settings: { label: '更新写作配置', cls: 'tag-default', result: '成功', resultCls: 'tag-success' },
   push_contact: {
     label: '更新提醒手机号',
     cls: 'tag-default',
@@ -159,6 +187,8 @@ const ACTION_META: Record<string, ActionMeta> = {
 }
 
 const OBJECT_TYPE_LABELS: Record<string, string> = {
+  AuditRetention: '审计日志保留期限',
+  AssistantSettings: '工具助手模型配置',
   Person: '人员账号',
   ProjectGroup: '项目分组',
   Project: '项目',
@@ -171,6 +201,11 @@ const OBJECT_TYPE_LABELS: Record<string, string> = {
   RemediationTask: '整改待办',
   SummaryPushRule: '推送任务',
   Meeting: '会议',
+  QuarterlySummary: '季度总结',
+  ProjectQuarterlySummary: '项目季度总结',
+  WritingReport: '工作总结',
+  WritingPolicy: '写作与定时草稿配置',
+  WritingSettings: '写作与定时草稿配置',
   Session: '登录会话',
   Report: '会议汇报',
   Conclusion: '会议结论'
@@ -227,6 +262,10 @@ const GENERIC_FIELD_LABELS: Record<string, string> = {
   order: '排序',
   risk: '风险说明',
   progress: '本期进展',
+  plans: '后续计划',
+  outcome: '交付成果',
+  impact: '影响评估',
+  next_steps: '后续推进',
   conclusion: '会议结论',
   submitted: '汇报状态',
   block_reason: '阻塞原因',
@@ -262,7 +301,23 @@ const GENERIC_FIELD_LABELS: Record<string, string> = {
   author: '作者',
   updated_by: '最后修改人',
   include_remediation: '含事件整改待办',
-  project_group_ids: '项目分组范围'
+  project_group_ids: '项目分组范围',
+  item_kind: '事项类型',
+  todo_id: '关联任务',
+  tags: '自定义标签',
+  event_ids: '关联事件',
+  remediation_ids: '关联整改待办',
+  jira_keys: '关联 Jira 工单',
+  favorite: '收藏状态',
+  year: '年度',
+  quarter: '季度',
+  scene: '写作场景',
+  scope: '统计范围',
+  period: '总结周期',
+  style: '写作风格',
+  mode: '生成模式',
+  enabled_scenes: '启用写作场景',
+  schedules: '定时草稿计划'
 }
 
 const REMEDIATION_TASK_FIELD_LABELS: Record<string, string> = {
@@ -285,6 +340,11 @@ const REMEDIATION_TASK_FIELD_LABELS: Record<string, string> = {
 }
 
 const OBJECT_FIELD_LABELS: Record<string, Record<string, string>> = {
+  AuditRetention: { days: '保留期限' },
+  AssistantSettings: {
+    mode: '配置来源', operation: '操作', key_changed: '密钥变更',
+    model_id: '模型标识', previous_id: '原模型标识', enabled: '模型状态'
+  },
   Person: {
     id: '账号',
     name: '姓名',
@@ -349,13 +409,19 @@ const OBJECT_FIELD_LABELS: Record<string, Record<string, string>> = {
     start_date: '周期开始',
     end_date: '周期结束',
     progress: '本期进展',
-    risk: '风险说明'
+    risk: '风险说明',
+    plans: '后续计划'
   },
   ProjectNote: {
     project_id: '所属项目',
     title: '经验标题',
     category: '分类',
     pinned: '置顶状态',
+    favorite: '收藏状态',
+    tags: '自定义标签',
+    event_ids: '关联事件',
+    remediation_ids: '关联整改待办',
+    jira_keys: '关联 Jira 工单',
     content: '正文内容',
     author: '作者',
     updated_by: '最后修改人',
@@ -376,6 +442,10 @@ const OBJECT_FIELD_LABELS: Record<string, Record<string, string>> = {
     meeting_id: '关联会议',
     title: '待办标题',
     description: '待办描述',
+    progress: '当前进展',
+    outcome: '交付成果',
+    impact: '影响评估',
+    next_steps: '后续推进',
     assignee: '负责人',
     status: '待办状态',
     priority: '优先级',
@@ -423,7 +493,27 @@ const OBJECT_FIELD_LABELS: Record<string, Record<string, string>> = {
     submitted: '汇报状态',
     progress: '本期进展',
     risk: '风险与阻塞',
-    conclusion: '会议结论'
+    plans: '后续计划',
+    conclusion: '会议结论',
+    item_kind: '事项类型',
+    todo_id: '关联任务'
+  },
+  WritingReport: {
+    title: '总结标题',
+    scene: '写作场景',
+    scope: '统计范围',
+    project_id: '所属项目',
+    period: '总结周期',
+    start_date: '周期开始',
+    end_date: '周期结束',
+    status: '定稿状态',
+    mode: '生成模式',
+    style: '写作风格'
+  },
+  WritingPolicy: { scenes: '启用写作场景', schedules: '定时草稿计划' },
+  WritingSettings: {
+    enabled_scenes: '启用写作场景',
+    schedules: '定时草稿计划'
   }
 }
 
@@ -484,7 +574,7 @@ const PREFERRED_FIELD_ORDER: Record<string, string[]> = {
     'deleted_at',
     'risk'
   ],
-  ProjectSummary: ['project_id', 'start_date', 'end_date', 'progress', 'risk'],
+  ProjectSummary: ['project_id', 'start_date', 'end_date', 'progress', 'risk', 'plans'],
   ProjectNote: ['title', 'category', 'pinned', 'content', 'author', 'updated_by', 'project_id', 'deleted_at'],
   Milestone: ['title', 'assignee', 'start_date', 'end_date', 'description', 'order', 'project_id'],
   Todo: [
@@ -497,6 +587,10 @@ const PREFERRED_FIELD_ORDER: Record<string, string[]> = {
     'title',
     'milestone_id',
     'description',
+    'progress',
+    'outcome',
+    'impact',
+    'next_steps',
     'action',
     'jira_key',
     'detail',
@@ -528,7 +622,10 @@ const PREFERRED_FIELD_ORDER: Record<string, string[]> = {
     'submitted',
     'progress',
     'risk',
+    'plans',
     'conclusion',
+    'item_kind',
+    'todo_id',
     'agenda',
     'title',
     'kind',
@@ -539,7 +636,10 @@ const PREFERRED_FIELD_ORDER: Record<string, string[]> = {
     'attendees',
     'host',
     'current_project_id'
-  ]
+  ],
+  WritingReport: ['status', 'title', 'scope', 'project_id', 'period', 'start_date', 'end_date', 'scene', 'mode', 'style'],
+  WritingPolicy: ['scenes', 'schedules'],
+  WritingSettings: ['enabled_scenes', 'schedules']
 }
 
 const IGNORED_DIFF_KEYS = new Set([
@@ -759,6 +859,21 @@ function formatPersonValue(username: unknown): string {
 }
 
 function formatFieldValue(objectType: string, key: string, val: unknown): string {
+  if (objectType === 'AuditRetention' && key === 'days') {
+    return val === null ? '长期保留' : String(val) + ' 天'
+  }
+  if (objectType === 'AssistantSettings') {
+    if (key === 'key_changed') return val ? '是' : '否'
+    if (key === 'enabled') return val == null ? '—' : val ? '已启用' : '已停用'
+    if (key === 'model_id' || key === 'previous_id') return String(val || '—')
+    const labels: Record<string, string> = {
+      custom: '后台配置', deployment: '部署配置', offline: '本地检索',
+      save: '保存接入', disable: '切换到本地检索', reset: '恢复部署配置',
+      resume: '恢复模型服务', enable_model: '启用模型', disable_model: '停用模型',
+      set_default: '设为全站默认', remove: '移除模型'
+    }
+    return labels[String(val)] || '—'
+  }
   if (val === null || val === undefined || val === '') {
     if (
       key === 'start_date' ||
@@ -847,9 +962,27 @@ function formatFieldValue(objectType: string, key: string, val: unknown): string
       return k === 'events' ? '事件维护' : k === 'standard' ? '常规项目' : k
     }
     if (objectType === 'SummaryPushRule') {
-      return k === 'overdue_todo' ? '待办逾期提醒' : k === 'summary' ? '项目总结提醒' : k
+      return k === 'overdue_todo'
+        ? '待办逾期提醒'
+        : k === 'due_soon_todo'
+          ? '待办临期提醒'
+          : k === 'summary'
+            ? '项目总结提醒'
+            : k
     }
     return k
+  }
+  if (key === 'item_kind') {
+    const ik = String(val)
+    if (ik === 'todo') return '普通待办'
+    if (ik === 'short_remediation') return '短期整改'
+    if (ik === 'long_remediation') return '长期整改'
+    return ik
+  }
+  if (key === 'todo_id') {
+    const idStr = String(val)
+    const found = todoMap.value.get(idStr)
+    return found ? `${found.title} (#${idStr})` : `任务 #${idStr}`
   }
   if (key === 'action') {
     const a = String(val)
@@ -1309,6 +1442,9 @@ function resolveObjectInfo(entry: AuditEntry): ObjectInfo {
       to: null
     }
   }
+  if (t === 'AuditRetention' || t === 'AssistantSettings') {
+    return { text: t === 'AuditRetention' ? '全站审计记录' : '全站工具助手', to: null }
+  }
   return {
     text: id ? `${objectTypeLabelOf(t)} #${id}` : objectTypeLabelOf(t),
     to: null
@@ -1591,6 +1727,13 @@ async function loadOlder() {
   }
 }
 
+function retentionChanged() {
+  selectedEntry.value = null
+  entries.value = []
+  currentPage.value = 1
+  void loadAudit()
+}
+
 onMounted(() => {
   loadAudit()
 })
@@ -1601,8 +1744,9 @@ onMounted(() => {
     <div class="page-hd audit-page-hd">
       <div class="audit-title-wrap">
         <h1 class="t-h1">审计日志</h1>
-        <span class="tag tag-outline">全站只读</span>
+        <span class="tag tag-outline">记录只读</span>
       </div>
+      <AuditRetentionControl @changed="retentionChanged" />
     </div>
 
     <div class="filter-bar audit-filter-bar">
@@ -1681,7 +1825,7 @@ onMounted(() => {
       </div>
 
       <div v-else-if="pagedEntries.length > 0" class="table-wrap">
-        <table class="table audit-table">
+        <ResponsiveTable :stack-below="800" class="audit-table">
           <colgroup>
             <col class="col-time" />
             <col class="col-actor" />
@@ -1697,7 +1841,7 @@ onMounted(() => {
               <th>操作人</th>
               <th>动作类型</th>
               <th>操作对象</th>
-              <th>变更摘要</th>
+              <th data-full>变更摘要</th>
               <th>结果</th>
               <th class="col-op">详情</th>
             </tr>
@@ -1808,7 +1952,7 @@ onMounted(() => {
               </td>
             </tr>
           </tbody>
-        </table>
+        </ResponsiveTable>
       </div>
 
       <div v-else class="empty">

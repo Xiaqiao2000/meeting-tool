@@ -2,6 +2,7 @@ import { clearListReads, readList, type ListRead } from './listReads'
 import { csrfCookieName, withAppBase } from '@/utils/basePath'
 import type { LoginChallenge } from './loginEncryption'
 import type {
+  AnalyticsOverviewResponse,
   AuditEntry,
   AuthMode,
   EventRemediationDetail,
@@ -10,8 +11,12 @@ import type {
   EventRemediationTask,
   Group,
   JiraCreateOptions,
+  JiraStatusRecord,
   JiraSubmitResultItem,
+  KnowledgePageQuery,
+  KnowledgePageResponse,
   Meeting,
+  MeetingConclusionLinkPayload,
   MeetingCreatePayload,
   MeetingKind,
   MeetingPageQuery,
@@ -26,20 +31,40 @@ import type {
   Project,
   ProjectEvent,
   ProjectEventSource,
+  ProjectHandoverResponse,
   ProjectListItem,
   ProjectNote,
   ProjectNoteCategory,
+  ProjectNoteHistoryEntry,
+  ProjectNoteOptionsResponse,
   ProjectSummary,
   ProjectSummaryOverview,
   ProjectTimelineEntry,
   ProjectStatus,
+  QuarterlyEvidenceResponse,
+  QuarterlyProjectOption,
+  QuarterlyScope,
+  QuarterlySummaryResponse,
+  QuarterlyWritePayload,
   SystemRole,
+  SystemStatusResponse,
   Todo,
   TodoImportResult,
   TodoImportScope,
   TodoListQuery,
   TodoPriority,
-  TodoStatus
+  TodoStatus,
+  WorkbenchOverviewResponse,
+  WorkItem,
+  WorkItemListQuery,
+  WorkItemProjectCount,
+  WritingGeneratePayload,
+  WritingGenerateResponse,
+  WritingReportAction,
+  WritingReportDetail,
+  SummaryHistoryItem,
+  WritingSettingsResponse,
+  WritingSettingsSavePayload
 } from './types'
 
 export const sessionUnauthorizedEvent = 'ops-session-unauthorized'
@@ -76,7 +101,11 @@ interface RequestOptions {
   query?: Record<string, string | number | boolean | null | undefined>
   signal?: AbortSignal
   listRead?: ListRead
+  revalidate?: object | null
 }
+
+// 仅在调用方提供当前快照时复用校验值，页面或账号切换后不按 URL 复用数据。
+const entityTags = new WeakMap<object, string>()
 
 function normalizeApiPath(path: string): string {
   // Never append trailing slash per API.md
@@ -153,6 +182,8 @@ async function send<T>(apiPath: string, url: string, method: string, options: Re
     Accept: 'application/json'
   }
   const form = options.body instanceof FormData ? options.body : undefined
+  const tag = options.revalidate && entityTags.get(options.revalidate)
+  if (tag) headers['If-None-Match'] = tag
 
   if (method !== 'GET') {
     const csrf = await ensureCsrfToken()
@@ -171,6 +202,7 @@ async function send<T>(apiPath: string, url: string, method: string, options: Re
     body: method !== 'GET' ? form ?? JSON.stringify(options.body ?? {}) : undefined
   })
 
+  if (tag && res.status === 304) return options.revalidate as T
   if (res.status === 204) {
     return undefined as T
   }
@@ -210,6 +242,10 @@ async function send<T>(apiPath: string, url: string, method: string, options: Re
     throw new ApiError(errMsg, res.status, parsed)
   }
 
+  if (options.revalidate !== undefined && parsed && typeof parsed === 'object') {
+    const nextTag = res.headers.get('ETag')
+    if (nextTag) entityTags.set(parsed, nextTag)
+  }
   return parsed as T
 }
 
@@ -304,11 +340,15 @@ export const api = {
       body: { people }
     })
   },
+  checkPersonDisable(username: string) {
+    return apiRequest<{ pending_remediation: boolean }>(`/api/people/${encodeURIComponent(username)}`)
+  },
   updatePerson(
     username: string,
     patch: {
       role?: SystemRole
       active?: boolean
+      transfers?: Array<{ id: number; version: number; assignee: string }>
       name?: string
       dept?: string
       email?: string
@@ -413,6 +453,7 @@ export const api = {
       end_date: string
       progress: string
       risk: string
+      plans?: string
     }
   ) {
     return apiRequest<ProjectSummary>(`/api/projects/${Number(projectId)}/summaries`, {
@@ -429,6 +470,7 @@ export const api = {
       end_date: string
       progress: string
       risk: string
+      plans?: string
     }
   ) {
     return apiRequest<ProjectSummary>(
@@ -467,12 +509,14 @@ export const api = {
     })
   },
 
-  // Project Notes (项目留言板)
+  // Project Notes & Knowledge Base (项目留言板与经验知识库)
   listProjectNotes(
     projectId: number,
     query?: {
       q?: string
       category?: ProjectNoteCategory | ''
+      tag?: string
+      favorite?: 1 | boolean
       pinned?: 1 | boolean
     }
   ) {
@@ -481,6 +525,8 @@ export const api = {
         ? {
             q: query.q?.trim() || undefined,
             category: query.category || undefined,
+            tag: query.tag?.trim() || undefined,
+            favorite: query.favorite ? 1 : undefined,
             pinned: query.pinned ? 1 : undefined
           }
         : undefined
@@ -493,6 +539,10 @@ export const api = {
       category?: ProjectNoteCategory
       content: string
       pinned?: boolean
+      tags?: string[]
+      event_ids?: number[]
+      remediation_ids?: number[]
+      jira_keys?: string[]
     }
   ) {
     const body: Record<string, unknown> = {
@@ -503,6 +553,12 @@ export const api = {
     if (payload.pinned !== undefined) {
       body.pinned = Boolean(payload.pinned)
     }
+    if (payload.tags !== undefined) body.tags = payload.tags
+    if (payload.event_ids !== undefined) body.event_ids = payload.event_ids.map((n) => Number(n))
+    if (payload.remediation_ids !== undefined) {
+      body.remediation_ids = payload.remediation_ids.map((n) => Number(n))
+    }
+    if (payload.jira_keys !== undefined) body.jira_keys = payload.jira_keys
     return apiRequest<ProjectNote>(`/api/projects/${Number(projectId)}/notes`, {
       method: 'POST',
       body
@@ -517,6 +573,10 @@ export const api = {
       category?: ProjectNoteCategory
       content?: string
       pinned?: boolean
+      tags?: string[]
+      event_ids?: number[]
+      remediation_ids?: number[]
+      jira_keys?: string[]
     }
   ) {
     const body: Record<string, unknown> = {
@@ -526,6 +586,12 @@ export const api = {
     if (payload.category !== undefined) body.category = payload.category
     if (payload.content !== undefined) body.content = payload.content
     if (payload.pinned !== undefined) body.pinned = Boolean(payload.pinned)
+    if (payload.tags !== undefined) body.tags = payload.tags
+    if (payload.event_ids !== undefined) body.event_ids = payload.event_ids.map((n) => Number(n))
+    if (payload.remediation_ids !== undefined) {
+      body.remediation_ids = payload.remediation_ids.map((n) => Number(n))
+    }
+    if (payload.jira_keys !== undefined) body.jira_keys = payload.jira_keys
     return apiRequest<ProjectNote>(
       `/api/projects/${Number(projectId)}/notes/${Number(noteId)}`,
       {
@@ -545,7 +611,18 @@ export const api = {
   },
   saveProjectNoteWithAttachments(
     projectId: number,
-    note: { id?: number; version?: number; title: string; content: string; category: ProjectNoteCategory; pinned?: boolean },
+    note: {
+      id?: number
+      version?: number
+      title: string
+      content: string
+      category: ProjectNoteCategory
+      pinned?: boolean
+      tags?: string[]
+      event_ids?: number[]
+      remediation_ids?: number[]
+      jira_keys?: string[]
+    },
     files: File[],
     remove: number[]
   ) {
@@ -553,6 +630,49 @@ export const api = {
     body.append('note', JSON.stringify({ ...note, remove }))
     for (const file of files) body.append('file', file)
     return apiRequest<ProjectNote>(`/api/projects/${Number(projectId)}/notes/save`, { method: 'POST', body })
+  },
+  getProjectNoteOptions(projectId: number) {
+    return apiRequest<ProjectNoteOptionsResponse>(
+      `/api/projects/${Number(projectId)}/notes/options`
+    )
+  },
+  toggleProjectNoteFavorite(projectId: number, noteId: number, favorite: boolean) {
+    return apiRequest<{ favorite: boolean }>(
+      `/api/projects/${Number(projectId)}/notes/${Number(noteId)}/favorite`,
+      {
+        method: 'POST',
+        body: { favorite: Boolean(favorite) }
+      }
+    )
+  },
+  listProjectNoteHistory(projectId: number, noteId: number) {
+    return apiRequest<ProjectNoteHistoryEntry[]>(
+      `/api/projects/${Number(projectId)}/notes/${Number(noteId)}/history`
+    )
+  },
+  getProjectHandover(projectId: number) {
+    return apiRequest<ProjectHandoverResponse>(
+      `/api/projects/${Number(projectId)}/notes/handover`
+    )
+  },
+  listKnowledge(query?: KnowledgePageQuery, signal?: AbortSignal) {
+    return apiRequest<KnowledgePageResponse>('/api/knowledge', {
+      query: query
+        ? {
+            q: query.q?.trim() || undefined,
+            project_id: query.project_id ? Number(query.project_id) : undefined,
+            category: query.category || undefined,
+            tag: query.tag?.trim() || undefined,
+            favorite: query.favorite ? 1 : undefined,
+            pinned: query.pinned ? 1 : undefined,
+            page: query.page ? Math.max(1, Math.floor(Number(query.page))) : 1,
+            page_size: query.page_size
+              ? Math.min(100, Math.max(1, Math.floor(Number(query.page_size))))
+              : 20
+          }
+        : undefined,
+      signal
+    })
   },
   noteAttachmentUrl(
     projectId: number,
@@ -695,6 +815,10 @@ export const api = {
     title: string
     assignee: string
     description?: string
+    progress?: string
+    outcome?: string
+    impact?: string
+    next_steps?: string
     start_date?: string | null
     end_date?: string | null
     priority?: TodoPriority
@@ -719,6 +843,10 @@ export const api = {
       milestone_id?: number
       title?: string
       description?: string
+      progress?: string
+      outcome?: string
+      impact?: string
+      next_steps?: string
       assignee?: string
       start_date?: string | null
       end_date?: string | null
@@ -796,8 +924,10 @@ export const api = {
       body
     })
   },
-  getMeeting(id: number) {
-    return apiRequest<Meeting>(`/api/meetings/${Number(id)}`)
+  getMeeting(id: number, signal?: AbortSignal, previous: Meeting | null = null) {
+    return apiRequest<Meeting>(`/api/meetings/${Number(id)}`, {
+      signal, revalidate: previous?.id === id ? previous : null
+    })
   },
   updateMeeting(
     id: number,
@@ -870,23 +1000,28 @@ export const api = {
       project_id: number
       progress?: string
       risk?: string
+      plans?: string
       conclusion: string
       submitted?: boolean
       version: number
       report_version?: number
     }
   ) {
+    const body: Record<string, unknown> = {
+      project_id: Number(payload.project_id),
+      progress: payload.progress,
+      risk: payload.risk,
+      conclusion: payload.conclusion,
+      submitted: payload.submitted,
+      version: Number(payload.version),
+      report_version: Number(payload.report_version ?? 0)
+    }
+    if (payload.plans !== undefined) {
+      body.plans = payload.plans
+    }
     return apiRequest<Meeting>(`/api/meetings/${Number(id)}/report`, {
       method: 'POST',
-      body: {
-        project_id: Number(payload.project_id),
-        progress: payload.progress,
-        risk: payload.risk,
-        conclusion: payload.conclusion,
-        submitted: payload.submitted,
-        version: Number(payload.version),
-        report_version: Number(payload.report_version ?? 0)
-      }
+      body
     })
   },
 
@@ -950,16 +1085,25 @@ export const api = {
   },
 
   // Jira
+  jiraStatuses(todoIds: number[], taskIds: number[], signal: AbortSignal) {
+    return apiRequest<{ todos: JiraStatusRecord[]; tasks: JiraStatusRecord[] }>('/api/jira/statuses', {
+      query: {
+        todo_ids: todoIds.length ? todoIds.join(',') : undefined,
+        task_ids: taskIds.length ? taskIds.join(',') : undefined
+      },
+      signal
+    })
+  },
   listJiraSystems() {
     return apiRequest<{ configured: boolean; systems: { systemId: string; systemName: string }[] }>('/api/jira/systems')
   },
   getJiraCreateOptions() {
     return apiRequest<{ categories: string[]; default_project_key: string; create_url_configured: boolean }>('/api/jira/create-options')
   },
-  submitJira(todoIds: number[], options?: Record<number, JiraCreateOptions>, meetingId?: number) {
+  submitJira(todoIds: number[], options?: Record<number, JiraCreateOptions>, meetingId?: number, openOnly = false) {
     return apiRequest<JiraSubmitResultItem[]>('/api/jira/submit', {
       method: 'POST',
-      body: { todo_ids: todoIds.map((x) => Number(x)), options, meeting_id: meetingId }
+      body: { todo_ids: todoIds.map((x) => Number(x)), options, meeting_id: meetingId, open_only: openOnly || undefined }
     })
   },
   retryJira(todoIds: number[]) {
@@ -1182,5 +1326,311 @@ export const api = {
         body: { version: Number(version) }
       }
     )
+  },
+
+  // Quarterly Summaries (季度总结)
+  listQuarterlyProjects(signal?: AbortSignal) {
+    return apiRequest<QuarterlyProjectOption[]>('/api/quarterly/projects', { signal })
+  },
+  checkQuarterlyAccess(projectId: number | null, signal: AbortSignal) {
+    return apiRequest<{ viewer: string; can_write: boolean }>('/api/quarterly/access', {
+      query: { project_id: projectId ?? undefined },
+      signal
+    })
+  },
+  getQuarterlySummary(
+    params: {
+      scope: QuarterlyScope
+      year: number
+      quarter: number
+      project_id?: number | null
+      edition?: number | null
+    },
+    signal?: AbortSignal
+  ) {
+    const scopePath = params.scope === 'project' ? 'project' : 'personal'
+    return apiRequest<QuarterlySummaryResponse>(
+      `/api/quarterly/${scopePath}/${Number(params.year)}/${Number(params.quarter)}`,
+      {
+        query: {
+          project_id:
+            params.scope === 'project' && params.project_id ? Number(params.project_id) : undefined,
+          edition: params.edition && params.edition > 0 ? Number(params.edition) : undefined
+        },
+        signal
+      }
+    )
+  },
+  getQuarterlyEvidence(
+    params: {
+      scope: QuarterlyScope
+      year: number
+      quarter: number
+      project_id?: number | null
+      edition?: number | null
+      filter?: string
+      page?: number
+      page_size?: number
+    },
+    signal?: AbortSignal
+  ) {
+    const scopePath = params.scope === 'project' ? 'project' : 'personal'
+    return apiRequest<QuarterlyEvidenceResponse>(
+      `/api/quarterly/${scopePath}/${Number(params.year)}/${Number(params.quarter)}/evidence`,
+      {
+        query: {
+          project_id:
+            params.scope === 'project' && params.project_id ? Number(params.project_id) : undefined,
+          edition: params.edition && params.edition > 0 ? Number(params.edition) : undefined,
+          filter: params.filter || 'all',
+          page: Math.max(1, Math.floor(Number(params.page) || 1)),
+          page_size: params.page_size
+            ? Math.min(50, Math.max(1, Math.floor(Number(params.page_size))))
+            : 5
+        },
+        signal
+      }
+    )
+  },
+  mutateQuarterlySummary(
+    params: {
+      scope: QuarterlyScope
+      year: number
+      quarter: number
+      project_id?: number | null
+    },
+    payload: QuarterlyWritePayload
+  ) {
+    const scopePath = params.scope === 'project' ? 'project' : 'personal'
+    return apiRequest<QuarterlySummaryResponse>(
+      `/api/quarterly/${scopePath}/${Number(params.year)}/${Number(params.quarter)}`,
+      {
+        method: 'POST',
+        query: {
+          project_id:
+            params.scope === 'project' && params.project_id ? Number(params.project_id) : undefined
+        },
+        body: {
+          ...payload,
+          version: Number(payload.version)
+        }
+      }
+    )
+  },
+  quarterlyExportUrl(params: {
+    scope: QuarterlyScope
+    year: number
+    quarter: number
+    project_id?: number | null
+    edition?: number | null
+  }): string {
+    const scopePath = params.scope === 'project' ? 'project' : 'personal'
+    return buildUrl(
+      `/api/quarterly/${scopePath}/${Number(params.year)}/${Number(params.quarter)}/export`,
+      {
+        project_id:
+          params.scope === 'project' && params.project_id ? Number(params.project_id) : undefined,
+        edition: params.edition && params.edition > 0 ? Number(params.edition) : undefined
+      }
+    )
+  },
+
+  // Unified Work Items (普通待办 + 短期整改 + 长期整改)
+  listWorkItems(query?: WorkItemListQuery, signal?: AbortSignal) {
+    return apiRequest<WorkItem[]>('/api/work-items', {
+      query: query
+        ? {
+            scope: query.scope || undefined,
+            others_only: query.others_only ? 1 : undefined,
+            project_id: query.project_id ? Number(query.project_id) : undefined,
+            archived: query.archived ? 1 : undefined,
+            kind: query.kind && query.kind !== 'all' ? query.kind : query.kind === 'all' ? 'all' : undefined,
+            status: query.status || undefined,
+            priority: query.priority || undefined,
+            filter: query.filter || undefined,
+            assignee: query.assignee || undefined,
+            q: query.q?.trim() || undefined,
+            date_by: query.date_by || undefined,
+            date_from: query.date_by === 'unscheduled' ? undefined : query.date_from || undefined,
+            date_to: query.date_by === 'unscheduled' ? undefined : query.date_to || undefined
+          }
+        : undefined,
+      signal
+    })
+  },
+  workItemsExportUrl(query?: WorkItemListQuery): string {
+    return buildUrl(
+      '/api/work-items/export',
+      query
+        ? {
+            scope: query.scope || undefined,
+            others_only: query.others_only ? 1 : undefined,
+            project_id: query.project_id ? Number(query.project_id) : undefined,
+            archived: query.archived ? 1 : undefined,
+            kind: query.kind || undefined,
+            status: query.status || undefined,
+            priority: query.priority || undefined,
+            filter: query.filter || undefined,
+            assignee: query.assignee || undefined,
+            q: query.q?.trim() || undefined,
+            date_by: query.date_by || undefined,
+            date_from: query.date_by === 'unscheduled' ? undefined : query.date_from || undefined,
+            date_to: query.date_by === 'unscheduled' ? undefined : query.date_to || undefined
+          }
+        : undefined
+    )
+  },
+  listWorkItemProjectCounts(
+    query: Pick<WorkItemListQuery, 'date_by' | 'date_from' | 'date_to'>,
+    signal?: AbortSignal
+  ) {
+    return apiRequest<WorkItemProjectCount[]>('/api/work-items/project-counts', {
+      query: {
+        date_by: query.date_by || undefined,
+        date_from: query.date_by === 'unscheduled' ? undefined : query.date_from || undefined,
+        date_to: query.date_by === 'unscheduled' ? undefined : query.date_to || undefined
+      },
+      signal
+    })
+  },
+
+  // Workbench, Analytics, Meeting Conclusion Links & System Status
+  getWorkbenchOverview(signal?: AbortSignal) {
+    return apiRequest<WorkbenchOverviewResponse>('/api/workbench', { signal })
+  },
+  getAnalyticsOverview(
+    query?: Record<string, string | number | undefined>,
+    signal?: AbortSignal
+  ) {
+    return apiRequest<AnalyticsOverviewResponse>('/api/analytics', { query, signal })
+  },
+  mutateMeetingConclusionLink(meetingId: number, payload: MeetingConclusionLinkPayload) {
+    return apiRequest<Meeting>(`/api/meetings/${Number(meetingId)}/conclusion-links`, {
+      method: 'POST',
+      body: {
+        ...payload,
+        project_id: Number(payload.project_id),
+        version: Number(payload.version)
+      }
+    })
+  },
+  getSystemStatus(signal?: AbortSignal) {
+    return apiRequest<SystemStatusResponse>('/api/system/status', { signal })
+  },
+
+  // AI Writing Preview, Work Summary Center & Writing Settings
+  async verifyWritingViewer(expected: Person | null, signal?: AbortSignal) {
+    const { user } = await apiRequest<{ user: Person | null }>('/api/session', { signal })
+    if (!user?.active || !expected || user.id !== expected.id || user.role !== expected.role) {
+      throw new ApiError('当前登录账号或权限已变化，请刷新页面后重试。', 403)
+    }
+  },
+
+  generateWritingPreview(payload: WritingGeneratePayload, signal?: AbortSignal) {
+    const body: Record<string, unknown> = {
+      scene: payload.scene
+    }
+    if (payload.layout) body.layout = payload.layout
+    if (payload.model_id) body.model_id = payload.model_id
+    if (payload.scope) body.scope = payload.scope
+    if (payload.project_id && Number(payload.project_id) > 0) body.project_id = Number(payload.project_id)
+    if (payload.meeting_id && Number(payload.meeting_id) > 0) body.meeting_id = Number(payload.meeting_id)
+    if (payload.event_id && Number(payload.event_id) > 0) body.event_id = Number(payload.event_id)
+    if (payload.todo_id && Number(payload.todo_id) > 0) body.todo_id = Number(payload.todo_id)
+    if (payload.task_id && Number(payload.task_id) > 0) body.task_id = Number(payload.task_id)
+    if (payload.note_id && Number(payload.note_id) > 0) body.note_id = Number(payload.note_id)
+    if (Array.isArray(payload.note_ids) && payload.note_ids.length > 0) {
+      body.note_ids = payload.note_ids.map((x) => Number(x)).filter((x) => x > 0)
+    }
+    if (payload.draft_title !== undefined && payload.draft_title !== '') body.draft_title = payload.draft_title
+    if (payload.draft_content !== undefined && payload.draft_content !== '') body.draft_content = payload.draft_content
+    if (payload.draft_name !== undefined && payload.draft_name !== '') body.draft_name = payload.draft_name
+    if (payload.draft_message !== undefined && payload.draft_message !== '') body.draft_message = payload.draft_message
+    if (payload.custom_instruction !== undefined && payload.custom_instruction !== '') {
+      body.custom_instruction = payload.custom_instruction
+    }
+    if (payload.rule_id && Number(payload.rule_id) > 0) body.rule_id = Number(payload.rule_id)
+    if (payload.edition === 'execution' || payload.edition === 'km') body.edition = payload.edition
+    if (payload.revision && Number(payload.revision) > 0) body.revision = Math.floor(Number(payload.revision))
+    if (payload.start_date && payload.end_date) {
+      body.start_date = payload.start_date
+      body.end_date = payload.end_date
+    }
+    if (payload.period) body.period = payload.period
+    if (payload.style) body.style = payload.style
+    if (payload.action) body.action = payload.action
+    if (payload.section) body.section = payload.section
+    if (payload.text !== undefined && payload.text !== '') body.text = payload.text
+    if ((payload.scene === 'todos' || payload.scene === 'screen') && payload.filters) {
+      const cleanFilters: Record<string, string> = {}
+      for (const [k, v] of Object.entries(payload.filters)) {
+        if (v !== undefined && v !== null && String(v) !== '') {
+          cleanFilters[k] = String(v)
+        }
+      }
+      if (Object.keys(cleanFilters).length > 0) {
+        body.filters = cleanFilters
+      }
+    }
+    return apiRequest<WritingGenerateResponse>('/api/writing/generate', {
+      method: 'POST',
+      body,
+      signal
+    })
+  },
+  listWritingReports(signal?: AbortSignal) {
+    return apiRequest<SummaryHistoryItem[]>('/api/writing/reports?include_quarterly=1', { signal })
+  },
+  getWritingReport(id: number, signal?: AbortSignal) {
+    return apiRequest<WritingReportDetail>(`/api/writing/reports/${Number(id)}`, { signal })
+  },
+  createWritingReport(payload: { document: WritingGenerateResponse; request_id: string }) {
+    return apiRequest<WritingReportDetail>('/api/writing/reports', {
+      method: 'POST',
+      body: {
+        document: payload.document,
+        request_id: payload.request_id
+      }
+    })
+  },
+  mutateWritingReport(
+    id: number,
+    payload: {
+      version: number
+      action: WritingReportAction
+      document?: WritingGenerateResponse
+    }
+  ) {
+    const body: Record<string, unknown> = {
+      version: Number(payload.version),
+      action: payload.action
+    }
+    if (payload.document !== undefined) {
+      body.document = payload.document
+    }
+    return apiRequest<WritingReportDetail>(`/api/writing/reports/${Number(id)}`, {
+      method: 'POST',
+      body
+    })
+  },
+  writingReportExportUrl(id: number): string {
+    return buildUrl(`/api/writing/reports/${Number(id)}/export`)
+  },
+  getWritingSettings(signal?: AbortSignal) {
+    return apiRequest<WritingSettingsResponse>('/api/writing/settings', { signal })
+  },
+  saveWritingSettings(payload: WritingSettingsSavePayload) {
+    return apiRequest<WritingSettingsResponse>('/api/writing/settings', {
+      method: 'POST',
+      body: {
+        version: Number(payload.version),
+        enabled_scenes: payload.enabled_scenes,
+        schedules: payload.schedules.map((s) => ({
+          key: s.key,
+          enabled: Boolean(s.enabled),
+          time: s.time
+        }))
+      }
+    })
   }
 }

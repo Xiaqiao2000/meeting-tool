@@ -8,7 +8,7 @@ from .events import event_json
 from .excel_output import workbook_response
 from .http import endpoint
 from .jira_permissions import linked_assignee
-from .models import Milestone, Project, ProjectNote, ProjectSummary, RemediationTask
+from .models import WORK_FIELDS, Milestone, Project, ProjectNote, ProjectSummary, RemediationTask
 from .notes import NOTE_CATEGORY_LABELS
 from .read import todos_query
 from .remediation import case_of, events_query, owner_of
@@ -58,13 +58,15 @@ def milestone_sheets(project, milestones, historical):
         (t.milestone_id, t.milestone.title, t.pk, t.title, t.description, person_label(t.assignee),
          STATES.get(t.status, t.status), PRIORITY_LABELS.get(t.priority, t.priority),
          t.start_date, t.end_date, t.block_reason, local_time(t.created_at), local_time(t.completed_at),
-         t.jira_key, t.jira_status, linked_assignee(t), t.jira_assignee_name, SYNC_LABELS.get(t.sync_state, t.sync_state))
+         t.jira_key, t.jira_status, linked_assignee(t), t.jira_assignee_name, SYNC_LABELS.get(t.sync_state, t.sync_state),
+         *((t.work_notes or {}).get(k, "") for k in WORK_FIELDS))
         for t in todos.iterator()
     )
     return [
         (prefix + "里程碑", ("里程碑ID", "里程碑", "说明", "负责人", "开始日期", "截止日期", "排序"), stage_rows),
         (prefix + "待办", ("里程碑ID", "里程碑", "待办ID", "待办标题", "说明", "跟进人", "状态", "优先级",
-                          "开始日期", "截止日期", "阻塞原因", "创建时间", "完成时间", *JIRA_COLUMNS), todo_rows),
+                          "开始日期", "截止日期", "阻塞原因", "创建时间", "完成时间", *JIRA_COLUMNS,
+                          "工作进展", "完成成果", "实际效果", "后续事项"), todo_rows),
     ]
 
 
@@ -146,8 +148,8 @@ def export_project(request, data, project_id):
     if not is_event or milestones.exists():
         sheets.extend(milestone_sheets(project, milestones, historical=is_event))
     summaries = ProjectSummary.objects.filter(project=project).order_by("-end_date", "-pk")
-    sheets.append(("项目总结", ("开始日期", "结束日期", "项目进展", "风险"),
-                   summaries.values_list("start_date", "end_date", "progress", "risk").iterator()))
+    sheets.append(("项目总结", ("开始日期", "结束日期", "项目进展", "风险", "后续计划"),
+                   summaries.values_list("start_date", "end_date", "progress", "risk", "plans").iterator()))
     sheets.append(("项目经验", ("置顶", "分类", "标题", "正文", "作者", "更新时间"), note_rows(project)))
     safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", project.name).strip(" .")
     filename = f"项目导出-{project.pk}-{safe_name}.xlsx" if safe_name else f"项目导出-{project.pk}.xlsx"

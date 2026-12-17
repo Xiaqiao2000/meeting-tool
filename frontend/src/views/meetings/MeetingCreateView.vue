@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import ConfirmedDateTime from '@/components/ConfirmedDateTime.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
@@ -298,7 +299,7 @@ const groupedSummaries = computed<SummaryProjectGroup[]>(() => {
   const map = new Map<number, SummaryProjectGroup>()
   for (const s of availableSummaries.value) {
     if (q) {
-      const hay = `${s.project_name || ''} ${s.progress || ''} ${s.risk || ''} ${s.start_date} ${s.end_date}`.toLowerCase()
+      const hay = `${s.project_name || ''} ${s.progress || ''} ${s.risk || ''} ${s.plans || ''} ${s.start_date} ${s.end_date}`.toLowerCase()
       if (!hay.includes(q)) continue
     }
     let grp = map.get(s.project_id)
@@ -739,7 +740,7 @@ async function handleSubmit() {
             <button type="button" class="btn btn-sm" @click="applyPreset('lastmonth')">上一月</button>
             <button type="button" class="btn btn-sm" @click="applyPreset('thismonth')">本月</button>
           </div>
-          <div class="form-tip">按周期拉取项目待办和事件。事件包括本期发生、本期有整改进展及仍有逾期待办的往期事件。</div>
+          <div class="form-tip">按所选周期统计待办和事件。往期事件如本期有整改进展或仍有逾期待办，也会计入。</div>
           <div class="form-error" :class="{ show: Boolean(errors.range) }">{{ errors.range }}</div>
         </div>
 
@@ -763,13 +764,13 @@ async function handleSubmit() {
           </div>
 
           <div class="form-tip" style="margin-top: 0; margin-bottom: 8px">
-            建会时一次性复制到本场会议，会中修改不影响原总结及其他会议（同一项目最多选 1 份，所选项目将自动纳入议程）。
+            每个项目最多选 1 份，选中后自动加入议程。建会时复制总结，会中修改不影响原总结和其他会议。
           </div>
 
           <div v-if="!isRangeValid" class="t-xs t-3">请先选择有效的统计周期</div>
-          <div v-else-if="summariesLoading" class="t-xs t-3">正在检索相交周期的项目总结…</div>
+          <div v-else-if="summariesLoading" class="t-xs t-3">正在查找与本期有重叠的项目总结…</div>
           <div v-else-if="availableSummaries.length === 0" class="t-xs t-3">
-            当前周期暂无可代入的会前项目总结
+            本期暂无可代入的项目总结
           </div>
           <template v-else>
             <input
@@ -817,6 +818,9 @@ async function handleSubmit() {
                     <div v-if="s.risk" class="summary-opt-snippet t-xs t-error">
                       风险：{{ s.risk }}
                     </div>
+                    <div v-if="s.plans" class="summary-opt-snippet t-xs t-2">
+                      后续计划：{{ s.plans }}
+                    </div>
                   </button>
                 </div>
                 <CompactPagination
@@ -849,11 +853,22 @@ async function handleSubmit() {
               <div
                 v-for="sel in selectedSummaries"
                 :key="sel.id"
-                class="summary-preview-line t-xs t-3"
+                class="summary-preview-item t-xs t-3"
               >
-                <b class="t-1">{{ sel.project_name || `项目 #${sel.project_id}` }}</b>
-                <span class="t-num">（{{ sel.start_date }}~{{ sel.end_date }}）</span>：
-                <span>{{ sel.progress || sel.risk || '—' }}</span>
+                <div class="summary-preview-line">
+                  <b class="t-1">{{ sel.project_name || `项目 #${sel.project_id}` }}</b>
+                  <span class="t-num">（{{ sel.start_date }}~{{ sel.end_date }}）</span>
+                  <span v-if="!sel.progress && !sel.risk && !sel.plans">：—</span>
+                </div>
+                <div v-if="sel.progress" class="summary-opt-snippet t-xs t-2">
+                  进展：{{ sel.progress }}
+                </div>
+                <div v-if="sel.risk" class="summary-opt-snippet t-xs t-error">
+                  风险：{{ sel.risk }}
+                </div>
+                <div v-if="sel.plans" class="summary-opt-snippet t-xs t-2">
+                  后续计划：{{ sel.plans }}
+                </div>
               </div>
             </div>
           </template>
@@ -979,7 +994,7 @@ async function handleSubmit() {
           </div>
 
           <div v-if="!isRangeValid" class="alert-warn mb-3">
-            开始日期不能晚于结束日期，请先修正时间范围。
+            开始日期不能晚于结束日期。
           </div>
 
           <template v-else>
@@ -1008,15 +1023,15 @@ async function handleSubmit() {
             </div>
 
             <div v-if="!previewLoading && effectiveRows.length === 0" class="alert-warn mb-3">
-              本期暂无自动拉取的项目，可直接创建空议程或从下方手动加入。
+              可创建空议程，也可从下方添加项目。
             </div>
 
             <!-- 拟入议程项目明细表 -->
             <div class="table-wrap">
-              <table class="table prev-tbl">
+              <ResponsiveTable :stack-below="590" class="prev-tbl">
                 <thead>
                   <tr>
-                    <th class="col-proj">项目名称</th>
+                    <th data-full class="col-proj">项目名称</th>
                     <th style="width: 5.5em">汇报人</th>
                     <th style="width: 3.8em; text-align: right">待办</th>
                     <th style="width: 3.6em; text-align: right">逾期</th>
@@ -1088,7 +1103,7 @@ async function handleSubmit() {
                     </td>
                   </tr>
                 </tbody>
-              </table>
+              </ResponsiveTable>
             </div>
 
             <CompactPagination
@@ -1451,6 +1466,12 @@ async function handleSubmit() {
   border: 1px dashed var(--primary-border);
   border-radius: var(--radius-sm);
   padding: 6px 8px;
+}
+
+.summary-preview-item + .summary-preview-item {
+  margin-top: 4px;
+  padding-top: 4px;
+  border-top: 1px dashed var(--border-2);
 }
 
 .summary-preview-line {

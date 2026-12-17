@@ -141,7 +141,11 @@ class Milestone(Versioned):
     order = models.PositiveIntegerField(default=0)
 
 
+WORK_FIELDS = ("progress", "outcome", "impact", "next_steps")
+
+
 class Todo(Versioned):
+    work_notes = models.JSONField(null=True, blank=True)
     milestone = models.ForeignKey(
         Milestone, on_delete=models.PROTECT, related_name="todos"
     )
@@ -165,6 +169,12 @@ class Todo(Versioned):
     jira_baseline = models.JSONField(default=dict)
     sync_state = models.CharField(max_length=12, default="unlinked")
     sync_error = models.CharField(max_length=300, blank=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["completed_at"], name="omt_todo_completed"),
+            models.Index(fields=["created_at"], name="omt_todo_created"),
+        ]
 
 
 class AvailableMeetings(models.Manager):
@@ -216,6 +226,7 @@ class Report(Versioned):
     start_date = models.DateField()
     end_date = models.DateField()
     progress = models.TextField(blank=True)
+    plans = models.TextField(null=True, blank=True)
     risk = models.TextField(blank=True)
     submitted = models.BooleanField(default=False)
 
@@ -233,6 +244,7 @@ class ProjectSummary(Versioned):
     start_date = models.DateField()
     end_date = models.DateField()
     progress = models.TextField(blank=True)
+    plans = models.TextField(null=True, blank=True)
     risk = models.TextField(blank=True)
 
     class Meta:
@@ -241,6 +253,7 @@ class ProjectSummary(Versioned):
 
 
 class ProjectNote(Versioned):
+    favorites = models.ManyToManyField(Person, related_name="favorite_notes", blank=True)
     project = models.ForeignKey(Project, on_delete=models.PROTECT, related_name="notes")
     title = models.CharField(max_length=80)
     category = models.CharField(max_length=24, default="other")
@@ -256,6 +269,14 @@ class ProjectNote(Versioned):
 
     class Meta:
         ordering = ["-pinned", "-updated_at", "-pk"]
+
+
+class ProjectNoteMetadata(models.Model):
+    note = models.OneToOneField(ProjectNote, primary_key=True, on_delete=models.CASCADE, related_name="metadata")
+    tags = models.JSONField(default=list, blank=True)
+    event_ids = models.JSONField(default=list, blank=True)
+    remediation_ids = models.JSONField(default=list, blank=True)
+    jira_keys = models.JSONField(default=list, blank=True)
 
 
 class ProjectNoteAttachment(models.Model):
@@ -309,6 +330,7 @@ class CopiedReport(Versioned):
     meeting = models.ForeignKey(Meeting, on_delete=models.PROTECT)
     project = models.ForeignKey(Project, on_delete=models.PROTECT)
     progress = models.TextField(blank=True)
+    plans = models.TextField(null=True, blank=True)
     risk = models.TextField(blank=True)
     submitted = models.BooleanField(default=False)
 
@@ -373,3 +395,106 @@ class RemediationJira(models.Model):
     jira_status = models.CharField(max_length=100, blank=True)
     jira_assignee_account = models.CharField(max_length=150, blank=True)
     jira_assignee_name = models.CharField(max_length=255, blank=True)
+
+
+class WorkHistory(models.Model):
+    """Keep business facts even after a source record or an event link is removed."""
+
+    kind = models.CharField(max_length=12)
+    record_id = models.PositiveBigIntegerField()
+    at = models.DateTimeField()
+    project_id = models.PositiveBigIntegerField(null=True)
+    person_id = models.PositiveBigIntegerField(null=True)
+    snapshot = models.JSONField()
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["kind", "record_id", "at"], name="omt_work_record_time"),
+            models.Index(fields=["project_id", "kind", "at"], name="omt_work_project_time"),
+            models.Index(fields=["person_id", "kind", "at"], name="omt_work_person_time"),
+        ]
+
+
+class QuarterlySummary(Versioned):
+    owner = models.ForeignKey(Person, null=True, on_delete=models.PROTECT)
+    project = models.ForeignKey(Project, null=True, on_delete=models.PROTECT)
+    year = models.PositiveSmallIntegerField()
+    quarter = models.PositiveSmallIntegerField()
+    style = models.CharField(max_length=8, default="compact")
+    changes = models.JSONField(default=dict)
+    final = models.BooleanField(default=False)
+    edition = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=(models.Q(owner__isnull=False, project__isnull=True)
+                           | models.Q(owner__isnull=True, project__isnull=False)),
+                name="omt_quarter_single_scope",
+            ),
+            models.UniqueConstraint(fields=["owner", "year", "quarter"], name="omt_quarter_owner"),
+            models.UniqueConstraint(fields=["project", "year", "quarter"], name="omt_quarter_project"),
+        ]
+
+
+class QuarterlyEdition(models.Model):
+    summary = models.ForeignKey(QuarterlySummary, on_delete=models.PROTECT, related_name="editions")
+    edition = models.PositiveIntegerField()
+    at = models.DateTimeField(auto_now_add=True)
+    editor = models.ForeignKey(Person, on_delete=models.PROTECT)
+    document = models.JSONField()
+    evidence = models.JSONField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["summary", "edition"], name="omt_quarter_edition"),
+        ]
+
+
+class WritingPolicy(Versioned):
+    enabled_scenes = models.JSONField(default=list)
+    schedules = models.JSONField(default=dict)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class WritingReport(Versioned):
+    owner = models.ForeignKey(Person, on_delete=models.PROTECT, db_constraint=False, db_index=False)
+    project = models.ForeignKey(Project, null=True, on_delete=models.PROTECT, db_constraint=False, db_index=False)
+    request_id = models.CharField(max_length=128)
+    request_hash = models.CharField(max_length=64)
+    scope = models.CharField(max_length=12)
+    scene = models.CharField(max_length=24)
+    status = models.CharField(max_length=12, default="draft")
+    document = models.JSONField(default=dict)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["owner", "request_id"], name="omt_writing_request"),
+        ]
+        indexes = [
+            models.Index(fields=["owner", "updated_at"], name="omt_writing_history"),
+            models.Index(fields=["project"], name="omt_writing_project"),
+        ]
+
+
+class RuntimeStatus(models.Model):
+    key = models.CharField(max_length=40, primary_key=True)
+    last_run_at = models.DateTimeField()
+    last_success_at = models.DateTimeField(null=True)
+    last_failure_at = models.DateTimeField(null=True)
+    last_error = models.CharField(max_length=160, blank=True)
+    result = models.CharField(max_length=16)
+    counts = models.JSONField(default=dict)
+
+
+class ConclusionLink(models.Model):
+    conclusion = models.ForeignKey(Conclusion, on_delete=models.CASCADE, related_name="links")
+    # Remediation tasks can be physically deleted. Preserve the original execution reference.
+    source = models.CharField(max_length=5)
+    task_id = models.PositiveBigIntegerField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["conclusion", "source", "task_id"], name="omt_conclusion_task"),
+        ]

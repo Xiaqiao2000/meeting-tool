@@ -2,8 +2,8 @@ import { api } from '@/api/client'
 import type { MeetingViewMode } from '@/api/types'
 import { withAppBase } from '@/utils/basePath'
 
-const ALLOWED_POST_LOGIN_RE = /^(\/$|\/(workbench|projects|archives|todos|meetings|screen|audit|settings|push)(\/|$))/
-const ALLOWED_RETURN_RE = /^\/(meetings|screen|projects|archives|todos|workbench)(\/|$)/
+const ALLOWED_POST_LOGIN_RE = /^(\/$|\/(workbench|work-summaries|quarterly|knowledge|projects|archives|todos|meetings|screen|audit|settings|push|models)(\/|$))/
+const ALLOWED_RETURN_RE = /^\/(meetings|screen|projects|archives|todos|workbench|work-summaries|quarterly|knowledge)(\/|$)/
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
 
 function firstString(raw: unknown): string {
@@ -102,7 +102,10 @@ export function returnLabelForPath(path: string | null | undefined): string {
       return '返回 OPS 投屏'
     }
     if (url.pathname.startsWith('/archives')) return '返回归档管理'
+    if (url.pathname.startsWith('/knowledge')) return '返回经验知识库'
     if (url.pathname.startsWith('/todos')) return '返回待办列表'
+    if (url.pathname.startsWith('/work-summaries')) return '返回工作总结'
+    if (url.pathname.startsWith('/quarterly')) return '返回工作总结'
     if (url.pathname.startsWith('/workbench')) return '返回工作台'
   } catch {
     // fallback
@@ -116,6 +119,8 @@ export function buildProjectDetailLocation(
     from?: string | null
     mid?: number | null
     ms?: number | null
+    event?: number | null
+    noteId?: number | null
     tab?: string | null
   }
 ): { path: string; query: Record<string, string> } {
@@ -124,7 +129,11 @@ export function buildProjectDetailLocation(
   if (safeFrom) query.from = safeFrom
   if (options?.mid && options.mid > 0) query.mid = String(options.mid)
   if (options?.ms && options.ms > 0) query.ms = String(options.ms)
-  if (options?.tab) query.tab = options.tab
+  if (options?.event && options.event > 0) query.event = String(options.event)
+  if (options?.noteId && options.noteId > 0) query.noteId = String(options.noteId)
+  if (options?.tab) {
+    query.tab = options.tab === 'notes' ? 'board' : options.tab
+  }
   return { path: `/projects/${projectId}`, query }
 }
 
@@ -167,7 +176,9 @@ export function warmPageLists(path: string, meetingScreen = false) {
   if (['/projects', '/archives', '/workbench', '/todos'].includes(path) || overview) {
     reads.push(api.listProjects('navigation'))
   }
-  if (['/workbench', '/todos'].includes(path) || overview) {
+  // Workbench and Todos read scoped work-items. A global todo preload there
+  // would bypass the active date filter and fetch the whole catalog unused.
+  if (overview) {
     reads.push(api.listTodos(undefined, 'navigation'))
   }
   if (['/workbench', '/screen'].includes(path)) {

@@ -8,7 +8,7 @@ from django.db.models import Q
 
 from .excel_output import workbook_response
 from .http import Problem, endpoint, positive_query_int, require
-from .models import Milestone, TodoImportReceipt
+from .models import WORK_FIELDS, Milestone, TodoImportReceipt
 from .people_excel import WorkbookError, parse_workbook
 from .projects import check_meeting, filter_todos, is_live_host, write_todo
 from .read import todos_query
@@ -200,7 +200,8 @@ def export(request, data):
     qs = filter_todos(todos_query(), request.user, request.GET).select_related(
         "milestone__project"
     )
-    if request.GET.get("include_done") != "1" and request.GET.get("status") != "done":
+    if (request.GET.get("include_done") != "1" and request.GET.get("status") != "done"
+            and request.GET.get("date_by") != "completed"):
         qs = qs.exclude(status="done")
     labels = {v: k for k, v in PRIORITIES.items()}
     rows = (
@@ -217,6 +218,7 @@ def export(request, data):
             t.description,
             t.block_reason,
             t.jira_key,
+            *((t.work_notes or {}).get(key, "") for key in WORK_FIELDS),
         )
         for t in qs.order_by("id").iterator(chunk_size=500)
     )
@@ -235,6 +237,10 @@ def export(request, data):
             "说明",
             "阻塞原因",
             "Jira工单",
+            "工作进展",
+            "完成成果",
+            "实际效果",
+            "后续事项",
         ],
         rows,
     )

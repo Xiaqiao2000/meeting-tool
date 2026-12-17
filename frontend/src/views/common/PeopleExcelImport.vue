@@ -251,7 +251,7 @@ defineExpose({ canCommit, committing, commit })
 .preview-head { border-top: 1px solid var(--border); padding-top: var(--sp-3); }
 .errors-only { display: inline-flex; align-items: center; gap: var(--sp-1); margin-left: auto; font-size: var(--fs-sm); white-space: nowrap; }
 .excel-table { max-height: clamp(240px, 38dvh, 520px); overflow: auto; }
-.excel-table th { position: sticky; top: 0; z-index: 1; background: var(--bg-page); white-space: nowrap; }
+.excel-table th { position: sticky; top: 0; z-index: 1; background: var(--table-head-bg, var(--bg-page)); white-space: nowrap; }
 .excel-table td { min-width: 4em; white-space: normal; overflow-wrap: anywhere; }
 .excel-table td:last-child { min-width: clamp(140px, 12em, 240px); }
 .row-has-error td { background: var(--error-bg); }
