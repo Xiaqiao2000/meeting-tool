@@ -31,6 +31,30 @@ const router = useRouter()
 
 type TopTab = 'list' | 'summaries' | 'analytics'
 type TableHealthFilter = '' | 'abnormal' | ProjectHealthLevel
+type ProjectViewMode = 'cards' | 'table'
+
+const VIEW_MODE_KEY = 'omt.projects.viewMode'
+function loadSavedViewMode(): ProjectViewMode {
+  try {
+    const saved = window.localStorage.getItem(VIEW_MODE_KEY)
+    if (saved === 'table' || saved === 'cards') return saved
+  } catch {
+    // ignore storage restriction
+  }
+  return 'cards'
+}
+const viewMode = ref<ProjectViewMode>(loadSavedViewMode())
+function setViewMode(mode: ProjectViewMode) {
+  if (viewMode.value === mode) return
+  closeFollowersPopover(false)
+  closeHealthPopover(false)
+  viewMode.value = mode
+  try {
+    window.localStorage.setItem(VIEW_MODE_KEY, mode)
+  } catch {
+    // ignore
+  }
+}
 
 const loading = ref(true)
 const listError = ref('')
@@ -568,6 +592,49 @@ const summaryHeading = computed(() =>
 
 const pagedProjects = projectPagination.items
 
+interface ProjectGroupSection {
+  key: string
+  groupId: number | null
+  groupName: string
+  isEvents: boolean
+  totalCount: number
+  items: ProjectListItem[]
+}
+
+const groupedProjectSections = computed<ProjectGroupSection[]>(() => {
+  const sections: ProjectGroupSection[] = []
+  const byKey = new Map<string, ProjectGroupSection>()
+  for (const p of pagedProjects.value) {
+    const gid = p.group_id ?? null
+    const key = gid === null ? 'ungrouped' : String(gid)
+    let sec = byKey.get(key)
+    if (!sec) {
+      sec = {
+        key,
+        groupId: gid,
+        groupName: store.groupName(gid),
+        isEvents: isEventsProject(p),
+        totalCount: groupCountMap.value.get(gid) ?? 0,
+        items: []
+      }
+      byKey.set(key, sec)
+      sections.push(sec)
+    }
+    sec.items.push(p)
+  }
+  return sections
+})
+
+function detailHref(projectId: number): string {
+  return router.resolve(buildProjectDetailLocation(projectId)).href
+}
+
+function healthCardClass(p: ProjectListItem): string {
+  const h = healthOf(p)
+  if (!h || h.level === 'normal') return ''
+  return `is-health-${h.level}`
+}
+
 interface FollowersPopoverState {
   projectId: number
   projectName: string
@@ -1085,10 +1152,41 @@ onBeforeUnmount(() => {
 <template>
   <div>
     <div class="page-hd">
-      <div>
+      <div class="page-hd-title-wrap">
         <h1 class="t-h1">项目管理</h1>
+        <span v-if="activeTopTab === 'list' && !loading" class="page-hd-stat t-xs t-3 t-num">
+          共 {{ filteredProjects.length }} 个项目
+          <template v-if="healthCounts.attention + healthCounts.risk + healthCounts.severe > 0">
+            · <span class="t-warning-inline">需关注 {{ healthCounts.attention + healthCounts.risk + healthCounts.severe }}</span>
+          </template>
+        </span>
       </div>
-      <div class="flex gap-2">
+      <div class="flex items-center gap-2 flex-wrap">
+        <div
+          v-if="activeTopTab === 'list'"
+          class="view-mode-switch"
+          role="group"
+          aria-label="项目展示方式切换"
+        >
+          <button
+            type="button"
+            class="vm-btn"
+            :class="{ active: viewMode === 'cards' }"
+            :aria-pressed="viewMode === 'cards'"
+            @click="setViewMode('cards')"
+          >
+            卡片
+          </button>
+          <button
+            type="button"
+            class="vm-btn"
+            :class="{ active: viewMode === 'table' }"
+            :aria-pressed="viewMode === 'table'"
+            @click="setViewMode('table')"
+          >
+            列表
+          </button>
+        </div>
         <button
           v-if="activeTopTab === 'list' && store.canCreateProject.value"
           type="button"
@@ -1150,75 +1248,82 @@ onBeforeUnmount(() => {
     </template>
 
     <template v-else-if="!listError || allProjects.length">
-    <ProjectNavigator
-      :group-id="activeGroupId"
-      :groups="groupCapsules"
-      :projects="projects"
-      :total-active="totalActiveCount"
-      @select-group="selectGroup"
-      @open-project="goDetail"
-    />
+    <!-- 统一筛选与分组导航工具栏 -->
+    <section class="proj-toolbar-surface" aria-label="项目筛选与分组导航">
+      <div class="proj-toolbar-nav-row">
+        <ProjectNavigator
+          :group-id="activeGroupId"
+          :groups="groupCapsules"
+          :projects="projects"
+          :total-active="totalActiveCount"
+          @select-group="selectGroup"
+          @open-project="goDetail"
+        />
+      </div>
 
-    <!-- 筛选栏 -->
-    <form class="filter-bar" @submit.prevent="applySearch(true)">
-      <input
-        v-model="draftFilter.keyword"
-        type="text"
-        class="input"
-        :placeholder="searchHealthReasons ? '搜索项目或风险依据' : '搜索项目名或里程碑'"
-        :aria-label="searchHealthReasons ? '搜索项目或风险依据' : '搜索项目名或里程碑'"
-        @input="applySearch(false)"
-        @change="applySearch(true)"
-      />
-      <select v-model="draftFilter.reporter" class="select filter-select-person" @change="applySearch(true)">
-        <option value="">全部汇报人</option>
-        <option v-for="p in peopleOptions" :key="p.id" :value="p.id">
-          {{ p.name }}
-        </option>
-      </select>
-      <select v-model="draftFilter.follower" class="select filter-select-person" @change="applySearch(true)">
-        <option value="">全部跟进人</option>
-        <option v-for="p in peopleOptions" :key="p.id" :value="p.id">
-          {{ p.name }}
-        </option>
-      </select>
-      <select v-model="draftFilter.status" class="select filter-select-status" @change="applySearch(true)">
-        <option value="">全部状态</option>
-        <option value="active">进行中</option>
-        <option value="not_started">未开始</option>
-      </select>
-      <select
-        v-model="draftFilter.health"
-        class="select filter-select-health"
-        aria-label="健康状态筛选"
-        @change="onHealthSelectChange"
-      >
-        <option value="">全部健康状态</option>
-        <option value="abnormal">需关注 ({{ healthCounts.attention + healthCounts.risk + healthCounts.severe }})</option>
-        <option value="normal">正常 ({{ healthCounts.normal }})</option>
-        <option value="attention">关注 ({{ healthCounts.attention }})</option>
-        <option value="risk">风险 ({{ healthCounts.risk }})</option>
-        <option value="severe">严重 ({{ healthCounts.severe }})</option>
-      </select>
-      <button
-        type="button"
-        class="chip filter-mine-chip"
-        :class="{ active: quickMine }"
-        @click="toggleQuickMine"
-      >
-        我负责的
-      </button>
-      <button type="submit" class="btn btn-primary">查询</button>
-      <button type="button" class="btn" @click="resetFilters">重置</button>
-    </form>
+      <form class="filter-bar proj-filter-bar" @submit.prevent="applySearch(true)">
+        <input
+          v-model="draftFilter.keyword"
+          type="text"
+          class="input proj-filter-kw"
+          :placeholder="searchHealthReasons ? '搜索项目或风险依据' : '搜索项目名或里程碑'"
+          :aria-label="searchHealthReasons ? '搜索项目或风险依据' : '搜索项目名或里程碑'"
+          @input="applySearch(false)"
+          @change="applySearch(true)"
+        />
+        <select v-model="draftFilter.reporter" class="select filter-select-person" @change="applySearch(true)">
+          <option value="">全部汇报人</option>
+          <option v-for="p in peopleOptions" :key="p.id" :value="p.id">
+            {{ p.name }}
+          </option>
+        </select>
+        <select v-model="draftFilter.follower" class="select filter-select-person" @change="applySearch(true)">
+          <option value="">全部跟进人</option>
+          <option v-for="p in peopleOptions" :key="p.id" :value="p.id">
+            {{ p.name }}
+          </option>
+        </select>
+        <select v-model="draftFilter.status" class="select filter-select-status" @change="applySearch(true)">
+          <option value="">全部状态</option>
+          <option value="active">进行中</option>
+          <option value="not_started">未开始</option>
+        </select>
+        <select
+          v-model="draftFilter.health"
+          class="select filter-select-health"
+          aria-label="健康状态筛选"
+          @change="onHealthSelectChange"
+        >
+          <option value="">全部健康状态</option>
+          <option value="abnormal">需关注 ({{ healthCounts.attention + healthCounts.risk + healthCounts.severe }})</option>
+          <option value="normal">正常 ({{ healthCounts.normal }})</option>
+          <option value="attention">关注 ({{ healthCounts.attention }})</option>
+          <option value="risk">风险 ({{ healthCounts.risk }})</option>
+          <option value="severe">严重 ({{ healthCounts.severe }})</option>
+        </select>
+        <button
+          type="button"
+          class="chip filter-mine-chip"
+          :class="{ active: quickMine }"
+          @click="toggleQuickMine"
+        >
+          我负责的
+        </button>
+        <div class="proj-filter-btns">
+          <button type="submit" class="btn btn-primary">查询</button>
+          <button type="button" class="btn" @click="resetFilters">重置</button>
+        </div>
+      </form>
 
-    <UnifiedDateFilterBar
-      v-model="taskDateFilter"
-      label="任务日期"
-      compact
-      class="mb-3"
-      @change="onTaskDateFilterChange"
-    />
+      <div class="proj-toolbar-date-row">
+        <UnifiedDateFilterBar
+          v-model="taskDateFilter"
+          label="任务日期"
+          compact
+          @change="onTaskDateFilterChange"
+        />
+      </div>
+    </section>
 
     <div
       v-if="isTaskDateActive && taskHitsError"
@@ -1236,65 +1341,292 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <!-- 列表表格 -->
-    <div class="panel" style="padding: 0; overflow: hidden">
-      <div v-if="loading || (isTaskDateActive && taskHitsLoading && !taskHitMap)" style="padding: var(--sp-6)">
-        <div class="skeleton" style="width: 45%" />
-        <div class="skeleton" style="width: 90%" />
-        <div class="skeleton" style="width: 75%" />
-        <div class="skeleton" style="width: 60%" />
-      </div>
+    <!-- 加载态 / 错误态 / 空态 -->
+    <div
+      v-if="loading || (isTaskDateActive && taskHitsLoading && !taskHitMap)"
+      class="panel"
+      style="padding: var(--sp-6)"
+    >
+      <div class="skeleton" style="width: 45%" />
+      <div class="skeleton" style="width: 90%" />
+      <div class="skeleton" style="width: 75%" />
+      <div class="skeleton" style="width: 60%" />
+    </div>
 
-      <div
-        v-else-if="isTaskDateActive && taskHitsError && !taskHitMap"
-        class="empty"
+    <div
+      v-else-if="isTaskDateActive && taskHitsError && !taskHitMap"
+      class="panel empty"
+    >
+      <div class="ico">!</div>
+      <p>{{ taskHitsError }}</p>
+      <button
+        type="button"
+        class="btn btn-primary btn-sm"
+        :disabled="taskHitsLoading"
+        @click="loadTaskDateHits(false)"
       >
-        <div class="ico">!</div>
-        <p>{{ taskHitsError }}</p>
+        {{ taskHitsLoading ? '重试中…' : '重试加载' }}
+      </button>
+    </div>
+
+    <div
+      v-else-if="filteredProjects.length === 0"
+      class="panel empty"
+    >
+      <div class="ico">▢</div>
+      <template v-if="!hasActiveSearchFilters && activeGroupId !== null">
+        <p>这个分组还没有项目</p>
         <button
+          v-if="store.canCreateProject.value"
           type="button"
           class="btn btn-primary btn-sm"
-          :disabled="taskHitsLoading"
-          @click="loadTaskDateHits(false)"
+          @click="openCreateDrawer"
         >
-          {{ taskHitsLoading ? '重试中…' : '重试加载' }}
+          + 新建项目
         </button>
-      </div>
+      </template>
+      <template v-else-if="!hasActiveSearchFilters && nonArchivedProjects.length === 0">
+        <p>当前还没有任何项目</p>
+        <button
+          v-if="store.canCreateProject.value"
+          type="button"
+          class="btn btn-primary btn-sm"
+          @click="openCreateDrawer"
+        >
+          + 新建第一个项目
+        </button>
+      </template>
+      <template v-else>
+        <p>没有符合条件的项目</p>
+        <button type="button" class="btn btn-sm" @click="resetFilters">清除筛选</button>
+      </template>
+    </div>
 
-      <div
-        v-else-if="filteredProjects.length === 0"
-        class="empty"
+    <!-- 分组卡片视图（默认，简洁美观） -->
+    <div v-else-if="viewMode === 'cards'" class="pg-sections">
+      <section
+        v-for="sec in groupedProjectSections"
+        :key="sec.key"
+        class="pg-section"
       >
-        <div class="ico">▢</div>
-        <template v-if="!hasActiveSearchFilters && activeGroupId !== null">
-          <p>这个分组还没有项目</p>
-          <button
-            v-if="store.canCreateProject.value"
-            type="button"
-            class="btn btn-primary btn-sm"
-            @click="openCreateDrawer"
-          >
-            + 新建项目
-          </button>
-        </template>
-        <template v-else-if="!hasActiveSearchFilters && nonArchivedProjects.length === 0">
-          <p>当前还没有任何项目</p>
-          <button
-            v-if="store.canCreateProject.value"
-            type="button"
-            class="btn btn-primary btn-sm"
-            @click="openCreateDrawer"
-          >
-            + 新建第一个项目
-          </button>
-        </template>
-        <template v-else>
-          <p>没有符合条件的项目</p>
-          <button type="button" class="btn btn-sm" @click="resetFilters">清除筛选</button>
-        </template>
-      </div>
+        <div v-if="activeGroupId === null" class="pg-section-hd">
+          <span class="pg-accent-dot" :class="{ 'is-events': sec.isEvents }" aria-hidden="true" />
+          <h2 class="pg-section-title">{{ sec.groupName }}</h2>
+          <span v-if="sec.isEvents" class="tag tag-processing">内置事件组</span>
+          <span class="pg-section-count t-num">共 {{ sec.totalCount }} 个项目</span>
+          <span class="pg-section-rule" aria-hidden="true" />
+        </div>
 
-      <div v-else class="table-wrap">
+        <div class="proj-card-grid">
+          <article
+            v-for="p in sec.items"
+            :key="p.id"
+            class="proj-card"
+            :class="[healthCardClass(p), { 'is-events-card': isEventsProject(p) }]"
+          >
+            <header class="proj-card-hd">
+              <div class="proj-card-title-block">
+                <h3 class="proj-card-title">
+                  <a
+                    class="proj-card-link"
+                    :href="detailHref(p.id)"
+                    @click.prevent="goDetail(p.id)"
+                  >
+                    {{ p.name }}
+                  </a>
+                </h3>
+                <div class="proj-card-sub">
+                  <span v-if="isEventsProject(p)" class="tag tag-processing">事件维护</span>
+                  <span v-else-if="p.start_date || p.end_date" class="t-num">
+                    {{ p.start_date || '—' }} ~ {{ p.end_date || '—' }}
+                  </span>
+                  <span v-else class="t-3">{{ store.groupName(p.group_id) }}</span>
+                  <span
+                    v-if="isTaskDateActive && (taskHitMap?.get(p.id) ?? 0) > 0"
+                    class="tag tag-processing t-num"
+                    :title="`当前任务日期筛选下命中 ${taskHitMap?.get(p.id) ?? 0} 项任务`"
+                  >
+                    命中任务 {{ taskHitMap?.get(p.id) ?? 0 }}
+                  </span>
+                  <span
+                    v-if="
+                      p.days_since_update !== null &&
+                      p.days_since_update !== undefined &&
+                      p.days_since_update >= 14
+                    "
+                    class="proj-card-stale t-num"
+                  >
+                    {{ p.days_since_update }} 天未更新
+                  </span>
+                </div>
+              </div>
+
+              <div class="proj-card-badges">
+                <button
+                  v-if="healthOf(p)"
+                  type="button"
+                  class="health-trigger"
+                  :class="[`ht-${healthOf(p)!.level}`, { active: isHealthPopoverOpen(p.id) }]"
+                  aria-haspopup="dialog"
+                  :aria-expanded="isHealthPopoverOpen(p.id)"
+                  :aria-controls="isHealthPopoverOpen(p.id) ? healthPopoverId : undefined"
+                  :aria-label="`查看${p.name}的健康度判断依据：${healthOf(p)!.label}`"
+                  @click.stop="toggleHealthPopover(p, $event)"
+                  @keydown.stop
+                >
+                  <span class="health-dot" :class="`hd-${healthOf(p)!.level}`" aria-hidden="true" />
+                  <span>{{ healthOf(p)!.label }}</span>
+                </button>
+                <span class="tag" :class="projectStatusTagClass(p.status)">
+                  {{ projectStatusLabel(p.status) }}
+                </span>
+              </div>
+            </header>
+
+            <dl class="proj-card-metrics" :class="{ 'is-event-metrics': isEventsProject(p) }">
+              <template v-if="isEventsProject(p)">
+                <div class="proj-metric-cell">
+                  <dt>事件数</dt>
+                  <dd><strong class="event-count">{{ p.event_count ?? 0 }}</strong> <span class="metric-unit">条</span></dd>
+                </div>
+                <div class="proj-metric-cell">
+                  <dt>最近更新</dt>
+                  <dd class="metric-time">
+                    <time v-if="p.last_event_at" :datetime="p.last_event_at">{{ formatDateTime(p.last_event_at) }}</time>
+                    <span v-else class="metric-unit">暂无更新</span>
+                  </dd>
+                </div>
+              </template>
+              <template v-else>
+                <div class="proj-metric-cell">
+                  <dt>待办（未完/总）</dt>
+                  <dd>
+                    <strong>{{ p.stats.open }}</strong>
+                    <span class="metric-total"> / {{ p.stats.total }}</span>
+                  </dd>
+                </div>
+                <div class="proj-metric-cell">
+                  <dt>逾期</dt>
+                  <dd :class="p.stats.overdue > 0 ? 't-error' : 'metric-clear'">
+                    <strong>{{ p.stats.overdue }}</strong> <span class="metric-unit">条</span>
+                  </dd>
+                </div>
+                <div class="proj-metric-cell">
+                  <dt>完成率</dt>
+                  <dd class="proj-metric-bar">
+                    <ProgressBar :rate="calcRate(p.stats.done, p.stats.total)" width="52px" />
+                  </dd>
+                </div>
+              </template>
+            </dl>
+
+            <div class="proj-card-info">
+              <div class="proj-card-people">
+                <span class="proj-person-pair">
+                  <span class="proj-person-lbl">汇报人</span>
+                  <span class="proj-person-val" :title="reporterName(p)">{{ reporterName(p) }}</span>
+                </span>
+                <span class="proj-person-sep" aria-hidden="true">·</span>
+                <span class="proj-person-pair proj-person-followers">
+                  <span class="proj-person-lbl">跟进人</span>
+                  <span v-if="getFollowerInfo(p).count === 0" class="t-3">—</span>
+                  <span
+                    v-else-if="getFollowerInfo(p).count === 1"
+                    class="proj-person-val"
+                    :title="getFollowerInfo(p).names[0]"
+                  >
+                    {{ getFollowerInfo(p).names[0] }}
+                  </span>
+                  <button
+                    v-else
+                    type="button"
+                    class="followers-trigger followers-trigger-compact"
+                    :class="{ active: isFollowersPopoverOpen(p.id, 'table') }"
+                    aria-haspopup="dialog"
+                    :aria-expanded="isFollowersPopoverOpen(p.id, 'table')"
+                    :aria-controls="isFollowersPopoverOpen(p.id, 'table') ? followersPopoverId : undefined"
+                    :aria-label="`查看${p.name}的全部 ${getFollowerInfo(p).count} 位跟进人`"
+                    :title="getFollowerInfo(p).full"
+                    @click.stop="toggleFollowersPopover(p, 'table', $event)"
+                    @keydown.stop
+                  >
+                    <span class="followers-preview">{{ getFollowerInfo(p).preview }}</span>
+                    <span v-if="getFollowerInfo(p).extra > 0" class="followers-more t-num">
+                      +{{ getFollowerInfo(p).extra }}
+                    </span>
+                  </button>
+                </span>
+              </div>
+
+              <div v-if="p.risk" class="proj-card-risk" :title="`风险说明：${p.risk}`">
+                <span class="tag tag-warning proj-risk-tag">有风险</span>
+                <span class="proj-risk-text">{{ p.risk }}</span>
+              </div>
+            </div>
+
+            <footer class="proj-card-ft">
+              <button
+                type="button"
+                class="link-ai-summary"
+                title="调用工具助手一键总结该项目"
+                @click.stop="store.requestProjectSummary(p)"
+              >
+                <AiMark style="width: 12px; height: 12px" />
+                <span>一键总结</span>
+              </button>
+
+              <div class="proj-card-ops">
+                <button
+                  type="button"
+                  class="card-op-btn is-primary"
+                  :title="isEventsProject(p) ? '查看事件列表' : '查看项目详情'"
+                  @click.stop="goDetail(p.id)"
+                >
+                  {{ isEventsProject(p) ? '事件列表' : '详情' }}
+                </button>
+                <button
+                  v-if="store.canManageProject(p)"
+                  type="button"
+                  class="card-op-btn"
+                  @click.stop="openEditDrawer(p)"
+                >
+                  编辑
+                </button>
+                <button
+                  v-if="store.canManageProject(p) && p.status === 'active'"
+                  type="button"
+                  class="card-op-btn"
+                  @click.stop="openArchiveModal(p)"
+                >
+                  归档
+                </button>
+                <button
+                  v-else-if="store.canManageProject(p) && p.status === 'not_started'"
+                  type="button"
+                  class="card-op-btn"
+                  :disabled="busyProjectIds.has(p.id)"
+                  @click.stop="restoreActive(p)"
+                >
+                  {{ busyProjectIds.has(p.id) ? '处理中…' : '开始' }}
+                </button>
+                <button
+                  v-if="store.canDeleteProject(p)"
+                  type="button"
+                  class="card-op-btn is-danger"
+                  @click.stop="openDeleteModal(p)"
+                >
+                  删除
+                </button>
+              </div>
+            </footer>
+          </article>
+        </div>
+      </section>
+    </div>
+
+    <!-- 列表表格视图（切换可见） -->
+    <div v-else class="panel" style="padding: 0; overflow: hidden">
+      <div class="table-wrap">
         <table class="table project-table">
           <thead>
             <tr>
@@ -1782,8 +2114,411 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   gap: var(--sp-2);
 }
+.page-hd-title-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: var(--sp-3);
+  flex-wrap: wrap;
+}
+.page-hd-stat {
+  font-weight: 400;
+}
+.t-warning-inline {
+  color: var(--warning-text);
+  font-weight: 500;
+}
+.view-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-page);
+  gap: 2px;
+}
+.view-mode-switch .vm-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  padding: 4px 12px;
+  min-height: calc(var(--ctl-md) - 6px);
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+.view-mode-switch .vm-btn:hover:not(.active) {
+  color: var(--text-1);
+}
+.view-mode-switch .vm-btn.active {
+  background: var(--bg-card);
+  color: var(--primary);
+  box-shadow: var(--shadow-1);
+}
 .project-top-tabs .tab {
   white-space: nowrap;
+}
+
+/* ==================== 统一筛选与分组导航工具栏 ==================== */
+.proj-toolbar-surface {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: var(--sp-3) var(--sp-4);
+  margin-bottom: var(--sp-4);
+  box-shadow: var(--shadow-1);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+.proj-toolbar-nav-row :deep(.proj-nav) {
+  margin-bottom: 0;
+}
+.proj-filter-bar {
+  margin-bottom: 0 !important;
+  padding: 0 !important;
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  gap: var(--sp-2);
+}
+.proj-filter-kw {
+  flex: 1 1 200px;
+  min-inline-size: 160px;
+}
+.proj-filter-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-inline-start: auto;
+}
+.proj-toolbar-date-row {
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--border-2);
+}
+.proj-toolbar-date-row :deep(.udf-bar) {
+  margin-bottom: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+}
+
+/* ==================== 分组卡片视图 ==================== */
+.pg-sections {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-6);
+}
+.pg-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+.pg-section-hd {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+.pg-accent-dot {
+  inline-size: 4px;
+  block-size: 16px;
+  border-radius: var(--radius-full);
+  background: var(--primary);
+  flex-shrink: 0;
+}
+.pg-accent-dot.is-events {
+  background: var(--info);
+}
+.pg-section-title {
+  margin: 0;
+  font-size: var(--fs-h3);
+  font-weight: 600;
+  color: var(--text-1);
+  line-height: 1.3;
+}
+.pg-section-count {
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  white-space: nowrap;
+}
+.pg-section-rule {
+  flex: 1;
+  block-size: 1px;
+  background: var(--border-2);
+  margin-inline-start: var(--sp-2);
+}
+
+.proj-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 348px), 1fr));
+  gap: var(--sp-4);
+  align-items: stretch;
+}
+.proj-card {
+  position: relative;
+  container: proj-card / inline-size;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+  padding: var(--sp-4) var(--sp-4) var(--sp-3);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-1);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
+}
+.proj-card.is-health-attention {
+  border-inline-start: 3px solid var(--warning);
+}
+.proj-card.is-health-risk {
+  border-inline-start: 3px solid color-mix(in srgb, var(--warning) 45%, var(--error) 55%);
+}
+.proj-card.is-health-severe {
+  border-inline-start: 3px solid var(--error);
+}
+.proj-card.is-events-card:not(.is-health-attention):not(.is-health-risk):not(.is-health-severe) {
+  border-inline-start: 3px solid var(--primary);
+}
+.proj-card:has(a.proj-card-link:hover) {
+  border-color: var(--primary-border);
+  box-shadow: var(--shadow-2);
+  transform: translateY(-1px);
+}
+.proj-card:has(a.proj-card-link:focus-visible) {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px var(--primary-bg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .proj-card {
+    transition: border-color 0.16s ease, box-shadow 0.16s ease;
+  }
+  .proj-card:has(a.proj-card-link:hover) {
+    transform: none;
+  }
+}
+.proj-card:has(a.proj-card-link) a:not(.proj-card-link),
+.proj-card:has(a.proj-card-link) button {
+  position: relative;
+  z-index: 1;
+}
+.proj-card-hd {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  min-inline-size: 0;
+}
+.proj-card-title-block {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.proj-card-title {
+  margin: 0;
+  font-size: var(--fs-h3);
+  font-weight: 600;
+  line-height: 1.38;
+  color: var(--text-1);
+}
+.proj-card-link {
+  color: inherit;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.proj-card-link::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+}
+.proj-card-link:focus-visible {
+  outline: none;
+}
+.proj-card:has(a.proj-card-link:hover) .proj-card-link {
+  color: var(--primary);
+}
+.proj-card-sub {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  line-height: 1.4;
+}
+.proj-card-stale {
+  color: var(--warning-text);
+  font-weight: 500;
+}
+.proj-card-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.proj-card-metrics {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.8fr) minmax(0, 1.1fr);
+  gap: var(--sp-2);
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background: var(--bg-page);
+  border: 1px solid var(--border-2);
+}
+.proj-card-metrics.is-event-metrics {
+  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.4fr);
+}
+.proj-metric-cell {
+  min-inline-size: 0;
+}
+.proj-metric-cell + .proj-metric-cell {
+  border-inline-start: 1px solid var(--border);
+  padding-inline-start: var(--sp-3);
+}
+.proj-metric-cell dt {
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  line-height: 1.35;
+  white-space: nowrap;
+}
+.proj-metric-cell dd {
+  margin: 4px 0 0;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  color: var(--text-1);
+}
+.proj-metric-cell strong {
+  font-size: var(--fs-h3);
+  font-weight: 600;
+}
+.proj-metric-bar {
+  display: flex;
+  align-items: center;
+  min-block-size: 22px;
+}
+
+.proj-card-info {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  flex: 1 1 auto;
+}
+.proj-card-people {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+.proj-person-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+.proj-person-lbl {
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+.proj-person-val {
+  color: var(--text-1);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-inline-size: 11em;
+}
+.proj-person-sep {
+  color: var(--text-4);
+}
+.proj-card-risk {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--warning-bg);
+  border: 1px solid var(--warning-border);
+  font-size: var(--fs-xs);
+  line-height: 1.45;
+  color: var(--warning-text);
+}
+.proj-risk-tag {
+  flex-shrink: 0;
+}
+.proj-risk-text {
+  min-inline-size: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+  line-clamp: 1;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.proj-card-ft {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-wrap: wrap;
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--border-2);
+  margin-top: auto;
+}
+.proj-card-ops {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+}
+.card-op-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  padding: 4px 6px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.card-op-btn:hover:not(:disabled) {
+  background: var(--bg-page);
+  color: var(--primary);
+}
+.card-op-btn.is-primary {
+  color: var(--primary);
+}
+.card-op-btn.is-danger:hover:not(:disabled) {
+  background: var(--error-bg);
+  color: var(--error-text);
+}
+.card-op-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+@container proj-card (max-width: 310px) {
+  .proj-card-hd {
+    flex-direction: column;
+  }
+  .proj-card-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .proj-metric-cell + .proj-metric-cell {
+    border-inline-start: none;
+    padding-inline-start: 0;
+  }
 }
 .delete-error-banner,
 .task-hit-error-banner {
