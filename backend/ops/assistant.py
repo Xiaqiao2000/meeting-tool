@@ -896,12 +896,16 @@ def _build_project_overview_answer(user, project, question):
     if is_events:
         events = list(
             events_query().filter(project=project)
-            .order_by("-occurred_at", "-updated_at", "-pk")[:5]
+            .order_by("-occurred_at", "-updated_at", "-pk")
         )
-        total_events = ProjectEvent.objects.filter(project=project).count()
-        rem_tasks = list(
-            RemediationTask.objects.filter(done=False)
-            .filter(
+        total_events = len(events)
+        stage_counts = {"draft": 0, "sre_approved": 0, "ai_checked": 0, "published": 0}
+        for ev in events:
+            rem = case_of(ev)
+            st = (rem.report_stage if rem and rem.report_stage else "draft")
+            stage_counts[st] = stage_counts.get(st, 0) + 1
+        all_rem_tasks = list(
+            RemediationTask.objects.filter(
                 Q(remediation__manual_event__project=project)
                 | Q(remediation__incident__projectevent__project=project)
             )
@@ -909,11 +913,24 @@ def _build_project_overview_answer(user, project, question):
             .select_related("assignee")
             .order_by("due_date", "pk")
         )
+        rem_tasks = [t for t in all_rem_tasks if not t.done]
+        done_rem = len(all_rem_tasks) - len(rem_tasks)
+        rate_rem = round((done_rem / len(all_rem_tasks)) * 100) if all_rem_tasks else 0
+        soon_end = today + timedelta(days=3)
         overdue_rem = [t for t in rem_tasks if t.due_date and t.due_date < today]
+        due_soon_rem = [t for t in rem_tasks if t.due_date and today <= t.due_date <= soon_end]
         blocked_rem = [t for t in rem_tasks if t.block_reason]
+        unscheduled_rem = [t for t in rem_tasks if not t.due_date]
+        health_tag = "🔴 需立即干预" if (overdue_rem or blocked_rem) else ("🟡 重点关注" if due_soon_rem else "🟢 运行平稳")
+        lines.append(f"- 健康态势：{health_tag}")
         lines.append(
-            f"- 生产事件与整改：共收录 {total_events} 起事件，未完成整改待办 {len(rem_tasks)} 项"
-            f"（逾期 {len(overdue_rem)} 项、阻塞 {len(blocked_rem)} 项）。"
+            f"- 生产事件与报告闭环：共收录 {total_events} 起事件（正式输出报告 {stage_counts['published']} 起，"
+            f"待 SRE 群体评审 {stage_counts['ai_checked']} 起，草稿/人工复核中 {stage_counts['draft'] + stage_counts['sre_approved']} 起）。"
+        )
+        lines.append(
+            f"- 整改待办统计：待办共 {len(all_rem_tasks)} 项（已完成 {done_rem} 项 / 完成率 {rate_rem}% / 未完成 {len(rem_tasks)} 项）；"
+            f"其中临期（3日内）{len(due_soon_rem)} 项、逾期 {len(overdue_rem)} 项、阻塞 {len(blocked_rem)} 项"
+            + (f"、未排期 {len(unscheduled_rem)} 项。" if unscheduled_rem else "。")
         )
         for ev in events[:3]:
             jira_tag = f"[{ev.incident.jira_key}] " if ev.incident_id and ev.incident.jira_key else ""
@@ -935,16 +952,28 @@ def _build_project_overview_answer(user, project, question):
                 route=f"/projects/{project.pk}?tab=events&event={ev.pk}",
             )
         priority = sorted(rem_tasks, key=lambda t: (
-            not (t.due_date and t.due_date < today), not t.block_reason, t.due_date is None,
+            not (t.due_date and t.due_date < today), not t.block_reason,
+            not (t.due_date and today <= t.due_date <= soon_end), t.due_date is None,
         ))
-        for t in priority[:3]:
+        for t in priority[:4]:
             if t.due_date and t.due_date < today:
                 reason = f"逾期 {(today - t.due_date).days} 天"
             elif t.block_reason:
                 reason = f"阻塞：{_clip(t.block_reason, 30)}"
+            elif t.due_date and today <= t.due_date <= soon_end:
+                reason = f"临期（截止 {t.due_date}）"
             else:
                 reason = f"截止 {t.due_date}" if t.due_date else "未排期"
             lines.append(f"  · 重点整改待办：{_clip(t.title, 60)}（{_display_name(t.assignee)}，{reason}）")
+        action_tips = []
+        if overdue_rem:
+            action_tips.append(f"优先闭环 {len(overdue_rem)} 项逾期整改任务")
+        if due_soon_rem:
+            action_tips.append(f"提前核对 {len(due_soon_rem)} 项 3 日内临期整改交付")
+        if stage_counts["draft"] + stage_counts["sre_approved"] + stage_counts["ai_checked"] > 0:
+            action_tips.append("推进未发布事件的报告复核、AI 质检与 SRE 群体评审")
+        if action_tips:
+            lines.append(f"- 行动建议：{'；'.join(action_tips)}。")
     else:
         milestones = list(Milestone.objects.filter(project=project, deleted=False).order_by("order", "pk"))
         todos = list(
@@ -956,19 +985,63 @@ def _build_project_overview_answer(user, project, question):
             .select_related("assignee", "milestone")
             .order_by("end_date", "pk")
         )
+        soon_end = today + timedelta(days=3)
         open_todos = [t for t in todos if t.status != "done"]
         done_count = len(todos) - len(open_todos)
+        rate_pct = round((done_count / len(todos)) * 100) if todos else 0
         overdue = [t for t in open_todos if t.end_date and t.end_date < today]
+        due_soon_todos = [t for t in open_todos if t.end_date and today <= t.end_date <= soon_end]
         blocked = [t for t in open_todos if t.block_reason]
-        lines.append(
-            f"- 里程碑与待办：{len(milestones)} 个里程碑，共 {len(todos)} 项待办（已完成 {done_count} / 未完成 {len(open_todos)}，"
-            f"逾期 {len(overdue)} 项，阻塞 {len(blocked)} 项）。"
+        unscheduled = [t for t in open_todos if not t.end_date]
+
+        by_ms = {}
+        for t in todos:
+            by_ms.setdefault(t.milestone_id, []).append(t)
+        ms_done = ms_overdue = ms_due_soon = 0
+        ms_details = []
+        for m in milestones:
+            m_todos = by_ms.get(m.pk, [])
+            m_done_cnt = sum(1 for t in m_todos if t.status == "done")
+            m_open_cnt = len(m_todos) - m_done_cnt
+            m_is_done = bool(m_todos) and m_open_cnt == 0
+            m_is_late = (not m_is_done) and (
+                (m.end_date and m.end_date < today) or any(t.status != "done" and t.end_date and t.end_date < today for t in m_todos)
+            )
+            m_is_soon = (not m_is_done) and (not m_is_late) and bool(m.end_date and today <= m.end_date <= soon_end)
+            if m_is_done:
+                ms_done += 1
+            elif m_is_late:
+                ms_overdue += 1
+            elif m_is_soon:
+                ms_due_soon += 1
+            if not m_is_done:
+                m_tag = "已逾期" if m_is_late else ("临期" if m_is_soon else "进行中")
+                m_due = f"，截止 {m.end_date}" if m.end_date else ""
+                ms_details.append(f"  · [{m_tag}] {_clip(m.title, 40)}（完成 {m_done_cnt}/{len(m_todos)}{m_due}）")
+
+        health_tag = (
+            "🔴 高风险（存在逾期/阻塞）" if (overdue or blocked)
+            else ("🟡 需关注（存在临期事项）" if (due_soon_todos or ms_due_soon or project.risk)
+                  else "🟢 健康推进")
         )
+        lines.append(f"- 健康态势：{health_tag}")
+        lines.append(
+            f"- 里程碑统计：共 {len(milestones)} 个里程碑（已完成 {ms_done} 个、进行中 {len(milestones) - ms_done} 个，"
+            f"其中临期（3日内）{ms_due_soon} 个、逾期/含逾期任务 {ms_overdue} 个）。"
+        )
+        lines.append(
+            f"- 里程碑与待办：待办共 {len(todos)} 项（已完成 {done_count} 项 / 完成率 {rate_pct}% / 未完成 {len(open_todos)} 项）；"
+            f"其中临期（3日内）{len(due_soon_todos)} 项、逾期 {len(overdue)} 项、阻塞 {len(blocked)} 项"
+            + (f"、未排期 {len(unscheduled)} 项。" if unscheduled else "。")
+        )
+        if ms_details:
+            lines.append("- 进行中里程碑进度：")
+            lines.extend(ms_details[:4])
         if overdue:
-            lines.append("- 逾期待办：")
-            for t in overdue[:3]:
+            lines.append("- 逾期待办（优先纠偏）：")
+            for t in overdue[:4]:
                 lines.append(
-                    f"  · {_clip(t.title, 60)}（跟进人：{_display_name(t.assignee)}，逾期 {(today - t.end_date).days} 天）"
+                    f"  · {_clip(t.title, 60)}（跟进人：{_display_name(t.assignee)}，截止 {t.end_date}，逾期 {(today - t.end_date).days} 天）"
                 )
                 _add_citation(
                     citations,
@@ -979,20 +1052,51 @@ def _build_project_overview_answer(user, project, question):
                     subtitle=f"{project.name} · 逾期 {(today - t.end_date).days} 天",
                     route=_todo_route(project.pk, t.milestone_id, t.pk),
                 )
+        if due_soon_todos:
+            lines.append("- 临期待办（3日内到期）：")
+            for t in due_soon_todos[:4]:
+                left = (t.end_date - today).days
+                left_label = "今日到期" if left == 0 else f"{left} 天后到期"
+                lines.append(
+                    f"  · {_clip(t.title, 60)}（跟进人：{_display_name(t.assignee)}，截止 {t.end_date}，{left_label}）"
+                )
+                _add_citation(
+                    citations,
+                    seen,
+                    user,
+                    ctype="todo",
+                    title=t.title,
+                    subtitle=f"{project.name} · {left_label}",
+                    route=_todo_route(project.pk, t.milestone_id, t.pk),
+                )
         if blocked:
-            lines.append("- 阻塞待办：")
+            lines.append("- 阻塞待办（需协助解阻）：")
             for t in blocked[:3]:
                 lines.append(
                     f"  · {_clip(t.title, 60)}（跟进人：{_display_name(t.assignee)}，原因：{_clip(t.block_reason, 50)}）"
                 )
 
-        if not overdue and not blocked and open_todos:
+        if not overdue and not due_soon_todos and not blocked and open_todos:
+            lines.append("- 近期重点待办：")
             for t in sorted(open_todos, key=lambda item: item.end_date is None)[:3]:
                 when = f"截止 {t.end_date}" if t.end_date else "未排期"
-                lines.append(f"  · 待办：{_clip(t.title, 60)}（{_display_name(t.assignee)}，{when}）")
+                lines.append(f"  · {_clip(t.title, 60)}（{_display_name(t.assignee)}，{when}）")
                 _add_citation(citations, seen, user, ctype="todo", title=t.title,
                               subtitle=f"{project.name} · {when}",
                               route=_todo_route(project.pk, t.milestone_id, t.pk))
+
+        action_tips = []
+        if blocked:
+            action_tips.append(f"优先协调解除 {len(blocked)} 项阻塞待办")
+        if overdue:
+            action_tips.append(f"立即跟进 {len(overdue)} 项逾期待办并更新计划交付日")
+        if due_soon_todos:
+            action_tips.append(f"提前核对未来 3 天内到期的 {len(due_soon_todos)} 项临期任务验收条件")
+        if unscheduled:
+            action_tips.append(f"为 {len(unscheduled)} 项未排期待办补充截止时间以利节奏把控")
+        if not action_tips:
+            action_tips.append("项目当前节奏健康，建议持续按里程碑推进并及时记录项目周期总结")
+        lines.append(f"- 行动建议：{'；'.join(action_tips)}。")
 
     # Latest project summary
     latest_summary = (

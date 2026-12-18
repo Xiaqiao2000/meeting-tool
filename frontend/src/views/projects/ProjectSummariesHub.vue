@@ -94,9 +94,9 @@ function archivedProjectLabel(p: ProjectListItem | undefined): string {
 }
 
 const manageableProjects = computed(() =>
-  props.projects
-    .filter((p) => !p.deleted && store.canManageProjectSummary(p))
-    .sort((a, b) => Number(store.isArchivedProject(a)) - Number(store.isArchivedProject(b)))
+  store.sortProjectsByGroup(
+    props.projects.filter((p) => !p.deleted && store.canManageProjectSummary(p))
+  ).sort((a, b) => Number(store.isArchivedProject(a)) - Number(store.isArchivedProject(b)))
 )
 
 function canEditSummaryRow(row: ProjectSummary): boolean {

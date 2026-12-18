@@ -80,7 +80,7 @@ def project_list_query(queryset=None, *, event_filter=None):
     return (
         with_event_summary(queryset.select_related("reporter", "group"), event_filter)
         .prefetch_related(username_prefetch("followers"))
-        .order_by(F("group__order").asc(nulls_last=True), "pk")
+        .order_by(F("group__order").asc(nulls_last=True), F("group_id").asc(nulls_last=True), "pk")
     )
 
 

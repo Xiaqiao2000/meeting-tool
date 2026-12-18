@@ -6,6 +6,9 @@ import { useRoute, useRouter } from 'vue-router'
 import { useInitialEventCollection } from '@/composables/useInitialEventCollection'
 import CollectProjectEvents from './CollectProjectEvents.vue'
 import ProjectEventRecordModals from './ProjectEventRecordModals.vue'
+import IncidentReportWorkspace from './IncidentReportWorkspace.vue'
+import IncidentAiTasksModal from './IncidentAiTasksModal.vue'
+import AiMark from '@/components/AiMark.vue'
 import AiWritingPanel from '@/components/AiWritingPanel.vue'
 import { bringToProjectBoard, canPublishNote, focusDraftField } from '@/utils/personalDrafts'
 import AppModal from '@/components/AppModal.vue'
@@ -88,7 +91,11 @@ let listReqSeq = 0
 let detailReqSeq = 0
 
 // ==================== 2. 列表视图状态 ====================
-type FilterMode = 'all' | 'open_remediation' | 'closed' | 'shared'
+type FilterMode = 'all' | 'report_pending' | 'pending_review' | 'open_remediation' | 'closed' | 'shared'
+type DetailWorkspaceTab = 'report' | 'tasks'
+
+const detailWorkspaceTab = ref<DetailWorkspaceTab>('report')
+const quickAiTasksOpen = ref(false)
 
 const listLoading = ref(true)
 const listError = ref('')
@@ -302,10 +309,12 @@ const dateMatchedListItems = computed(() => {
 const listKpi = computed(() => {
   const all = dateMatchedListItems.value
   const total = all.length
+  const reportPending = all.filter((item) => (item.report_stage || 'draft') !== 'published').length
+  const pendingReview = all.filter((item) => item.report_stage === 'ai_checked').length
   const closed = all.filter((item) => item.total > 0 && item.done === item.total).length
   const openRemediation = total - closed
   const shared = all.filter((item) => (item.project_count || 0) > 1).length
-  return { total, openRemediation, closed, shared }
+  return { total, reportPending, pendingReview, openRemediation, closed, shared }
 })
 
 const filteredListItems = computed(() => {
@@ -315,6 +324,9 @@ const filteredListItems = computed(() => {
 
   return dateMatchedListItems.value.filter((item) => {
     const isClosed = item.total > 0 && item.done === item.total
+    const st = item.report_stage || 'draft'
+    if (filterMode.value === 'report_pending' && st === 'published') return false
+    if (filterMode.value === 'pending_review' && st !== 'ai_checked') return false
     if (filterMode.value === 'open_remediation' && isClosed) return false
     if (filterMode.value === 'closed' && !isClosed) return false
     if (filterMode.value === 'shared' && (item.project_count || 0) <= 1) return false
@@ -720,6 +732,24 @@ function remediationStatusBadge(total: number, done: number, overdue: number) {
   if (done === total) return { label: '整改已闭环', cls: 'tag-success' }
   if (overdue > 0) return { label: `整改中 · 逾期 ${overdue}`, cls: 'tag-error' }
   return { label: `整改中 ${done}/${total}`, cls: 'tag-processing' }
+}
+
+function reportStageBadge(
+  stage: EventRemediationListItem['report_stage'],
+  qualityStatus?: EventRemediationListItem['quality_status']
+) {
+  if (stage === 'published') return { label: '报告已输出', cls: 'tag-success' }
+  if (stage === 'ai_checked') return { label: '待群体评审', cls: 'tag-processing' }
+  if (stage === 'sre_approved') return { label: '待 AI 质检', cls: 'tag-processing' }
+  if (qualityStatus === 'failed') return { label: '质检待完善', cls: 'tag-warning' }
+  return { label: '初稿编辑中', cls: 'tag-default' }
+}
+
+function onReportDetailUpdated(updated: EventRemediationDetail) {
+  detail.value = updated
+  void loadList(true)
+  props.refreshProject?.()
+  store.emitLiveSync('event', { projectId: props.project.id })
 }
 
 function levelTagClass(level: string | null | undefined): string {
@@ -1442,6 +1472,7 @@ watch(
     if (nextId === prevId) return
     ++detailReqSeq
     resetDetailEditors()
+    detailWorkspaceTab.value = 'report'
     detail.value = null
     shortTasksPager.resetPage()
     longTasksPager.resetPage()
@@ -1751,9 +1782,9 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <!-- 事件事实详情（默认展开，支持收起） -->
-          <details open class="rem-facts-details">
-            <summary>事件事实与处置记录</summary>
+          <!-- 原始采集事件事实详情（默认折叠，保持界面简洁；随时可展开核对原文） -->
+          <details class="rem-facts-details">
+            <summary>查看原始拉取 / 登记事实（故障现象与现场应急处置原文）</summary>
             <div class="rem-facts-grid">
               <div class="rem-fact-row">
                 <span class="meta-k">来源方式</span>
@@ -1772,11 +1803,11 @@ onBeforeUnmount(() => {
                 <span class="t-num">{{ formatCompactTime(detail.event.updated_at) || '—' }}</span>
               </div>
               <div class="rem-fact-row full">
-                <span class="meta-k">故障现象描述</span>
+                <span class="meta-k">故障现象描述（→ 一、场景描述）</span>
                 <span class="rem-pre">{{ detail.event.description || '—' }}</span>
               </div>
               <div class="rem-fact-row full">
-                <span class="meta-k">现场应急处置过程</span>
+                <span class="meta-k">现场应急处置过程（→ 三、处置方式）</span>
                 <span class="rem-pre">{{ detail.event.handle_process || '—' }}</span>
               </div>
               <div v-if="safeExternalUrl(detail.event.detail_url)" class="rem-fact-row full">
@@ -1791,61 +1822,120 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </details>
-
-          <!-- 统一 AI 辅助入口：支持「事件复盘」与「整改方案」切换 -->
-          <div v-if="selectedEventId && selectedEventId > 0" class="mt-3 rem-ai-unified">
-            <div class="rem-ai-mode-bar" role="tablist" aria-label="事件 AI 辅助模式">
-              <button
-                type="button"
-                role="tab"
-                class="pill-btn"
-                :class="{ active: eventAiMode === 'event' }"
-                :aria-selected="eventAiMode === 'event'"
-                @click="eventAiMode = 'event'"
-              >
-                事件复盘
-              </button>
-              <button
-                type="button"
-                role="tab"
-                class="pill-btn"
-                :class="{ active: eventAiMode === 'remediation' }"
-                :aria-selected="eventAiMode === 'remediation'"
-                @click="eventAiMode = 'remediation'"
-              >
-                整改方案
-              </button>
-            </div>
-            <AiWritingPanel
-              v-if="eventAiMode === 'event'"
-              key="ai-event"
-              scene="event"
-              :project-id="project.id"
-              :event-id="selectedEventId"
-              compact
-              :default-open="false"
-              title="AI 梳理事件复盘"
-              generate-label="AI 生成复盘"
-              regenerate-label="重新生成"
-              :apply-label="canWriteProjectNote ? '转为项目经验' : ''"
-              @apply="onSaveEventAsNote"
-            />
-            <AiWritingPanel
-              v-else
-              key="ai-remediation"
-              scene="remediation"
-              :project-id="project.id"
-              :event-id="selectedEventId"
-              compact
-              :default-open="false"
-              title="AI 拟定整改方案"
-              generate-label="AI 生成方案"
-              regenerate-label="重新生成"
-              :apply-label="detail.can_manage ? '填入整改方案编辑框' : ''"
-              @apply="onApplyRemediationDraft"
-            />
-          </div>
         </section>
+
+        <!-- 详情工作区主导航：事件报告与评审 / 改进待办与 Jira 跟进 -->
+        <div class="rem-workspace-tabs" role="tablist" aria-label="事件维护工作区切换">
+          <button
+            type="button"
+            role="tab"
+            class="rem-ws-tab"
+            :class="{ active: detailWorkspaceTab === 'report' }"
+            :aria-selected="detailWorkspaceTab === 'report'"
+            @click="detailWorkspaceTab = 'report'"
+          >
+            <span class="rem-ws-num">1</span>
+            <span>事件报告与评审</span>
+            <span
+              class="tag"
+              :class="reportStageBadge(detail.report_stage, detail.quality_review?.status).cls"
+            >
+              {{ reportStageBadge(detail.report_stage, detail.quality_review?.status).label }}
+            </span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="rem-ws-tab"
+            :class="{ active: detailWorkspaceTab === 'tasks' }"
+            :aria-selected="detailWorkspaceTab === 'tasks'"
+            @click="detailWorkspaceTab = 'tasks'"
+          >
+            <span class="rem-ws-num">2</span>
+            <span>整改待办与 Jira 跟进</span>
+            <span class="tag t-num" :class="detailOverallSummary.cls">
+              {{ detailOverallSummary.done }}/{{ detailOverallSummary.total }}
+            </span>
+          </button>
+          <div class="rem-ws-right">
+            <button
+              v-if="detailWorkspaceTab === 'tasks' && detail.can_manage"
+              type="button"
+              class="btn btn-sm btn-primary"
+              @click="quickAiTasksOpen = true"
+            >
+              <AiMark style="width: 14px; height: 14px" />
+              AI 拆解改进计划 → 待办 & Jira
+            </button>
+          </div>
+        </div>
+
+        <!-- 工作区一：7 步事件报告 + 5 项质量评价 + SRE 群体评审 -->
+        <IncidentReportWorkspace
+          v-if="detailWorkspaceTab === 'report'"
+          :project-id="project.id"
+          :detail="detail"
+          :total-tasks="detailOverallSummary.total"
+          :done-tasks="detailOverallSummary.done"
+          @updated="onReportDetailUpdated"
+          @go-tasks="detailWorkspaceTab = 'tasks'"
+        />
+
+        <!-- 工作区二：短期 / 长期整改待办与 Jira 跟进 -->
+        <template v-else>
+        <!-- 统一 AI 辅助入口（保留用于沉淀项目经验与方案参考） -->
+        <div v-if="selectedEventId && selectedEventId > 0" class="rem-ai-unified">
+          <div class="rem-ai-mode-bar" role="tablist" aria-label="事件 AI 辅助模式">
+            <button
+              type="button"
+              role="tab"
+              class="pill-btn"
+              :class="{ active: eventAiMode === 'event' }"
+              :aria-selected="eventAiMode === 'event'"
+              @click="eventAiMode = 'event'"
+            >
+              转沉淀项目经验
+            </button>
+            <button
+              type="button"
+              role="tab"
+              class="pill-btn"
+              :class="{ active: eventAiMode === 'remediation' }"
+              :aria-selected="eventAiMode === 'remediation'"
+              @click="eventAiMode = 'remediation'"
+            >
+              AI 拟定整改方案
+            </button>
+          </div>
+          <AiWritingPanel
+            v-if="eventAiMode === 'event'"
+            key="ai-event"
+            scene="event"
+            :project-id="project.id"
+            :event-id="selectedEventId"
+            compact
+            :default-open="false"
+            title="AI 梳理事件复盘"
+            generate-label="AI 生成复盘"
+            regenerate-label="重新生成"
+            :apply-label="canWriteProjectNote ? '转为项目经验' : ''"
+            @apply="onSaveEventAsNote"
+          />
+          <AiWritingPanel
+            v-else
+            key="ai-remediation"
+            scene="remediation"
+            :project-id="project.id"
+            :event-id="selectedEventId"
+            compact
+            :default-open="false"
+            title="AI 拟定整改方案"
+            generate-label="AI 生成方案"
+            regenerate-label="重新生成"
+            :apply-label="detail.can_manage ? '填入整改方案编辑框' : ''"
+            @apply="onApplyRemediationDraft"
+          />
+        </div>
 
         <!-- 整改待办日期筛选（详情视图，独立于故障发生时间） -->
         <UnifiedDateFilterBar
@@ -1878,7 +1968,7 @@ onBeforeUnmount(() => {
           v-for="planSec in [
             {
               type: 'short' as EventRemediationPlanType,
-              title: '短期解决方案（应急止血与临时缓解）',
+              title: '短期解决方案',
               summaryText: detail.short_plan,
               stat: shortSummary,
               tasks: shortTasks,
@@ -1886,7 +1976,7 @@ onBeforeUnmount(() => {
             },
             {
               type: 'long' as EventRemediationPlanType,
-              title: '长期解决方案（根因治理与防复发）',
+              title: '长期解决方案',
               summaryText: detail.long_plan,
               stat: longSummary,
               tasks: longTasks,
@@ -1969,8 +2059,8 @@ onBeforeUnmount(() => {
                 rows="3"
                 :placeholder="
                   planSec.type === 'short'
-                    ? '填写短期应急止血与临时缓解方案'
-                    : '填写长期根因治理与防复发方案'
+                    ? '格式示例：1、事项：补充一键恢复脚本｜跟进人：张三｜开始时间：2026-12-18｜结束时间：2026-12-25'
+                    : '格式示例：1、事项：建设链路自动校验能力｜跟进人：李四｜开始时间：2026-12-18｜结束时间：2027-01-15'
                 "
               />
               <div class="rem-plan-editor-ops">
@@ -2160,12 +2250,63 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </section>
+        </template>
       </div>
     </template>
 
     <!-- ==================== 视图一：事件列表 ==================== -->
     <template v-else>
       <p v-if="initialMessage" role="status" class="t-sm t-2">{{ initialMessage }}</p>
+
+      <!-- 简洁 KPI 总览卡片条（点击快速筛选） -->
+      <div class="rem-kpi-grid" role="group" aria-label="事件状态概览">
+        <button
+          type="button"
+          class="rem-kpi-card"
+          :class="{ active: filterMode === 'all' }"
+          @click="filterMode = 'all'"
+        >
+          <span class="rem-kpi-lbl">全部事件</span>
+          <strong class="rem-kpi-val t-num">{{ listKpi.total }}</strong>
+        </button>
+        <button
+          type="button"
+          class="rem-kpi-card is-warn"
+          :class="{ active: filterMode === 'report_pending' }"
+          @click="filterMode = 'report_pending'"
+        >
+          <span class="rem-kpi-lbl">报告待输出</span>
+          <strong class="rem-kpi-val t-num">{{ listKpi.reportPending }}</strong>
+        </button>
+        <button
+          type="button"
+          class="rem-kpi-card is-info"
+          :class="{ active: filterMode === 'pending_review' }"
+          @click="filterMode = 'pending_review'"
+        >
+          <span class="rem-kpi-lbl">待 SRE 群体评审</span>
+          <strong class="rem-kpi-val t-num">{{ listKpi.pendingReview }}</strong>
+        </button>
+        <button
+          type="button"
+          class="rem-kpi-card is-info"
+          :class="{ active: filterMode === 'open_remediation' }"
+          @click="filterMode = 'open_remediation'"
+        >
+          <span class="rem-kpi-lbl">整改跟进中</span>
+          <strong class="rem-kpi-val t-num">{{ listKpi.openRemediation }}</strong>
+        </button>
+        <button
+          type="button"
+          class="rem-kpi-card is-ok"
+          :class="{ active: filterMode === 'closed' }"
+          @click="filterMode = 'closed'"
+        >
+          <span class="rem-kpi-lbl">整改已闭环</span>
+          <strong class="rem-kpi-val t-num">{{ listKpi.closed }}</strong>
+        </button>
+      </div>
+
       <section class="panel rem-list-panel">
         <!-- 紧凑筛选与操作栏 -->
         <div class="rem-filter-bar">
@@ -2178,6 +2319,22 @@ onBeforeUnmount(() => {
                 @click="filterMode = 'all'"
               >
                 全部 ({{ listKpi.total }})
+              </button>
+              <button
+                type="button"
+                class="rem-seg-btn"
+                :class="{ active: filterMode === 'report_pending' }"
+                @click="filterMode = 'report_pending'"
+              >
+                待出报告 ({{ listKpi.reportPending }})
+              </button>
+              <button
+                type="button"
+                class="rem-seg-btn"
+                :class="{ active: filterMode === 'pending_review' }"
+                @click="filterMode = 'pending_review'"
+              >
+                待评审 ({{ listKpi.pendingReview }})
               </button>
               <button
                 type="button"
@@ -2372,10 +2529,11 @@ onBeforeUnmount(() => {
                 <tr>
                   <th class="col-time">发生时间</th>
                   <th class="col-lv">级别 / 来源</th>
-                  <th class="col-key">Jira Key & 共享范围</th>
+                  <th class="col-key">事件编号</th>
                   <th data-full class="col-ev">事件信息</th>
+                  <th class="col-report">报告阶段</th>
                   <th class="col-prog">整改进度</th>
-                  <th class="col-owner">负责人 / 记录人</th>
+                  <th class="col-owner">负责人</th>
                   <th data-full class="col-act">操作</th>
                 </tr>
               </thead>
@@ -2439,6 +2597,18 @@ onBeforeUnmount(() => {
                       <span v-if="item.description" class="t-xs t-2 rem-ev-desc-preview">
                         {{ item.description }}
                       </span>
+                    </div>
+                  </td>
+
+                  <td class="cell-nowrap">
+                    <div class="rem-report-col">
+                      <span
+                        class="tag"
+                        :class="reportStageBadge(item.report_stage, item.quality_status).cls"
+                      >
+                        {{ reportStageBadge(item.report_stage, item.quality_status).label }}
+                      </span>
+                      <span v-if="item.quality_passed" class="t-xs t-success">AI 质检通过</span>
                     </div>
                   </td>
 
@@ -2507,7 +2677,7 @@ onBeforeUnmount(() => {
                 </tr>
 
                 <tr v-if="filteredListItems.length === 0">
-                  <td colspan="7" class="t-3 text-center" style="padding: 28px">
+                  <td colspan="8" class="t-3 text-center" style="padding: 28px">
                     <template v-if="listItems.length === 0">
                       暂无事件
                     </template>
@@ -2576,8 +2746,8 @@ onBeforeUnmount(() => {
       <div class="form-item">
         <label class="form-label" for="rem-task-plan">归属解决方案</label>
         <select id="rem-task-plan" v-model="taskModal.plan" class="select">
-          <option value="short">短期解决方案（应急止血 / 临时缓解）</option>
-          <option value="long">长期解决方案（根因治理 / 防复发）</option>
+          <option value="short">短期解决方案</option>
+          <option value="long">长期解决方案</option>
         </select>
       </div>
 
@@ -2732,6 +2902,19 @@ onBeforeUnmount(() => {
       @saved="handleRecordSaved"
       @deleted="handleRecordDeleted"
     />
+    <IncidentAiTasksModal
+      v-if="detail"
+      :open="quickAiTasksOpen"
+      :project-id="project.id"
+      :event-id="detail.event.id"
+      :short-plan="detail.short_plan || detail.report_data?.short_plan || ''"
+      :long-plan="detail.long_plan || detail.report_data?.long_plan || ''"
+      :short-plan-items="detail.report_data?.short_plan_items"
+      :long-plan-items="detail.report_data?.long_plan_items"
+      :default-assignee="detail.owner"
+      @close="quickAiTasksOpen = false"
+      @created="onReportDetailUpdated"
+    />
   </div>
 </template>
 
@@ -2741,6 +2924,134 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: var(--sp-4);
   min-width: 0;
+}
+
+.rem-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.rem-kpi-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 12px 16px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
+}
+
+.rem-kpi-card:hover {
+  border-color: var(--primary-border);
+  box-shadow: var(--shadow-1);
+  transform: translateY(-1px);
+}
+
+.rem-kpi-card.active {
+  border-color: var(--primary);
+  background: var(--primary-bg);
+  box-shadow: 0 2px 10px rgba(22, 119, 255, 0.09);
+}
+
+.rem-kpi-lbl {
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+.rem-kpi-val {
+  font-size: var(--fs-h2);
+  font-weight: 700;
+  color: var(--text-1);
+  line-height: 1.2;
+}
+
+.rem-kpi-card.is-warn .rem-kpi-val { color: var(--warning-text); }
+.rem-kpi-card.is-info .rem-kpi-val { color: var(--primary-active); }
+.rem-kpi-card.is-ok .rem-kpi-val { color: var(--success-text); }
+
+.rem-report-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+
+.t-success {
+  color: var(--success-text);
+}
+
+.rem-workspace-tabs {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 6px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+}
+
+.rem-ws-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-radius: var(--radius);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-body);
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.rem-ws-tab:hover {
+  background: var(--bg-page);
+  color: var(--text-1);
+}
+
+.rem-ws-tab.active {
+  background: var(--primary-bg);
+  border-color: var(--primary-border);
+  color: var(--primary-active);
+  font-weight: 600;
+}
+
+.rem-ws-num {
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--border-2);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rem-ws-tab.active .rem-ws-num {
+  background: var(--primary);
+  color: #fff;
+}
+
+.rem-ws-right {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+@media (max-width: 960px) {
+  .rem-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .rem-list-panel {

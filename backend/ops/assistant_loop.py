@@ -938,6 +938,11 @@ def iter_assistant_turn(request, data):
                 messages[0]["content"] += "\n逐个项目说明风险。里程碑延期是已发生的事实，单项完成不能推断项目无风险。"
             if "agenda" in scenes:
                 messages[0]["content"] += "\n每个【议题】对应一个项目，汇报和阶段都是该议题的材料。不要自行统计议题数。"
+            if "project" in scenes:
+                messages[0]["content"] += (
+                    "\n请按行业项目管理最佳实践结构化总结该项目：1）整体健康态势与核心指标（准确给出里程碑总数及进展、待办总数、已完成与完成率、未完成、3日内临期数、逾期数、阻塞数）；"
+                    "2）临期、逾期与阻塞风险明细；3）近期关键进展与优先级明确的下一步行动建议。严禁篡改材料中的统计数字。"
+                )
 
     def evidence_changed():
         return any(fp != assistant_agent._entity_fingerprint(request.user, snapshot)

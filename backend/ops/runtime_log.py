@@ -1,6 +1,10 @@
 """One append-only JSON-lines file per service and Shanghai calendar day."""
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
 import json
 import os
 import re
@@ -57,15 +61,28 @@ def event(service, name, level="INFO", **fields):
             path = LOG_DIR / f"{service}-{now.date()}.log"
             # Each event opens its dated file. Pre-fork workers never share a
             # rotating descriptor, and simultaneous writers append whole lines.
-            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+            fd = os.open(path, flags, 0o600)
+            locked = False
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                else:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    locked = True
                 start = os.lseek(fd, 0, os.SEEK_END)
                 if os.write(fd, line) != len(line):
                     # Leave the previous complete JSON records readable on a full disk.
                     os.ftruncate(fd, start)
                     raise OSError("Incomplete runtime log write")
             finally:
+                if locked:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
                 os.close(fd)
             if _last_cleanup.get(service) != now.date():
                 prune(service, now.date())

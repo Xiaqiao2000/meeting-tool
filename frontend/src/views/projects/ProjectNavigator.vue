@@ -63,7 +63,7 @@ const groupResults = computed<Result[]>(() => {
     eventGroup: g.kind === 'events'
   }))
 })
-const projectResults = computed<Result[]>(() => props.projects
+const projectResults = computed<Result[]>(() => store.sortProjectsByGroup(props.projects)
   .filter(p => p.name.toLowerCase().includes(keyword.value))
   .map(p => ({
     id: p.id,

@@ -224,6 +224,15 @@ watch(
   { immediate: true }
 )
 
+watch(
+  () => store.assistantRequest.seq,
+  (seq) => {
+    if (seq > 0 && !presenting.value) {
+      assistantOpen.value = true
+    }
+  }
+)
+
 function warmLink(path: string) {
   if (store.isPending.value || route.path === path) return
   void loadRouteLocation(router.resolve(path)).catch(() => {})

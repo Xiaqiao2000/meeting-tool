@@ -284,7 +284,11 @@ const pageBrief = computed<{
     return { scene: 'workbench', label: '今日简报', question: '生成今日简报，梳理今天的重点待办和项目风险' }
   }
   if (route.name === 'project-detail' && Number.isSafeInteger(currentProjectId.value)) {
-    return { scene: 'project', label: '项目进展', question: '总结这个项目的进展、风险和下一步安排' }
+    return {
+      scene: 'project',
+      label: '一键项目总结',
+      question: '一键总结该项目：统计里程碑总数与进展、待办总数与完成率、临期与逾期及阻塞数，并给出下一步行动建议'
+    }
   }
   if (route.name === 'projects' && route.query.tab === 'analytics') {
     return { scene: 'analytics', label: '风险分析', question: '分析在办项目的主要风险和需要关注的事项' }
@@ -1321,6 +1325,32 @@ watch(
     if (newId) {
       loadThreadFromSession()
     }
+  }
+)
+
+watch(
+  () => store.assistantRequest.seq,
+  async (seq) => {
+    if (seq <= 0) return
+    const pid = store.assistantRequest.projectId
+    const pname = store.assistantRequest.projectName
+    const q = store.assistantRequest.question
+    if (!pid || !q) return
+    if (!config.value || loading.value) {
+      await load(true)
+    }
+    if (sending.value) {
+      stopGeneration()
+    }
+    void sendQuestion(q, {
+      overrideContext: {
+        route: `/projects/${pid}`,
+        project_id: pid,
+        project_name: pname,
+        brief_scene: 'project'
+      },
+      overrideHistory: []
+    })
   }
 )
 

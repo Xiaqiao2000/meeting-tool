@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useId, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppModal from '@/components/AppModal.vue'
+import AiMark from '@/components/AiMark.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import ProgressBar from '@/components/ProgressBar.vue'
 import UnifiedDateFilterBar from '@/components/UnifiedDateFilterBar.vue'
@@ -538,15 +539,27 @@ const filteredProjects = computed(() => {
     return true
   })
 
-  // Sort: overdue desc -> open desc -> id asc
-  return list.slice().sort((a, b) => {
-    const sa = a.stats
-    const sb = b.stats
-    if (sb.overdue !== sa.overdue) return sb.overdue - sa.overdue
-    if (sb.open !== sa.open) return sb.open - sa.open
-    return a.id - b.id
-  })
+  // 自动按项目分组排序（分组顺序 asc -> 组内逾期 desc -> 未完 desc -> id asc）
+  return store.sortProjectsByGroup(list)
 })
+
+const groupCountMap = computed(() => {
+  const map = new Map<number | null, number>()
+  for (const p of filteredProjects.value) {
+    const key = p.group_id ?? null
+    map.set(key, (map.get(key) ?? 0) + 1)
+  }
+  return map
+})
+
+function showGroupDivider(idx: number): boolean {
+  if (activeGroupId.value !== null) return false
+  const rows = pagedProjects.value
+  const cur = rows[idx]
+  if (!cur) return false
+  if (idx === 0) return true
+  return (rows[idx - 1]?.group_id ?? null) !== (cur.group_id ?? null)
+}
 
 const projectPagination = useClientPagination(filteredProjects, 20)
 const summaryHeading = computed(() =>
@@ -1295,12 +1308,22 @@ onBeforeUnmount(() => {
             </tr>
           </thead>
           <tbody>
-            <tr
-              v-for="p in pagedProjects"
-              :key="p.id"
-              class="project-row"
-              @click="goDetail(p.id)"
-            >
+            <template v-for="(p, idx) in pagedProjects" :key="p.id">
+              <tr v-if="showGroupDivider(idx)" class="group-divider-row">
+                <td colspan="7">
+                  <div class="group-divider-inner">
+                    <span class="group-divider-name">{{ store.groupName(p.group_id) }}</span>
+                    <span v-if="isEventsProject(p)" class="tag tag-processing">内置事件组</span>
+                    <span class="group-divider-count t-num">
+                      共 {{ groupCountMap.get(p.group_id ?? null) ?? 0 }} 个项目
+                    </span>
+                  </div>
+                </td>
+              </tr>
+              <tr
+                class="project-row"
+                @click="goDetail(p.id)"
+              >
               <td class="col-name">
                 <div class="pname-row">
                   <span class="pname">{{ p.name }}</span>
@@ -1479,6 +1502,15 @@ onBeforeUnmount(() => {
 
               <td class="col-op" @click.stop>
                 <div class="op-actions">
+                  <button
+                    type="button"
+                    class="link-ai-summary"
+                    title="调用工具助手一键总结该项目"
+                    @click.stop="store.requestProjectSummary(p)"
+                  >
+                    <AiMark style="width: 12px; height: 12px" />
+                    <span>一键总结</span>
+                  </button>
                   <span
                     class="link"
                     :title="isEventsProject(p) ? '查看事件列表' : '查看项目详情'"
@@ -1518,6 +1550,7 @@ onBeforeUnmount(() => {
                 </div>
               </td>
             </tr>
+            </template>
           </tbody>
         </table>
       </div>
@@ -2335,5 +2368,48 @@ onBeforeUnmount(() => {
   color: var(--text-2);
   line-height: 1.5;
   overflow-wrap: anywhere;
+}
+.group-divider-row td {
+  background: var(--bg-page);
+  padding: 7px 14px;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border-2);
+}
+.group-divider-row:first-child td {
+  border-top: none;
+}
+.group-divider-inner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.group-divider-name {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-1);
+}
+.group-divider-count {
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+.link-ai-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--primary-border);
+  background: var(--primary-bg);
+  color: var(--primary-active);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+.link-ai-summary:hover {
+  background: var(--bg-card);
+  border-color: var(--primary);
+  color: var(--primary);
 }
 </style>

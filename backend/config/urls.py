@@ -3,7 +3,7 @@ from ops import (
     analytics, assistant, assistant_rules, assistant_settings, audit_retention, conclusion_links, jira_statuses, knowledge, notes,
     personal_drafts, project_export, quarterly, summary_push, system_status, work_items, workbench, writing, writing_reports,
 )
-from ops import accounts, events, incident_collector, jira, meetings, people_import_views, projects, remediation, remediation_jira, summaries, system_catalog, todo_excel
+from ops import accounts, events, incident_collector, incident_report, jira, meetings, people_import_views, projects, remediation, remediation_jira, summaries, system_catalog, todo_excel
 
 urlpatterns = [
     path("api/writing/my-drafts", personal_drafts.drafts),
@@ -53,6 +53,14 @@ urlpatterns = [
     path("api/projects/<int:project_id>/events/<int:pk>", events.events),
     path("api/projects/<int:project_id>/remediations", remediation.remediation_list),
     path("api/projects/<int:project_id>/events/<int:pk>/remediation", remediation.detail),
+    path("api/projects/<int:project_id>/events/<int:pk>/report", incident_report.save_report),
+    path("api/projects/<int:project_id>/events/<int:pk>/report/ai-draft", incident_report.ai_draft),
+    path("api/projects/<int:project_id>/events/<int:pk>/report/sre-approve", incident_report.sre_approve),
+    path("api/projects/<int:project_id>/events/<int:pk>/report/ai-review", incident_report.ai_review),
+    path("api/projects/<int:project_id>/events/<int:pk>/report/group-review", incident_report.group_review),
+    path("api/projects/<int:project_id>/events/<int:pk>/report/ai-tasks", incident_report.ai_tasks),
+    path("api/projects/<int:project_id>/events/<int:pk>/report/batch-tasks", incident_report.batch_tasks),
+    path("api/projects/<int:project_id>/events/<int:pk>/report/export", incident_report.export_report),
     path("api/projects/<int:project_id>/events/<int:pk>/remediation/tasks", remediation.tasks),
     path("api/projects/<int:project_id>/events/<int:pk>/remediation/tasks/<int:task_id>", remediation.tasks),
     path("api/projects/<int:project_id>/events/<int:pk>/remediation/tasks/<int:task_id>/jira", remediation_jira.submit),

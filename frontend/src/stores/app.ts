@@ -46,6 +46,13 @@ export interface ActiveEntityContext {
   meeting: { id: number; title: string } | null
 }
 
+export interface AssistantProjectSummaryRequest {
+  seq: number
+  projectId: number
+  projectName: string
+  question: string
+}
+
 const state = reactive({
   initialized: false,
   authMode: 'local' as AuthMode,
@@ -61,6 +68,50 @@ export const activeEntityContext = reactive<ActiveEntityContext>({
   project: null,
   meeting: null
 })
+
+export const assistantRequest = reactive<AssistantProjectSummaryRequest>({
+  seq: 0,
+  projectId: 0,
+  projectName: '',
+  question: ''
+})
+
+export function requestProjectSummary(project: Pick<Project, 'id' | 'name'>) {
+  if (!project?.id) return
+  assistantRequest.projectId = project.id
+  assistantRequest.projectName = project.name || `项目 #${project.id}`
+  assistantRequest.question = `一键总结项目「${assistantRequest.projectName}」：输出里程碑总数与进展、待办总数与完成率、临期与逾期及阻塞统计，并给出下一步行动建议`
+  assistantRequest.seq += 1
+}
+
+export function sortProjectsByGroup<T extends Pick<Project, 'id' | 'group_id'> & { stats?: { overdue?: number; open?: number } }>(
+  items: T[]
+): T[] {
+  const rankMap = new Map<number, { order: number; id: number }>()
+  state.groups.forEach((g, idx) => {
+    rankMap.set(g.id, { order: typeof g.order === 'number' ? g.order : idx, id: g.id })
+  })
+  return items.slice().sort((a, b) => {
+    const hasA = a.group_id !== null && a.group_id !== undefined
+    const hasB = b.group_id !== null && b.group_id !== undefined
+    if (hasA !== hasB) return hasA ? -1 : 1
+    if (hasA && hasB && a.group_id !== b.group_id) {
+      const ra = rankMap.get(a.group_id as number)
+      const rb = rankMap.get(b.group_id as number)
+      const oa = ra ? ra.order : Number.MAX_SAFE_INTEGER
+      const ob = rb ? rb.order : Number.MAX_SAFE_INTEGER
+      if (oa !== ob) return oa - ob
+      return (a.group_id as number) - (b.group_id as number)
+    }
+    const oa = a.stats?.overdue ?? 0
+    const ob = b.stats?.overdue ?? 0
+    if (ob !== oa) return ob - oa
+    const openA = a.stats?.open ?? 0
+    const openB = b.stats?.open ?? 0
+    if (openB !== openA) return openB - openA
+    return a.id - b.id
+  })
+}
 
 export function setActiveEntityContext(ctx: {
   project?: { id: number; name: string } | null
@@ -775,6 +826,9 @@ export function useAppStore() {
     toast,
     notifyError,
     emitLiveSync,
-    onLiveSync
+    onLiveSync,
+    assistantRequest,
+    requestProjectSummary,
+    sortProjectsByGroup
   }
 }

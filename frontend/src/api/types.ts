@@ -211,6 +211,114 @@ export interface ProjectEvent {
 
 export type EventRemediationPlanType = 'short' | 'long'
 
+export type IncidentReportStage = 'draft' | 'sre_approved' | 'ai_checked' | 'published'
+
+export interface IncidentTimelineEntry {
+  time: string
+  actor: string
+  action: string
+}
+
+export interface IncidentPlanItem {
+  title: string
+  assignee: string
+  assignee_name?: string
+  start_date: string
+  end_date: string
+  priority: TodoPriority
+}
+
+export interface IncidentReportData {
+  scenario: string
+  conclusion: string
+  handling: string
+  short_plan: string
+  long_plan: string
+  short_plan_items?: IncidentPlanItem[]
+  long_plan_items?: IncidentPlanItem[]
+  impact_scope: string
+  timeline: IncidentTimelineEntry[]
+  analysis_path: string
+  generated_by?: 'ai' | 'template' | 'manual'
+  generated_at?: string | null
+  model_label?: string
+  notice?: string
+  sre_reviewed_by?: string
+  sre_reviewed_by_name?: string
+  sre_reviewed_at?: string | null
+  sre_review_note?: string
+}
+
+export interface IncidentQualityItem {
+  key: string
+  index: number
+  label: string
+  answer: boolean
+  passed: boolean
+  reason: string
+  suggestion?: string
+}
+
+export interface IncidentQualityReview {
+  status?: 'pending' | 'passed' | 'failed'
+  passed?: boolean
+  score?: number
+  max_score?: number
+  checked_at?: string | null
+  checked_by?: 'ai' | 'rule_engine'
+  model_label?: string
+  summary?: string
+  extra_issues?: string[]
+  items?: IncidentQualityItem[]
+}
+
+export interface IncidentGroupReviewEntry {
+  decision: 'approve' | 'reject'
+  reviewer: string
+  reviewer_name: string
+  reviewed_at: string
+  participants: string[]
+  comment: string
+}
+
+export interface IncidentGroupReview {
+  status?: 'pending' | 'approved' | 'rejected'
+  decision?: 'approve' | 'reject'
+  reviewer?: string
+  reviewer_name?: string
+  reviewed_at?: string | null
+  participants?: string[]
+  comment?: string
+  history?: IncidentGroupReviewEntry[]
+}
+
+export interface IncidentAiTaskDraft {
+  plan: EventRemediationPlanType
+  title: string
+  assignee: string
+  priority: TodoPriority
+  start_date?: string | null
+  due_date: string | null
+  create_jira: boolean
+  rationale?: string
+}
+
+export interface IncidentAiTasksResponse {
+  tasks: IncidentAiTaskDraft[]
+  generated_by: 'ai' | 'template'
+  model_label?: string
+  notice?: string
+}
+
+export interface IncidentBatchTasksResponse {
+  created: number
+  jira_queued: number
+  jira_skipped: Array<{ task_id: number; title: string; reason: string }>
+  jira_gateway: boolean
+  jira_create_configured: boolean
+  detail: EventRemediationDetail
+}
+
 export interface EventRemediationListItem extends ProjectEvent {
   owner: string
   owner_name: string
@@ -222,6 +330,10 @@ export interface EventRemediationListItem extends ProjectEvent {
   short_done?: number
   long_total?: number
   long_done?: number
+  report_stage?: IncidentReportStage
+  quality_status?: 'pending' | 'passed' | 'failed'
+  quality_passed?: boolean
+  report_published_at?: string | null
 }
 
 export interface EventRemediationProjectRef {
@@ -255,6 +367,12 @@ export interface EventRemediationDetail {
   short_plan: string
   long_plan: string
   can_manage: boolean
+  can_group_review?: boolean
+  report_stage?: IncidentReportStage
+  report_data?: IncidentReportData
+  quality_review?: IncidentQualityReview
+  sre_group_review?: IncidentGroupReview
+  report_published_at?: string | null
   projects: EventRemediationProjectRef[]
   tasks: EventRemediationTask[]
 }

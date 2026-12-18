@@ -132,8 +132,15 @@ def changed(case):
 
 def task_counts(cases):
     return {row["remediation_id"]: row for row in RemediationTask.objects.filter(remediation_id__in=cases)
-            .values("remediation_id").annotate(total=Count("pk"), completed=Count("pk", filter=Q(done=True)),
-            overdue=Count("pk", filter=Q(done=False, due_date__lt=timezone.localdate())))}
+            .values("remediation_id").annotate(
+                total=Count("pk"),
+                completed=Count("pk", filter=Q(done=True)),
+                overdue=Count("pk", filter=Q(done=False, due_date__lt=timezone.localdate())),
+                short_total=Count("pk", filter=Q(plan="short")),
+                short_done=Count("pk", filter=Q(plan="short", done=True)),
+                long_total=Count("pk", filter=Q(plan="long")),
+                long_done=Count("pk", filter=Q(plan="long", done=True)),
+            )}
 
 
 @endpoint("GET")
@@ -148,14 +155,26 @@ def remediation_list(request, data, project_id):
         case = case_of(event)
         username, name = identity(owner_of(event, case))
         stats = counts.get(case.pk if case else None, {})
-        result.append({**event_json(event), "owner": username, "owner_name": name,
-                       "recovered": is_recovered(event, case), "recovered_at": stamp(case.recovered_at) if case else None,
-                       "total": stats.get("total", 0), "done": stats.get("completed", 0),
-                       "overdue": stats.get("overdue", 0), "project_count": links.get(event.incident_id, 1)})
+        qr = case.quality_review if (case and isinstance(case.quality_review, dict)) else {}
+        result.append({
+            **event_json(event), "owner": username, "owner_name": name,
+            "recovered": is_recovered(event, case), "recovered_at": stamp(case.recovered_at) if case else None,
+            "total": stats.get("total", 0), "done": stats.get("completed", 0),
+            "overdue": stats.get("overdue", 0),
+            "short_total": stats.get("short_total", 0), "short_done": stats.get("short_done", 0),
+            "long_total": stats.get("long_total", 0), "long_done": stats.get("long_done", 0),
+            "project_count": links.get(event.incident_id, 1),
+            "report_stage": (case.report_stage if case and case.report_stage else "draft"),
+            "quality_status": qr.get("status", "pending"),
+            "quality_passed": bool(qr.get("passed", False)),
+            "report_published_at": stamp(case.report_published_at) if (case and case.report_published_at) else None,
+        })
     return result
 
 
 def detail_json(user, event, case):
+    from .incident_report import can_group_review_user, normalized_report
+
     manage = can_manage(user, event, case)
     links = events_query().filter(incident_id=event.incident_id) if event.incident_id else events_query().filter(pk=event.pk)
     projects = [{"id": pid, "name": name, "event_id": eid} for pid, name, eid in
@@ -164,9 +183,20 @@ def detail_json(user, event, case):
 
     rows = list(case.tasks.select_related("assignee", "jira").order_by("pk")) if case else []
     created, completed = remediation_times([task.pk for task in rows])
-    return {**state(event, case), "event": event_json(event), "projects": projects, "can_manage": manage,
-            "tasks": [{**task_view(user, t, manage), "created_at": created.get(t.pk),
-                       "completed_at": completed.get(t.pk)} for t in rows]}
+    return {
+        **state(event, case),
+        "event": event_json(event),
+        "projects": projects,
+        "can_manage": manage,
+        "can_group_review": can_group_review_user(user, event, case),
+        "report_stage": (case.report_stage if case and case.report_stage else "draft"),
+        "report_data": normalized_report(event, case),
+        "quality_review": (case.quality_review if (case and isinstance(case.quality_review, dict)) else {}),
+        "sre_group_review": (case.sre_group_review if (case and isinstance(case.sre_group_review, dict)) else {}),
+        "report_published_at": stamp(case.report_published_at) if (case and case.report_published_at) else None,
+        "tasks": [{**task_view(user, t, manage), "created_at": created.get(t.pk),
+                   "completed_at": completed.get(t.pk)} for t in rows],
+    }
 
 
 @endpoint("GET PATCH")
@@ -190,6 +220,34 @@ def detail(request, data, project_id, pk):
                 case.recovered_at = timezone.now() if recovered else None
         for key in ("short_plan", "long_plan"):
             setattr(case, key, text_field(data, key, getattr(case, key), 4000))
+        if isinstance(case.report_data, dict) and case.report_data:
+            from datetime import timedelta
+            from .incident_report import _default_owner_pair, parse_plan_text_to_items
+
+            updated_report = dict(case.report_data)
+            today = timezone.localdate()
+            def_user, def_name = _default_owner_pair(event, case)
+            if "short_plan" in data:
+                updated_report["short_plan"] = case.short_plan
+                updated_report["short_plan_items"] = parse_plan_text_to_items(
+                    case.short_plan,
+                    default_assignee=def_user,
+                    default_assignee_name=def_name,
+                    default_start=today.isoformat(),
+                    default_end=(today + timedelta(days=7)).isoformat(),
+                    default_priority="high",
+                )
+            if "long_plan" in data:
+                updated_report["long_plan"] = case.long_plan
+                updated_report["long_plan_items"] = parse_plan_text_to_items(
+                    case.long_plan,
+                    default_assignee=def_user,
+                    default_assignee_name=def_name,
+                    default_start=today.isoformat(),
+                    default_end=(today + timedelta(days=30)).isoformat(),
+                    default_priority="medium",
+                )
+            case.report_data = updated_report
         after = state(event, case)
         if any(after[k] != before[k] for k in ("owner", "recovered_at", "short_plan", "long_plan")):
             case.version = before["version"] + 1

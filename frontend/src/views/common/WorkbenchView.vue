@@ -367,14 +367,15 @@ function onRowClick(row: WorkbenchRow) {
 const myProjects = computed(() => {
   const uid = currentUserId.value
   if (!uid) return []
-  return projects.value
-    .filter(
+  return store.sortProjectsByGroup(
+    projects.value.filter(
       (p) =>
         !p.deleted &&
         !store.isArchivedProject(p) &&
         p.status === 'active' &&
         store.involvesProject(p)
     )
+  )
     .map((p) => {
       const baseStats = p.stats || {
         total: 0,
@@ -400,7 +401,6 @@ const myProjects = computed(() => {
         health
       }
     })
-    .sort((a, b) => b.stats.overdue - a.stats.overdue || b.stats.open - a.stats.open)
 })
 
 const sortedMeetings = computed(() => {

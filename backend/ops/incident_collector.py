@@ -116,10 +116,16 @@ def store_incident(system, project_ids, key, fields):
         )
         added += int(linked)
     if added and not EventRemediation.objects.filter(incident=incident).exists():
-        first_reporter = ProjectEvent.objects.filter(incident=incident).order_by("pk").values_list(
-            "project__reporter_id", flat=True
-        ).first()
-        EventRemediation.objects.create(incident=incident, owner_id=first_reporter, version=0)
+        from .incident_report import seed_report_from_event
+
+        first_event = ProjectEvent.objects.filter(incident=incident).select_related(
+            "incident", "project__reporter"
+        ).order_by("pk").first()
+        first_reporter = first_event.project.reporter_id if first_event else None
+        seeded = seed_report_from_event(first_event) if first_event else {}
+        EventRemediation.objects.create(
+            incident=incident, owner_id=first_reporter, version=0, report_stage="draft", report_data=seeded
+        )
     if changes and not created:
         update = {
             "title": incident.reason[:100],
@@ -138,7 +144,7 @@ def store_incident(system, project_ids, key, fields):
     return added
 
 
-def store_rows(records, system, projects):
+def store_rows(records, system, projects, *, new_incident_ids=None):
     counts = {"received": len(records), "added": 0, "existing": 0, "skipped": 0}
     time_field = os.getenv("OPS_INCIDENT_TIME_FIELD", "time")
     for row in records:
@@ -152,6 +158,10 @@ def store_rows(records, system, projects):
             counts["skipped"] += 1
         elif added:
             counts["added"] += added
+            if new_incident_ids is not None:
+                iid = Incident.objects.filter(jira_key=key).values_list("pk", flat=True).first()
+                if iid:
+                    new_incident_ids.append(iid)
         else:
             counts["existing"] += 1
     return counts
@@ -177,15 +187,20 @@ def manual_collection(request, data, project_id):
         record_status("incident_collection", error=collection_error(exc), counts={"failed": 1})
         raise Problem(f"{system} 事件接口请求失败，请检查连接和返回格式后重试", 502) from exc
 
+    new_incident_ids = []
     with transaction.atomic():
         # The upstream request may outlive a role, membership or account change.
         project = projects.select_for_update().get()
         actor = Person.objects.select_for_update().filter(pk=request.user.pk).first()
         check_project(project, actor)
-        counts = store_rows(records, system, [project.pk])
+        counts = store_rows(records, system, [project.pk], new_incident_ids=new_incident_ids)
         audit(actor, "collect", project, after={
             "system_id": system, "start_time": start.isoformat(), "end_time": end.isoformat(), **counts
         })
+    if new_incident_ids:
+        from .incident_report import auto_draft_new_incidents
+
+        auto_draft_new_incidents(new_incident_ids, user=request.user)
     record_status("incident_collection", counts=counts)
     return counts
 
@@ -261,7 +276,12 @@ def collect_incidents():
     for system, projects in systems.items():
         try:
             records = request_incidents(url, system, end - timedelta(hours=24), end)
-            counts = store_rows(records, system, projects)
+            new_ids = []
+            counts = store_rows(records, system, projects, new_incident_ids=new_ids)
+            if new_ids:
+                from .incident_report import auto_draft_new_incidents
+
+                auto_draft_new_incidents(new_ids)
             totals.update(counts)
             if counts["skipped"]:
                 event(

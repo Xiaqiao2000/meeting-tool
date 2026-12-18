@@ -1,0 +1,249 @@
+from datetime import timedelta
+from io import BytesIO
+
+from docx import Document
+from django.test import TestCase
+from django.utils import timezone
+
+from .incident_collector import store_incident
+from .models import Milestone, Person, Project, ProjectGroup, RemediationJira, RemediationTask, Todo
+
+
+class IncidentReportLifecycleTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.admin = Person.objects.create(username="admin", role="admin")
+        cls.sre = Person.objects.create(username="sre_owner", first_name="值班SRE", role="sre")
+        cls.peer_sre = Person.objects.create(username="sre_peer", first_name="评审SRE", role="sre")
+        cls.member = Person.objects.create(username="dev_member", first_name="研发同学", role="member")
+        ev_group = ProjectGroup.objects.get(kind="events")
+        cls.event_proj = Project.objects.create(
+            name="核心生产事件维护", reporter=cls.sre, group=ev_group, event_system_ids=["CORE-ACT"]
+        )
+        cls.event_proj.followers.add(cls.peer_sre)
+
+        cls.now = timezone.now()
+        store_incident(
+            "CORE-ACT",
+            [cls.event_proj.pk],
+            "INC-20261210-1",
+            {
+                "reason": "01:16经监控发现，EOD_1日终批前批次执行异常，暂无业务影响。",
+                "affected_service": "EOD_1日终批前批次延迟至1:44结束，eod_2延迟至1:45启动",
+                "handle_process": "1、手动触发批次任务往下执行；2、拉起临时批次执行 DB_25_1 与 DB23 日终提前批次",
+                "level": "P2",
+                "reason_type": "变更配置遗漏",
+                "occurred_at": cls.now - timedelta(hours=2),
+            },
+        )
+        cls.ev = cls.event_proj.events.get()
+        cls.base = f"/api/projects/{cls.event_proj.pk}/events/{cls.ev.pk}"
+
+    def post_json(self, path, payload, code=200):
+        resp = self.client.post(path, payload, content_type="application/json")
+        self.assertEqual(resp.status_code, code, resp.content[:500])
+        return resp.json() if resp.content else None
+
+    def patch_json(self, path, payload, code=200):
+        resp = self.client.patch(path, payload, content_type="application/json")
+        self.assertEqual(resp.status_code, code, resp.content[:500])
+        return resp.json() if resp.content else None
+
+    def test_auto_seed_and_full_report_lifecycle_and_auto_tasks(self):
+        self.client.force_login(self.sre)
+
+        # 1. Pulled incident automatically gets v1 7-section report seeded from reason & handle_process
+        detail = self.client.get(f"{self.base}/remediation").json()
+        self.assertEqual(detail["report_stage"], "draft")
+        self.assertIn("EOD_1", detail["report_data"]["scenario"])
+        self.assertIn("手动触发批次任务", detail["report_data"]["handling"])
+
+        # 2. AI draft endpoint (offline/template fallback works cleanly when no LLM is configured)
+        detail = self.post_json(f"{self.base}/report/ai-draft", {"version": detail["version"], "model_id": "local"})
+        self.assertEqual(detail["report_stage"], "draft")
+        self.assertGreaterEqual(detail["version"], 1)
+
+        # 3. SRE edits all 7 sections including structured short_plan_items & long_plan_items (跟进人、事、开始时间、结束时间)
+        today_str = timezone.localdate().isoformat()
+        short_end = (timezone.localdate() + timedelta(days=5)).isoformat()
+        long_end = (timezone.localdate() + timedelta(days=20)).isoformat()
+        detail = self.patch_json(
+            f"{self.base}/report",
+            {
+                "version": detail["version"],
+                "scenario": "01:16经监控发现，EOD_1_日终批前批次执行异常（S新核心_账户处理，A+级系统），暂无直接业务交易影响。",
+                "conclusion": "原因为变更 ACT-CHG-20261208-0001 调整日终批前任务时遗漏上下游连线，导致批次未自动衔接。",
+                "handling": "1、手动终止异常节点并重新触发往下执行；\n2、拉起临时批次执行 DB_25_1 与 DB23_日终提前批次，1:44 恢复完成。",
+                "short_plan_items": [
+                    {
+                        "title": "变更操作做双人复核并补充一键恢复脚本",
+                        "assignee": self.member.username,
+                        "start_date": today_str,
+                        "end_date": short_end,
+                        "priority": "high",
+                    },
+                    {
+                        "title": "增加长时间（15分钟）未刷新日志监控告警",
+                        "assignee": self.sre.username,
+                        "start_date": today_str,
+                        "end_date": short_end,
+                        "priority": "high",
+                    },
+                ],
+                "long_plan_items": [
+                    {
+                        "title": "批次编排增加链路完整性自动校验服务化能力",
+                        "assignee": self.member.username,
+                        "start_date": today_str,
+                        "end_date": long_end,
+                        "priority": "medium",
+                    },
+                    {
+                        "title": "ACT 批处理图形编排自动化导入导出",
+                        "assignee": self.peer_sre.username,
+                        "start_date": today_str,
+                        "end_date": long_end,
+                        "priority": "medium",
+                    },
+                ],
+                "impact_scope": "EOD_1 日终批前批次延迟至 1:44 结束，eod_2 延迟至 1:45 启动，无客户交易业务影响。",
+                "timeline": [
+                    {"time": "0:40", "actor": "批处理巡检工具", "action": "推送 EOD_1 运行 35 分钟未结束告警"},
+                    {"time": "1:16", "actor": "值班SRE", "action": "确认异常并手动触发批次恢复"},
+                    {"time": "1:45", "actor": "系统SRE", "action": "启动 eod_2 批次，恢复正常"},
+                ],
+                "analysis_path": "从 0:40 收到巡检告警到 0:42 定位连线遗漏耗时 2 分钟，通过查看批处理依赖图确认断点。",
+            },
+        )
+        self.assertEqual(detail["short_plan"], detail["report_data"]["short_plan"])
+        self.assertEqual(detail["long_plan"], detail["report_data"]["long_plan"])
+        self.assertIn("跟进人：研发同学", detail["short_plan"])
+        self.assertIn(f"开始时间：{today_str}", detail["short_plan"])
+        self.assertIn(f"结束时间：{short_end}", detail["short_plan"])
+        self.assertEqual(len(detail["report_data"]["short_plan_items"]), 2)
+        self.assertEqual(len(detail["report_data"]["long_plan_items"]), 2)
+
+        # 4. SRE manual approval -> automatically runs 5-item AI quality audit and passes -> ai_checked
+        detail = self.post_json(
+            f"{self.base}/report/sre-approve",
+            {"version": detail["version"], "auto_ai_review": True, "model_id": "local"},
+        )
+        self.assertTrue(detail["quality_review"]["passed"], detail["quality_review"])
+        self.assertEqual(detail["quality_review"]["score"], 5)
+        self.assertEqual(len(detail["quality_review"]["items"]), 5)
+        self.assertEqual(detail["report_stage"], "ai_checked")
+
+        # 5. Peer SRE group review: reject first -> returns to draft, then re-check & approve -> published
+        self.client.force_login(self.peer_sre)
+        detail = self.post_json(
+            f"{self.base}/report/group-review",
+            {"version": detail["version"], "decision": "reject", "comment": "请补充回滚验证细节", "participants": ["评审SRE"]},
+        )
+        self.assertEqual(detail["report_stage"], "draft")
+        self.assertEqual(detail["sre_group_review"]["status"], "rejected")
+
+        self.client.force_login(self.sre)
+        detail = self.post_json(f"{self.base}/report/ai-review", {"version": detail["version"], "model_id": "local"})
+        self.assertEqual(detail["report_stage"], "ai_checked")
+
+        self.client.force_login(self.peer_sre)
+        detail = self.post_json(
+            f"{self.base}/report/group-review",
+            {
+                "version": detail["version"],
+                "decision": "approve",
+                "comment": "评审通过，同意输出正式事件报告",
+                "participants": ["值班SRE", "评审SRE"],
+            },
+        )
+        self.assertEqual(detail["report_stage"], "published")
+        self.assertIsNotNone(detail["report_published_at"])
+
+        # 6. Export Markdown & Word report
+        md_resp = self.client.get(f"{self.base}/report/export?format=md")
+        self.assertEqual(md_resp.status_code, 200)
+        md_text = md_resp.content.decode("utf-8")
+        for heading in ("质量测评表单", "一、场景描述", "二、结论", "三、处置方式", "四、改进计划", "五、影响范围", "六、事件发生过程", "七、事件分析过程"):
+            self.assertIn(heading, md_text)
+
+        docx_resp = self.client.get(f"{self.base}/report/export?format=docx")
+        self.assertEqual(docx_resp.status_code, 200)
+        word_doc = Document(BytesIO(docx_resp.content))
+        joined = "\n".join(p.text for p in word_doc.paragraphs)
+        self.assertIn("一、场景描述", joined)
+        self.assertIn("四、改进计划", joined)
+
+        # 7. AI extract tasks preserves assignee, start_date & due_date and batch-creates tasks + Jira queue
+        self.client.force_login(self.sre)
+        extracted = self.post_json(f"{self.base}/report/ai-tasks", {"model_id": "local"})
+        self.assertGreaterEqual(len(extracted["tasks"]), 4)
+        self.assertEqual(extracted["tasks"][0]["assignee"], self.member.username)
+        self.assertEqual(extracted["tasks"][0]["start_date"], today_str)
+        self.assertEqual(extracted["tasks"][0]["due_date"], short_end)
+        short_cnt = sum(1 for t in extracted["tasks"] if t["plan"] == "short")
+        long_cnt = sum(1 for t in extracted["tasks"] if t["plan"] == "long")
+        self.assertGreaterEqual(short_cnt, 2)
+        self.assertGreaterEqual(long_cnt, 2)
+
+        batch_payload = [
+            {
+                "plan": t["plan"],
+                "title": t["title"],
+                "assignee": t["assignee"],
+                "priority": t["priority"],
+                "start_date": t["start_date"],
+                "due_date": t["due_date"],
+                "create_jira": True,
+            }
+            for t in extracted["tasks"][:3]
+        ]
+        batch_res = self.post_json(f"{self.base}/report/batch-tasks", {"tasks": batch_payload}, code=201)
+        self.assertEqual(batch_res["created"], 3)
+        self.assertEqual(RemediationTask.objects.count(), 3)
+        self.assertEqual(RemediationJira.objects.count(), 3)
+        first_jira = RemediationJira.objects.order_by("pk").first()
+        self.assertEqual(first_jira.payload.get("start_date"), today_str)
+        self.assertEqual(first_jira.payload.get("end_date"), short_end)
+
+        # 8. Remediation list reflects report_stage & short/long task counts
+        rows = self.client.get(f"/api/projects/{self.event_proj.pk}/remediations").json()
+        self.assertEqual(rows[0]["report_stage"], "published")
+        self.assertTrue(rows[0]["quality_passed"])
+        self.assertEqual(rows[0]["total"], 3)
+
+
+class ProjectOneClickSummaryTests(TestCase):
+    def test_project_brief_includes_milestones_due_soon_and_overdue(self):
+        user = Person.objects.create(username="sre_sum", first_name="总结员", role="sre")
+        group = ProjectGroup.objects.create(name="核心专项组", order=1)
+        proj = Project.objects.create(name="新核心批处理治理", reporter=user, group=group, risk="部分接口待联调")
+        today = timezone.localdate()
+
+        m1 = Milestone.objects.create(project=proj, title="阶段一·止血", end_date=today - timedelta(days=5), order=1)
+        m2 = Milestone.objects.create(project=proj, title="阶段二·验收", end_date=today + timedelta(days=2), order=2)
+        Todo.objects.create(milestone=m1, title="完成演练", assignee=user, status="done", end_date=today - timedelta(days=6))
+        Todo.objects.create(milestone=m2, title="逾期待办项", assignee=user, status="open", end_date=today - timedelta(days=2))
+        Todo.objects.create(milestone=m2, title="临期待办项", assignee=user, status="open", end_date=today + timedelta(days=1))
+        Todo.objects.create(milestone=m2, title="阻塞待办项", assignee=user, status="open", block_reason="等待上游排期")
+
+        self.client.force_login(user)
+        resp = self.client.post(
+            "/api/assistant/ask",
+            {
+                "question": "一键总结该项目",
+                "model_id": "local",
+                "brief_scene": "project",
+                "context": {"route": f"/projects/{proj.pk}", "project_id": proj.pk, "project_name": proj.name},
+                "history": [],
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(resp.status_code, 200, resp.content[:500])
+        body = resp.json()
+        ans = body["answer"]
+        self.assertIn("里程碑共 2 个", ans)
+        self.assertIn("待办共 4 项", ans)
+        self.assertIn("临期（3日内）1 项", ans)
+        self.assertIn("逾期 1 项", ans)
+        self.assertIn("阻塞 1 项", ans)
+        self.assertIn("行动建议", ans)

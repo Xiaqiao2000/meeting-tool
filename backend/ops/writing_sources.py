@@ -1,6 +1,6 @@
 """Build writing material from authorized application records, never from other users' drafts."""
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from django.db import transaction
 from django.db.models import Case, When
@@ -9,13 +9,13 @@ from django.utils import timezone
 from . import meetings, remediation, summary_push
 from .assistant import _todo_route
 from .http import choice, date_field, integer, manager, permit, require, text_field
-from .models import Meeting, Project, ProjectNote, ProjectSummary, SummaryPushRule
+from .models import Meeting, Milestone, Project, ProjectEvent, ProjectNote, ProjectSummary, SummaryPushRule
 from .quarterly import SECTION_KEYS, allowed_projects
 from .quarterly_data import (
     ProjectProgress, WorkPeriod, planning_text, project_breakdown, project_focus, project_label, quarterly_rows, work_counts,
 )
 from .read import meeting_detail
-from .work_items import ARCHIVED, KIND_LABELS, filtered_items, items_for
+from .work_items import ARCHIVED, KIND_LABELS, due_soon, filtered_items, items_for
 from .writing_briefs import dashboard_facts, meeting_outline, screen_totals, task_fields, task_heading, workbench_facts
 from .writing_layout import (
     Heading, Outline, cite, delivery_line, group_text, item_line, metric, period_heading, risk_text,
@@ -340,15 +340,89 @@ def todo_facts(doc, user, opt, lines, outline, reviews=None):
         lines["overview"].append(f"待接手事项 {len(rows)} 项。")
     else:
         done = sum(r["status"] == "done" for r in rows)
+        open_rows = [r for r in rows if r["status"] != "done"]
         late = sum(r["overdue"] for r in rows)
-        for key, label, count in (("total", "筛选命中", len(rows)), ("completed", "已完成", done),
-                                  ("open", "未完成", len(rows) - done), ("late", "逾期", late)):
+        soon = sum(due_soon(r, today) for r in open_rows)
+        blocks = sum(bool(r.get("block_reason")) for r in open_rows)
+        unscheduled = sum(not r.get("end_date") for r in open_rows)
+        rate = round((done / len(rows)) * 100) if rows else 0
+        if scene == "project" and pid:
+            proj = Project.objects.filter(pk=pid).select_related("group").first()
+            is_events_proj = bool(proj and proj.group_id and proj.group.kind == "events")
+            if is_events_proj:
+                ev_list = list(
+                    ProjectEvent.objects.filter(project_id=pid).select_related("incident__remediation", "private_remediation")
+                )
+                stage_counts = {"draft": 0, "sre_approved": 0, "ai_checked": 0, "published": 0}
+                for ev in ev_list:
+                    case = getattr(ev.incident, "remediation", None) if ev.incident_id else getattr(ev, "private_remediation", None)
+                    st = (case.report_stage if case and case.report_stage else "draft")
+                    stage_counts[st] = stage_counts.get(st, 0) + 1
+                metric(doc, "events", "收录事件", len(ev_list))
+            else:
+                ms_list = list(Milestone.objects.filter(project_id=pid, deleted=False).order_by("order", "pk"))
+                by_ms = {}
+                for r in rows:
+                    if r.get("item_kind") == "todo" and r.get("milestone_id"):
+                        by_ms.setdefault(r["milestone_id"], []).append(r)
+                ms_done = ms_late = ms_soon = 0
+                soon_limit = (today + timedelta(days=3)).isoformat()
+                for m in ms_list:
+                    m_rows = by_ms.get(m.pk, [])
+                    m_completed = bool(m_rows) and all(r["status"] == "done" for r in m_rows)
+                    if m_completed:
+                        ms_done += 1
+                    else:
+                        if (m.end_date and m.end_date < today) or any(r["overdue"] for r in m_rows):
+                            ms_late += 1
+                        elif m.end_date and today.isoformat() <= m.end_date.isoformat() <= soon_limit:
+                            ms_soon += 1
+                metric(doc, "milestones", "里程碑", len(ms_list))
+        for key, label, count in (("total", "待办总数" if scene == "project" else "筛选命中", len(rows)),
+                                  ("completed", "已完成", done),
+                                  ("open", "未完成", len(open_rows)),
+                                  ("due_soon", "临期(3日内)", soon),
+                                  ("late", "逾期", late),
+                                  ("blocked", "阻塞", blocks)):
+            if scene != "project" and key in ("due_soon", "blocked"):
+                continue
             metric(doc, key, label, count)
-        blocks = sum(bool(r.get("block_reason")) and r["status"] != "done" for r in rows)
-        summary = f"待办共 {len(rows)} 项，已完成 {done} 项，未完成 {len(rows) - done} 项。"
-        if late or blocks:
-            summary += f"其中逾期 {late} 项，阻塞 {blocks} 项。"
-        lines["overview"].append(summary)
+        summary = f"待办共 {len(rows)} 项，已完成 {done} 项（完成率 {rate}%），未完成 {len(open_rows)} 项"
+        detail_bits = [f"临期（3日内）{soon} 项", f"逾期 {late} 项", f"阻塞 {blocks} 项"]
+        if unscheduled:
+            detail_bits.append(f"未排期 {unscheduled} 项")
+        if scene == "project" and pid:
+            if is_events_proj:
+                lines["overview"].append(
+                    f"生产事件共 {len(ev_list)} 起（已输出正式报告 {stage_counts['published']} 起，"
+                    f"待群体评审 {stage_counts['ai_checked']} 起，草稿/复核中 {stage_counts['draft'] + stage_counts['sre_approved']} 起）。"
+                )
+            else:
+                ms_active = len(ms_list) - ms_done
+                lines["overview"].append(
+                    f"里程碑共 {len(ms_list)} 个（已完成 {ms_done} 个、推进中 {ms_active} 个，"
+                    f"其中临期 {ms_soon} 个、逾期/含逾期任务 {ms_late} 个）。"
+                )
+            lines["overview"].append(f"{summary}；其中{'、'.join(detail_bits)}。")
+            # Actionable best-practice recommendations
+            advice = []
+            if blocks:
+                advice.append(f"优先排查并解除 {blocks} 项阻塞待办，避免连锁延期")
+            if late:
+                advice.append(f"立即逐项核查 {late} 项逾期待办并明确最新纠偏日期")
+            if soon:
+                advice.append(f"重点盯防未来 3 天内到期的 {soon} 项临期任务，提前确认交付物与验收条件")
+            if unscheduled:
+                advice.append(f"为 {unscheduled} 项未排期未完成任务补充计划截止日期，提升进度可预测性")
+            if not advice:
+                advice.append("当前整体节奏健康，建议按里程碑节点保持例行跟进并沉淀关键阶段经验")
+            advice_line = "行动建议：" + "；".join(advice) + "。"
+            lines["overview"].append(advice_line)
+            lines["plans"].append(advice_line)
+        else:
+            if late or blocks:
+                summary += f"；其中逾期 {late} 项，阻塞 {blocks} 项"
+            lines["overview"].append(summary + "。")
     if scene in ("event", "remediation"):
         grouped = event_facts(doc, opt)
     for r in rows:

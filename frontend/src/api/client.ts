@@ -10,6 +10,11 @@ import type {
   EventRemediationPlanType,
   EventRemediationTask,
   Group,
+  IncidentAiTaskDraft,
+  IncidentAiTasksResponse,
+  IncidentBatchTasksResponse,
+  IncidentPlanItem,
+  IncidentTimelineEntry,
   JiraCreateOptions,
   JiraStatusRecord,
   JiraSubmitResultItem,
@@ -1251,6 +1256,101 @@ export const api = {
     return apiRequest<JiraSubmitResultItem>(
       `/api/projects/${projectId}/events/${eventId}/remediation/tasks/${taskId}/jira`,
       { method: 'POST', body: { version, retry, options, meeting_id: meetingId } }
+    )
+  },
+  // Incident Report 7-Step Lifecycle & AI Quality Review
+  saveIncidentReport(
+    projectId: number,
+    eventId: number,
+    payload: {
+      version: number
+      scenario?: string
+      conclusion?: string
+      handling?: string
+      short_plan?: string
+      long_plan?: string
+      short_plan_items?: IncidentPlanItem[]
+      long_plan_items?: IncidentPlanItem[]
+      impact_scope?: string
+      timeline?: IncidentTimelineEntry[]
+      analysis_path?: string
+      quality_items?: Array<{ key: string; answer: boolean }>
+    }
+  ) {
+    return apiRequest<EventRemediationDetail>(
+      `/api/projects/${Number(projectId)}/events/${Number(eventId)}/report`,
+      { method: 'PATCH', body: payload }
+    )
+  },
+  aiDraftIncidentReport(
+    projectId: number,
+    eventId: number,
+    payload?: { version?: number; model_id?: string }
+  ) {
+    return apiRequest<EventRemediationDetail>(
+      `/api/projects/${Number(projectId)}/events/${Number(eventId)}/report/ai-draft`,
+      { method: 'POST', body: payload || {} }
+    )
+  },
+  sreApproveIncidentReport(
+    projectId: number,
+    eventId: number,
+    payload: { version: number; note?: string; auto_ai_review?: boolean; model_id?: string }
+  ) {
+    return apiRequest<EventRemediationDetail>(
+      `/api/projects/${Number(projectId)}/events/${Number(eventId)}/report/sre-approve`,
+      { method: 'POST', body: payload }
+    )
+  },
+  aiReviewIncidentReport(
+    projectId: number,
+    eventId: number,
+    payload?: { version?: number; model_id?: string }
+  ) {
+    return apiRequest<EventRemediationDetail>(
+      `/api/projects/${Number(projectId)}/events/${Number(eventId)}/report/ai-review`,
+      { method: 'POST', body: payload || {} }
+    )
+  },
+  groupReviewIncidentReport(
+    projectId: number,
+    eventId: number,
+    payload: { version: number; decision: 'approve' | 'reject'; comment?: string; participants?: string[] }
+  ) {
+    return apiRequest<EventRemediationDetail>(
+      `/api/projects/${Number(projectId)}/events/${Number(eventId)}/report/group-review`,
+      { method: 'POST', body: payload }
+    )
+  },
+  aiExtractIncidentTasks(
+    projectId: number,
+    eventId: number,
+    payload?: {
+      short_plan?: string
+      long_plan?: string
+      short_plan_items?: IncidentPlanItem[]
+      long_plan_items?: IncidentPlanItem[]
+      model_id?: string
+    }
+  ) {
+    return apiRequest<IncidentAiTasksResponse>(
+      `/api/projects/${Number(projectId)}/events/${Number(eventId)}/report/ai-tasks`,
+      { method: 'POST', body: payload || {} }
+    )
+  },
+  batchCreateIncidentTasks(
+    projectId: number,
+    eventId: number,
+    tasks: Array<Omit<IncidentAiTaskDraft, 'rationale'>>
+  ) {
+    return apiRequest<IncidentBatchTasksResponse>(
+      `/api/projects/${Number(projectId)}/events/${Number(eventId)}/report/batch-tasks`,
+      { method: 'POST', body: { tasks } }
+    )
+  },
+  incidentReportExportUrl(projectId: number, eventId: number, format: 'md' | 'docx' = 'md') {
+    return buildApiUrl(
+      `/api/projects/${Number(projectId)}/events/${Number(eventId)}/report/export?format=${format}`
     )
   },
   createEventRemediationTask(

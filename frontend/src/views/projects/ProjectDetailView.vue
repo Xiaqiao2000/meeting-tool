@@ -5,6 +5,7 @@ import { confirmLinkedCompletion } from '@/stores/jiraCompletion'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import AppModal from '@/components/AppModal.vue'
+import AiMark from '@/components/AiMark.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import JiraStatus from '@/components/JiraStatus.vue'
 import JiraSyncModal from '@/components/JiraSyncModal.vue'
@@ -1721,6 +1722,15 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="flex items-center gap-2 project-header-actions">
+          <button
+            type="button"
+            class="btn btn-ai-summary"
+            title="调用工具助手一键总结该项目（里程碑、待办、临期、逾期与行动建议）"
+            @click="store.requestProjectSummary(project)"
+          >
+            <AiMark style="width: 14px; height: 14px" />
+            <span>一键总结</span>
+          </button>
           <a class="btn btn-file-export" :href="api.projectExportUrl(project.id)" download>项目导出</a>
           <RouterLink :to="timelineLocation" class="btn">
             项目时间线
@@ -3462,6 +3472,20 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(clamp(160px, 11em, 240px), 1fr));
   gap: var(--sp-4);
+}
+.btn-ai-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--primary-bg);
+  border-color: var(--primary-border);
+  color: var(--primary-active);
+  font-weight: 500;
+}
+.btn-ai-summary:hover {
+  background: var(--bg-card);
+  border-color: var(--primary);
+  color: var(--primary);
 }
 .kpi-card {
   background: var(--bg-card);

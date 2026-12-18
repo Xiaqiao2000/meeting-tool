@@ -152,8 +152,16 @@ def events(request, data, project_id, pk=None):
     record.description = text_field(data, "description", record.description, 4000, True)
     record.detail_url = detail_url(data, record.detail_url)
     if pk is None:
+        from .incident_report import seed_report_from_event
+
         record.save()
-        EventRemediation.objects.create(manual_event=record, owner_id=project.reporter_id, version=0)
+        EventRemediation.objects.create(
+            manual_event=record,
+            owner_id=project.reporter_id,
+            version=0,
+            report_stage="draft",
+            report_data=seed_report_from_event(record),
+        )
     else:
         save_change(record)
     result = event_json(record)
