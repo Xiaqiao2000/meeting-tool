@@ -96,7 +96,9 @@ type DetailWorkspaceTab = 'report' | 'tasks'
 
 const detailWorkspaceTab = ref<DetailWorkspaceTab>('report')
 const quickAiTasksOpen = ref(false)
-const sharedPopoverOpen = ref(false)
+const sharedHovered = ref(false)
+const sharedPinned = ref(false)
+const sharedPopoverOpen = computed(() => sharedHovered.value || sharedPinned.value)
 let sharedPopoverTimer: ReturnType<typeof setTimeout> | null = null
 
 function openSharedPopover() {
@@ -104,15 +106,24 @@ function openSharedPopover() {
     clearTimeout(sharedPopoverTimer)
     sharedPopoverTimer = null
   }
-  sharedPopoverOpen.value = true
+  sharedHovered.value = true
 }
 
 function scheduleCloseSharedPopover() {
   if (sharedPopoverTimer) clearTimeout(sharedPopoverTimer)
   sharedPopoverTimer = setTimeout(() => {
-    sharedPopoverOpen.value = false
+    sharedHovered.value = false
     sharedPopoverTimer = null
   }, 200)
+}
+
+function toggleSharedPopoverPin() {
+  if (sharedPopoverTimer) {
+    clearTimeout(sharedPopoverTimer)
+    sharedPopoverTimer = null
+  }
+  sharedPinned.value = !sharedPinned.value
+  if (!sharedPinned.value) sharedHovered.value = false
 }
 
 const listLoading = ref(true)
@@ -1611,7 +1622,7 @@ onBeforeUnmount(() => {
                     type="button"
                     class="btn btn-sm rem-shared-trigger"
                     :aria-expanded="sharedPopoverOpen"
-                    @click="sharedPopoverOpen = !sharedPopoverOpen"
+                    @click="toggleSharedPopoverPin"
                   >
                     <span>共享事件 ({{ detail.projects.length }} 项目)</span>
                     <span aria-hidden="true">▾</span>
@@ -1916,6 +1927,7 @@ onBeforeUnmount(() => {
           :done-tasks="detailOverallSummary.done"
           @updated="onReportDetailUpdated"
           @go-tasks="detailWorkspaceTab = 'tasks'"
+          @refresh="loadDetail(true)"
         />
 
         <!-- 工作区二：短期 / 长期整改待办与 Jira 跟进 -->

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import AiMark from '@/components/AiMark.vue'
 import AppModal from '@/components/AppModal.vue'
 import ConfirmedDateTime from '@/components/ConfirmedDateTime.vue'
@@ -26,6 +26,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'updated', detail: EventRemediationDetail): void
   (e: 'go-tasks'): void
+  (e: 'refresh'): void
 }>()
 
 const store = useAppStore()
@@ -47,6 +48,9 @@ const canGroupReview = computed(() => Boolean(props.detail.can_group_review ?? p
 const viewMode = ref<'edit' | 'preview'>('edit')
 const aiTasksOpen = ref(false)
 const qualityModalOpen = ref(false)
+const flowHostRef = ref<HTMLElement | null>(null)
+const flowPanelRef = ref<HTMLElement | null>(null)
+const flowPanelStyle = ref<Record<string, string>>({})
 const flowHovered = ref(false)
 const flowPinned = ref(false)
 let flowCloseTimer: ReturnType<typeof setTimeout> | null = null
@@ -56,6 +60,29 @@ const dirty = ref(false)
 const conflictMsg = ref('')
 
 const flowPopoverVisible = computed(() => flowHovered.value || flowPinned.value)
+
+function repositionFlowPopover() {
+  if (typeof window === 'undefined') return
+  const host = flowHostRef.value
+  const panel = flowPanelRef.value
+  if (!host || !panel) return
+  const vw = document.documentElement?.clientWidth || window.innerWidth
+  const margin = 12
+  const hostRect = host.getBoundingClientRect()
+  const maxW = Math.max(280, Math.min(840, vw - margin * 2))
+  const panelWidth = Math.min(panel.offsetWidth || maxW, maxW)
+  const desiredLeft = Math.max(margin, Math.min(hostRect.left, vw - margin - panelWidth))
+  flowPanelStyle.value = {
+    left: `${Math.round(desiredLeft - hostRect.left)}px`,
+    maxWidth: `${maxW}px`
+  }
+}
+
+watch(flowPopoverVisible, (open) => {
+  if (open) {
+    void nextTick(() => repositionFlowPopover())
+  }
+})
 
 function onFlowEnter() {
   if (flowCloseTimer) {
@@ -697,6 +724,7 @@ function formatShortTime(iso: string | null | undefined): string {
       <div class="ir-toolbar-left">
         <!-- 隐藏式 5 步流程图触发按钮（左侧，悬浮或点击弹出完整流程图） -->
         <div
+          ref="flowHostRef"
           class="ir-flow-popover-host"
           @mouseenter="onFlowEnter"
           @mouseleave="onFlowLeave"
@@ -718,7 +746,9 @@ function formatShortTime(iso: string | null | undefined): string {
 
           <div
             v-show="flowPopoverVisible"
+            ref="flowPanelRef"
             class="ir-stepper-popover"
+            :style="flowPanelStyle"
             role="region"
             aria-label="事件报告处理流程图"
           >
@@ -866,8 +896,11 @@ function formatShortTime(iso: string | null | undefined): string {
       </div>
     </section>
 
-    <div v-if="conflictMsg" class="ir-alert ir-alert-warn" role="alert">
-      ⚠ {{ conflictMsg }}
+    <div v-if="conflictMsg" class="ir-alert ir-alert-warn ir-alert-conflict" role="alert">
+      <span>⚠ {{ conflictMsg }}</span>
+      <button type="button" class="btn btn-sm" @click="conflictMsg = ''; dirty = false; emit('refresh')">
+        刷新最新报告
+      </button>
     </div>
     <div v-if="detail.report_data?.notice" class="ir-alert ir-alert-info">
       {{ detail.report_data.notice }}
@@ -1748,6 +1781,13 @@ function formatShortTime(iso: string | null | undefined): string {
   background: var(--warning-bg);
   border: 1px solid var(--warning-border);
   color: var(--warning-text);
+}
+.ir-alert-conflict {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 /* Cards */

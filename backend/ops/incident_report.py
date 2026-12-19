@@ -7,7 +7,7 @@ import json
 import re
 
 from docx import Document
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.http import HttpResponse
 from django.utils import timezone
 from django.utils.http import content_disposition_header
@@ -1723,14 +1723,17 @@ def create_plan_item_task(request, data, project_id, pk):
 
     if manual_jira_key:
         payload["manual_bind"] = True
-        RemediationJira.objects.create(
-            task=task,
-            jira_gateway=False,
-            state="synced",
-            jira_key=manual_jira_key,
-            jira_status="已绑定",
-            payload=payload,
-        )
+        try:
+            RemediationJira.objects.create(
+                task=task,
+                jira_gateway=False,
+                state="synced",
+                jira_key=manual_jira_key,
+                jira_status="已绑定",
+                payload=payload,
+            )
+        except IntegrityError as exc:
+            raise Problem(f"Jira 任务 {manual_jira_key} 已绑定到其他整改待办，请核对", 409) from exc
         audit(
             request.user,
             "jira_bind",
@@ -1807,6 +1810,21 @@ def batch_tasks(request, data, project_id, pk):
     created_rows = []
     jira_queued = 0
     jira_skipped = []
+
+    # Pre-lock all referenced active Person rows in canonical pk order to prevent AB-BA deadlocks
+    # when multiple users concurrently submit batch tasks with overlapping assignees in different orders.
+    raw_assignees = [
+        item.get("assignee")
+        for item in raw_tasks
+        if isinstance(item, dict) and isinstance(item.get("assignee"), str) and item.get("assignee")
+    ]
+    if raw_assignees:
+        list(
+            Person.objects.select_for_update()
+            .filter(username__in=set(raw_assignees))
+            .order_by("pk")
+            .values_list("pk", flat=True)
+        )
 
     for idx, item in enumerate(raw_tasks, start=1):
         require(isinstance(item, dict), f"第 {idx} 条待办格式无效")

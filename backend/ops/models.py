@@ -97,10 +97,10 @@ class EventRemediation(Versioned):
     recovered_at = models.DateTimeField(null=True)
     short_plan = models.TextField(blank=True)
     long_plan = models.TextField(blank=True)
-    report_stage = models.CharField(max_length=24, default="draft")
-    report_data = models.JSONField(default=dict, blank=True)
-    quality_review = models.JSONField(default=dict, blank=True)
-    sre_group_review = models.JSONField(default=dict, blank=True)
+    report_stage = models.CharField(max_length=24, default="draft", db_default="draft")
+    report_data = models.JSONField(default=dict, blank=True, null=True)
+    quality_review = models.JSONField(default=dict, blank=True, null=True)
+    sre_group_review = models.JSONField(default=dict, blank=True, null=True)
     report_published_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:

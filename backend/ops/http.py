@@ -5,7 +5,7 @@ from functools import wraps
 
 from django.contrib.sessions.models import Session
 from django.core.exceptions import ObjectDoesNotExist, ValidationError
-from django.db import IntegrityError
+from django.db import IntegrityError, OperationalError
 from django.http import HttpResponse, JsonResponse
 from django.utils import timezone
 
@@ -70,6 +70,14 @@ def endpoint(methods, public=False, *, json_body=True, allow_pending=False):
                 return JsonResponse(
                     {"error": "记录存在关联或重复，请刷新后重试"}, status=409
                 )
+            except OperationalError as exc:
+                msg = str(exc)
+                code = exc.args[0] if exc.args else None
+                if code in (1205, 1213) or "1213" in msg or "1205" in msg or "Deadlock" in msg or "Lock wait timeout" in msg:
+                    return JsonResponse(
+                        {"error": "当前多人同时操作存在并发冲突，请稍后重试"}, status=409
+                    )
+                raise
 
         return call
 

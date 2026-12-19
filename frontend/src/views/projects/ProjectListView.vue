@@ -2552,6 +2552,7 @@ onBeforeUnmount(() => {
 }
 .project-table {
   table-layout: fixed;
+  min-width: 980px;
 }
 .project-table th,
 .project-table td {

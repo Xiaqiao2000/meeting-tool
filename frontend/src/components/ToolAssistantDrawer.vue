@@ -1300,7 +1300,7 @@ watch(
   (isOpen) => {
     if (isOpen) {
       window.addEventListener('keydown', onGlobalKeydown)
-      void load(true)
+      void load(!loading.value)
       void nextTick(() => {
         scrollToBottom()
         inputRef.value?.focus({ preventScroll: true })
@@ -1336,8 +1336,9 @@ watch(
     const pname = store.assistantRequest.projectName
     const q = store.assistantRequest.question
     if (!pid || !q) return
+    await nextTick()
     if (!config.value || loading.value) {
-      await load(true)
+      await load(false)
     }
     if (sending.value) {
       stopGeneration()

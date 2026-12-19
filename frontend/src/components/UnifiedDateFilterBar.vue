@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import ConfirmedDateTime from '@/components/ConfirmedDateTime.vue'
 import type { DateFilterBy, DateFilterPreset } from '@/api/types'
 import {
@@ -37,12 +37,37 @@ const emit = defineEmits<{
 }>()
 
 const hostRef = ref<HTMLElement | null>(null)
+const panelRef = ref<HTMLElement | null>(null)
+const panelStyle = ref<Record<string, string>>({})
 const hoveredOpen = ref(false)
 const pinnedOpen = ref(false)
 const focusLocked = ref(false)
 let closeTimer: ReturnType<typeof setTimeout> | null = null
 
 const popoverVisible = computed(() => hoveredOpen.value || pinnedOpen.value || focusLocked.value)
+
+function repositionPopover() {
+  if (!props.hoverPopover || typeof window === 'undefined') return
+  const host = hostRef.value
+  const panel = panelRef.value
+  if (!host || !panel) return
+  const vw = document.documentElement?.clientWidth || window.innerWidth
+  const margin = 12
+  const hostRect = host.getBoundingClientRect()
+  const panelWidth = Math.min(panel.offsetWidth || 680, Math.max(260, vw - margin * 2))
+  let desiredLeft = props.popoverAlign === 'right' ? hostRect.right - panelWidth : hostRect.left
+  desiredLeft = Math.max(margin, Math.min(desiredLeft, vw - margin - panelWidth))
+  panelStyle.value = {
+    left: `${Math.round(desiredLeft - hostRect.left)}px`,
+    right: 'auto'
+  }
+}
+
+watch(popoverVisible, (open) => {
+  if (open) {
+    void nextTick(() => repositionPopover())
+  }
+})
 
 function clearCloseTimer() {
   if (closeTimer) {
@@ -238,8 +263,10 @@ function resetFilter() {
 
     <div
       v-show="popoverVisible"
+      ref="panelRef"
       class="udb-popover-panel"
       :class="[`align-${popoverAlign}`, { 'is-active': active }]"
+      :style="panelStyle"
       role="region"
       :aria-label="`${label || '日期筛选'}面板`"
     >
