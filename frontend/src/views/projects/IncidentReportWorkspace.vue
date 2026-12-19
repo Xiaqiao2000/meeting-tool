@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import AiMark from '@/components/AiMark.vue'
+import AppModal from '@/components/AppModal.vue'
 import ConfirmedDateTime from '@/components/ConfirmedDateTime.vue'
 import IncidentAiTasksModal from './IncidentAiTasksModal.vue'
 import { api, ApiError } from '@/api/client'
@@ -13,7 +14,7 @@ import type {
   TodoPriority
 } from '@/api/types'
 import { useAppStore } from '@/stores/app'
-import { formatDateTime, priorityLabel, todayStr } from '@/utils/format'
+import { formatDateTime, priorityLabel } from '@/utils/format'
 
 const props = defineProps<{
   projectId: number
@@ -45,9 +46,57 @@ const canGroupReview = computed(() => Boolean(props.detail.can_group_review ?? p
 
 const viewMode = ref<'edit' | 'preview'>('edit')
 const aiTasksOpen = ref(false)
+const qualityModalOpen = ref(false)
+const flowHovered = ref(false)
+const flowPinned = ref(false)
+let flowCloseTimer: ReturnType<typeof setTimeout> | null = null
 const busyAction = ref<'' | 'draft' | 'save' | 'sre_approve' | 'ai_review' | 'group_review'>('')
+const busyPlanItemKey = ref('')
 const dirty = ref(false)
 const conflictMsg = ref('')
+
+const flowPopoverVisible = computed(() => flowHovered.value || flowPinned.value)
+
+function onFlowEnter() {
+  if (flowCloseTimer) {
+    clearTimeout(flowCloseTimer)
+    flowCloseTimer = null
+  }
+  flowHovered.value = true
+}
+
+function onFlowLeave() {
+  if (flowCloseTimer) clearTimeout(flowCloseTimer)
+  flowCloseTimer = setTimeout(() => {
+    flowHovered.value = false
+    flowCloseTimer = null
+  }, 200)
+}
+
+function toggleFlowPin() {
+  if (flowCloseTimer) {
+    clearTimeout(flowCloseTimer)
+    flowCloseTimer = null
+  }
+  flowPinned.value = !flowPinned.value
+  if (!flowPinned.value) flowHovered.value = false
+}
+
+function closeFlowPopover() {
+  if (flowCloseTimer) {
+    clearTimeout(flowCloseTimer)
+    flowCloseTimer = null
+  }
+  flowHovered.value = false
+  flowPinned.value = false
+}
+
+onBeforeUnmount(() => {
+  if (flowCloseTimer) {
+    clearTimeout(flowCloseTimer)
+    flowCloseTimer = null
+  }
+})
 
 // Local editable form state synced with props.detail.report_data
 const form = reactive({
@@ -67,42 +116,34 @@ const activePeople = computed(() =>
   store.selectableActivePeople.value.map((p) => ({ id: p.id, name: p.name }))
 )
 
-function defaultEndDate(days: number): string {
-  const d = new Date()
-  d.setDate(d.getDate() + days)
-  const y = d.getFullYear()
-  const m = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
-  return `${y}-${m}-${day}`
-}
-
-function defaultAssigneeId(): string {
-  const owner = (props.detail.owner || '').trim()
-  if (owner && activePeople.value.some((p) => p.id === owner)) return owner
-  return activePeople.value[0]?.id || owner
-}
-
-function clonePlanItems(raw: IncidentPlanItem[] | undefined, defaultDays: number, defaultPrio: TodoPriority): IncidentPlanItem[] {
+function clonePlanItems(raw: IncidentPlanItem[] | undefined, defaultPrio: TodoPriority): IncidentPlanItem[] {
   if (!Array.isArray(raw)) return []
   return raw.map((it) => ({
     title: it.title || '',
-    assignee: it.assignee || defaultAssigneeId(),
-    assignee_name: it.assignee_name || store.personName(it.assignee || '') || '',
-    start_date: it.start_date || todayStr(),
-    end_date: it.end_date || defaultEndDate(defaultDays),
-    priority: (it.priority || defaultPrio) as TodoPriority
+    assignee: it.assignee || '',
+    assignee_name: it.assignee_name || (it.assignee ? store.personName(it.assignee) : ''),
+    start_date: it.start_date || '',
+    end_date: it.end_date || '',
+    priority: (it.priority || defaultPrio) as TodoPriority,
+    jira_key: it.jira_key || '',
+    task_id: it.task_id ?? null,
+    sync_state: it.sync_state || '',
+    jira_status: it.jira_status || ''
   }))
 }
 
 function addPlanItem(kind: 'short' | 'long') {
-  const assigneeId = defaultAssigneeId()
   const next: IncidentPlanItem = {
     title: '',
-    assignee: assigneeId,
-    assignee_name: store.personName(assigneeId),
-    start_date: todayStr(),
-    end_date: defaultEndDate(kind === 'short' ? 7 : 30),
-    priority: kind === 'short' ? 'high' : 'medium'
+    assignee: '',
+    assignee_name: '',
+    start_date: '',
+    end_date: '',
+    priority: kind === 'short' ? 'high' : 'medium',
+    jira_key: '',
+    task_id: null,
+    sync_state: '',
+    jira_status: ''
   }
   if (kind === 'short') form.short_plan_items.push(next)
   else form.long_plan_items.push(next)
@@ -123,6 +164,96 @@ function planAssigneeLabel(item: IncidentPlanItem): string {
   return item.assignee_name || item.assignee || '待指派'
 }
 
+function planItemConfirmHint(item: IncidentPlanItem): string {
+  if (item.task_id) return '该整改事项已生成待办，点击查看跟进待办'
+  const missing: string[] = []
+  if (!item.title.trim()) missing.push('整改事项')
+  if (!item.assignee.trim()) missing.push('跟进人')
+  if (!item.start_date) missing.push('开始时间')
+  if (!item.end_date) missing.push('结束时间')
+  if (missing.length > 0) {
+    return `请先填写${missing.join('、')}后点击确定，单条生成待办与 Jira`
+  }
+  if (item.start_date > item.end_date) {
+    return '结束时间不能早于开始时间'
+  }
+  return item.jira_key?.trim()
+    ? `点击确定生成该条待办并绑定 Jira「${item.jira_key.trim()}」`
+    : '点击确定单条生成整改待办与 Jira 任务'
+}
+
+function canConfirmPlanItem(item: IncidentPlanItem): boolean {
+  if (item.task_id) return false
+  return Boolean(
+    item.title.trim() &&
+      item.assignee.trim() &&
+      item.start_date &&
+      item.end_date &&
+      item.start_date <= item.end_date
+  )
+}
+
+async function handleConfirmPlanItem(kind: 'short' | 'long', idx: number) {
+  if (!canEdit.value || busyAction.value || busyPlanItemKey.value) return
+  const list = kind === 'short' ? form.short_plan_items : form.long_plan_items
+  const item = list[idx]
+  if (!item || item.task_id) return
+  if (!canConfirmPlanItem(item)) {
+    store.toast(planItemConfirmHint(item), 'info')
+    return
+  }
+
+  const key = `${kind}-${idx}`
+  busyPlanItemKey.value = key
+  conflictMsg.value = ''
+  try {
+    const res = await api.createIncidentPlanItemTask(props.projectId, props.detail.event.id, {
+      version: props.detail.version,
+      plan: kind,
+      index: idx,
+      item: {
+        title: item.title.trim(),
+        assignee: item.assignee.trim(),
+        start_date: item.start_date,
+        end_date: item.end_date,
+        priority: item.priority,
+        jira_key: (item.jira_key || '').trim()
+      },
+      create_jira: true
+    })
+
+    // Sync generated task binding back onto this row without discarding other unsaved idea rows
+    item.task_id = res.task.id
+    item.assignee_name = res.task.assignee_name || planAssigneeLabel(item)
+    if (res.task.jira_key) item.jira_key = res.task.jira_key
+    item.sync_state = res.task.sync_state || (res.jira_queued ? 'queued' : 'unlinked')
+    item.jira_status = res.task.jira_status || ''
+
+    if (isFormMatchingDetail(res.detail)) {
+      dirty.value = false
+    }
+    emit('updated', res.detail)
+
+    if (res.jira_bound && res.task.jira_key) {
+      store.toast(`已生成待办并绑定 Jira「${res.task.jira_key}」`, 'success', 3800)
+    } else if (res.jira_queued) {
+      store.toast('已生成整改待办并自动提交 Jira 建单', 'success', 3800)
+    } else if (res.jira_skipped_reason) {
+      store.toast(res.jira_skipped_reason, 'info', 4600)
+    } else {
+      store.toast('已生成整改待办', 'success')
+    }
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 409) {
+      conflictMsg.value = err.message || '事件报告已被他人更新，请刷新核对后再试。'
+    } else {
+      store.notifyError(err, '生成待办与 Jira 失败')
+    }
+  } finally {
+    busyPlanItemKey.value = ''
+  }
+}
+
 // Quality checkboxes (optional manual override / display)
 const qualityAnswers = reactive<Record<string, boolean | null>>({
   scenario_clear: null,
@@ -137,7 +268,36 @@ const reviewComment = ref('')
 const reviewParticipantsText = ref('')
 const showGroupReviewBox = ref(false)
 
-function syncFromDetail(d: EventRemediationDetail, force = false) {
+function isFormMatchingDetail(d: EventRemediationDetail): boolean {
+  const r = d.report_data
+  if (!r) return false
+  if (
+    form.scenario !== (r.scenario || d.event.description || '') ||
+    form.conclusion !== (r.conclusion || '') ||
+    form.handling !== (r.handling || d.event.handle_process || '') ||
+    form.impact_scope !== (r.impact_scope || d.event.affected_service || '') ||
+    form.analysis_path !== (r.analysis_path || '')
+  ) {
+    return false
+  }
+  const normItems = (arr: IncidentPlanItem[] | undefined) =>
+    (arr || [])
+      .filter((it) => (it.title || '').trim())
+      .map((it) => ({
+        title: (it.title || '').trim(),
+        assignee: (it.assignee || '').trim(),
+        start_date: it.start_date || '',
+        end_date: it.end_date || '',
+        priority: it.priority || 'medium',
+        jira_key: (it.jira_key || '').trim()
+      }))
+  return (
+    JSON.stringify(normItems(form.short_plan_items)) === JSON.stringify(normItems(r.short_plan_items)) &&
+    JSON.stringify(normItems(form.long_plan_items)) === JSON.stringify(normItems(r.long_plan_items))
+  )
+}
+
+function syncFromDetail(d: EventRemediationDetail, force = false, resetViewMode = false) {
   if (dirty.value && !force) return
   const r = d.report_data
   form.scenario = r?.scenario || d.event.description || ''
@@ -145,8 +305,8 @@ function syncFromDetail(d: EventRemediationDetail, force = false) {
   form.handling = r?.handling || d.event.handle_process || ''
   form.short_plan = d.short_plan || r?.short_plan || ''
   form.long_plan = d.long_plan || r?.long_plan || ''
-  form.short_plan_items = clonePlanItems(r?.short_plan_items, 7, 'high')
-  form.long_plan_items = clonePlanItems(r?.long_plan_items, 30, 'medium')
+  form.short_plan_items = clonePlanItems(r?.short_plan_items, 'high')
+  form.long_plan_items = clonePlanItems(r?.long_plan_items, 'medium')
   form.impact_scope = r?.impact_scope || d.event.affected_service || ''
   form.timeline = Array.isArray(r?.timeline)
     ? r!.timeline.map((row) => ({ time: row.time || '', actor: row.actor || '', action: row.action || '' }))
@@ -168,7 +328,9 @@ function syncFromDetail(d: EventRemediationDetail, force = false) {
       .map((p) => p.name)
     reviewParticipantsText.value = sres.length ? sres.join('、') : store.state.user.name
   }
-  viewMode.value = d.report_stage === 'published' ? 'preview' : 'edit'
+  if (resetViewMode) {
+    viewMode.value = d.report_stage === 'published' ? 'preview' : 'edit'
+  }
   showGroupReviewBox.value = d.report_stage === 'ai_checked'
   dirty.value = false
   conflictMsg.value = ''
@@ -178,7 +340,7 @@ watch(
   () => props.detail,
   (next, prev) => {
     const switchedEvent = !prev || prev.event.id !== next.event.id
-    syncFromDetail(next, switchedEvent || !dirty.value)
+    syncFromDetail(next, switchedEvent || !dirty.value, switchedEvent)
   },
   { immediate: true }
 )
@@ -282,6 +444,26 @@ const pipelineSteps = computed(() => {
   ]
 })
 
+const completedStepCount = computed(
+  () => pipelineSteps.value.filter((s) => s.state === 'done').length
+)
+
+const qualityTriggerMeta = computed(() => {
+  if (qualityReview.value.status === 'passed') {
+    return {
+      cls: 'is-pass',
+      badge: `通过 ${qualityReview.value.score ?? 5}/${qualityReview.value.max_score ?? 5}`
+    }
+  }
+  if (qualityReview.value.status === 'failed') {
+    return {
+      cls: 'is-warn',
+      badge: `待完善 ${qualityReview.value.score ?? 0}/${qualityReview.value.max_score ?? 5}`
+    }
+  }
+  return { cls: 'is-idle', badge: '待复核' }
+})
+
 const stageTag = computed(() => {
   if (stage.value === 'published') return { label: '已输出正式事件报告', cls: 'tag-success' }
   if (stage.value === 'ai_checked') return { label: 'AI 质检通过 · 待 SRE 群体评审', cls: 'tag-processing' }
@@ -297,14 +479,19 @@ function buildSavePayload(versionNum: number) {
   const cleanPlan = (items: IncidentPlanItem[]) =>
     items
       .filter((it) => it.title.trim())
-      .map((it) => ({
-        title: it.title.trim(),
-        assignee: it.assignee.trim(),
-        assignee_name: planAssigneeLabel(it),
-        start_date: it.start_date || '',
-        end_date: it.end_date || '',
-        priority: it.priority
-      }))
+      .map((it) => {
+        const assigneeId = (it.assignee || '').trim()
+        return {
+          title: it.title.trim(),
+          assignee: assigneeId,
+          assignee_name: assigneeId ? planAssigneeLabel(it) : '',
+          start_date: it.start_date || '',
+          end_date: it.end_date || '',
+          priority: it.priority,
+          jira_key: (it.jira_key || '').trim(),
+          ...(it.task_id ? { task_id: it.task_id } : {})
+        }
+      })
   return {
     version: versionNum,
     scenario: form.scenario,
@@ -393,6 +580,7 @@ async function handleSreApproveAndAiCheck() {
       showGroupReviewBox.value = true
     } else {
       store.toast('人工复核已提交，AI 对照质量评价表发现待完善项，请查看质检建议', 'info', 4800)
+      qualityModalOpen.value = true
     }
   } catch (err) {
     store.notifyError(err, '提交人工复核失败')
@@ -422,7 +610,8 @@ async function handleAiQualityReview() {
       store.toast('AI 质量评价复核通过，可进入 SRE 群体评审', 'success')
       showGroupReviewBox.value = true
     } else {
-      store.toast('AI 质检发现可优化项，请对照下方建议完善后重检', 'info', 4500)
+      store.toast('AI 质检发现可优化项，请对照质检表单建议完善后重检', 'info', 4500)
+      qualityModalOpen.value = true
     }
   } catch (err) {
     store.notifyError(err, 'AI 质量复核失败')
@@ -451,7 +640,7 @@ async function handleGroupReview(decision: 'approve' | 'reject') {
     })
     dirty.value = false
     reviewComment.value = ''
-    syncFromDetail(updated, true)
+    syncFromDetail(updated, true, decision === 'approve')
     emit('updated', updated)
     store.toast(
       decision === 'approve'
@@ -503,32 +692,73 @@ function formatShortTime(iso: string | null | undefined): string {
 
 <template>
   <div class="ir-workspace">
-    <!-- 5 步闭环流程进度条 -->
-    <section class="panel ir-stepper-card" aria-label="事件报告处理流程">
-      <ol class="ir-stepper">
-        <li
-          v-for="step in pipelineSteps"
-          :key="step.num"
-          class="ir-step"
-          :class="`is-${step.state}`"
-          @click="step.num === 5 ? emit('go-tasks') : undefined"
-        >
-          <div class="ir-step-node">
-            <span v-if="step.state === 'done'" aria-hidden="true">✓</span>
-            <span v-else-if="step.state === 'warn'" aria-hidden="true">!</span>
-            <span v-else>{{ step.num }}</span>
-          </div>
-          <div class="ir-step-text">
-            <div class="ir-step-title">{{ step.title }}</div>
-            <div class="ir-step-sub">{{ step.sub }}</div>
-          </div>
-        </li>
-      </ol>
-    </section>
-
-    <!-- 顶部操作栏 -->
+    <!-- 顶部操作栏（左侧内置隐藏式流程图按钮与质量测评弹窗按钮） -->
     <section class="panel ir-toolbar-card">
       <div class="ir-toolbar-left">
+        <!-- 隐藏式 5 步流程图触发按钮（左侧，悬浮或点击弹出完整流程图） -->
+        <div
+          class="ir-flow-popover-host"
+          @mouseenter="onFlowEnter"
+          @mouseleave="onFlowLeave"
+          @keydown.escape="closeFlowPopover"
+        >
+          <button
+            type="button"
+            class="btn btn-sm ir-flow-trigger"
+            :class="{ active: flowPopoverVisible }"
+            :aria-expanded="flowPopoverVisible"
+            title="悬浮或点击查看 5 步事件处理流程图"
+            @click="toggleFlowPin"
+          >
+            <span class="ir-flow-dot" :class="stage === 'published' ? 'is-done' : 'is-active'" />
+            <span>流程图</span>
+            <span class="t-num ir-flow-count">{{ completedStepCount }}/5</span>
+            <span aria-hidden="true">▾</span>
+          </button>
+
+          <div
+            v-show="flowPopoverVisible"
+            class="ir-stepper-popover"
+            role="region"
+            aria-label="事件报告处理流程图"
+          >
+            <div class="ir-stepper-pop-hd">
+              <span class="font-medium t-sm">事件报告闭环流程</span>
+              <span class="tag" :class="stageTag.cls">{{ stageTag.label }}</span>
+            </div>
+            <ol class="ir-stepper">
+              <li
+                v-for="step in pipelineSteps"
+                :key="step.num"
+                class="ir-step"
+                :class="`is-${step.state}`"
+                @click="step.num === 5 ? (closeFlowPopover(), emit('go-tasks')) : undefined"
+              >
+                <div class="ir-step-node">
+                  <span v-if="step.state === 'done'" aria-hidden="true">✓</span>
+                  <span v-else-if="step.state === 'warn'" aria-hidden="true">!</span>
+                  <span v-else>{{ step.num }}</span>
+                </div>
+                <div class="ir-step-text">
+                  <div class="ir-step-title">{{ step.title }}</div>
+                  <div class="ir-step-sub">{{ step.sub }}</div>
+                </div>
+              </li>
+            </ol>
+          </div>
+        </div>
+
+        <!-- 质量测评表单弹窗按钮 -->
+        <button
+          type="button"
+          class="btn btn-sm ir-quality-trigger"
+          :class="qualityTriggerMeta.cls"
+          @click="qualityModalOpen = true"
+        >
+          <span>质量测评表单</span>
+          <span class="ir-qt-badge t-num">{{ qualityTriggerMeta.badge }}</span>
+        </button>
+
         <span class="tag" :class="stageTag.cls">{{ stageTag.label }}</span>
         <span v-if="dirty" class="tag tag-warning">有未保存修改</span>
         <span v-if="detail.report_data?.model_label" class="t-xs t-3">
@@ -643,110 +873,6 @@ function formatShortTime(iso: string | null | undefined): string {
       {{ detail.report_data.notice }}
     </div>
 
-    <!-- 质量测评表单（对照截图 5 项标准） -->
-    <section class="panel ir-card ir-quality-card">
-      <div class="ir-card-hd">
-        <div class="ir-card-title-group">
-          <span class="ir-badge-num">质检</span>
-          <h3>质量测评表单</h3>
-          <span
-            v-if="qualityReview.status === 'passed'"
-            class="tag tag-success t-num"
-          >
-            AI 复核通过 · {{ qualityReview.score ?? 5 }}/{{ qualityReview.max_score ?? 5 }}
-          </span>
-          <span
-            v-else-if="qualityReview.status === 'failed'"
-            class="tag tag-warning t-num"
-          >
-            待完善 · {{ qualityReview.score ?? 0 }}/{{ qualityReview.max_score ?? 5 }}
-          </span>
-          <span v-else class="tag tag-default">待 AI 复核</span>
-          <span v-if="qualityReview.model_label" class="t-xs t-3">
-            {{ qualityReview.model_label }}
-          </span>
-        </div>
-
-        <button
-          v-if="canEdit"
-          type="button"
-          class="btn btn-sm ir-ai-btn"
-          :disabled="Boolean(busyAction)"
-          @click="handleAiQualityReview"
-        >
-          <AiMark class="ir-ai-ico" />
-          {{ busyAction === 'ai_review' ? '复核中…' : qualityReview.checked_at ? '重新 AI 质检' : 'AI 质量复核' }}
-        </button>
-      </div>
-
-      <div
-        v-if="qualityReview.summary"
-        class="ir-quality-summary"
-        :class="qualityReview.passed ? 'is-pass' : 'is-warn'"
-      >
-        <div><b>复核结论：</b>{{ qualityReview.summary }}</div>
-        <ul v-if="qualityReview.extra_issues && qualityReview.extra_issues.length" class="ir-extra-issues">
-          <li v-for="(issue, idx) in qualityReview.extra_issues" :key="idx">{{ issue }}</li>
-        </ul>
-      </div>
-
-      <div class="table-wrap">
-        <table class="table ir-quality-table">
-          <thead>
-            <tr>
-              <th style="width: 56px; text-align: center">序号</th>
-              <th style="width: 240px">质量测评项</th>
-              <th style="width: 140px; text-align: center">是 / 否</th>
-              <th>AI 复核依据与整改建议</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="item in qualityRows" :key="item.key">
-              <td class="t-num text-center t-2">{{ item.index }}</td>
-              <td class="font-medium">{{ item.label }}</td>
-              <td class="text-center">
-                <div class="ir-yn-group">
-                  <button
-                    type="button"
-                    class="ir-yn-btn"
-                    :class="{ active: item.answer === true }"
-                    :disabled="!canEdit || viewMode === 'preview'"
-                    @click="setQualityAnswer(item.key, true)"
-                  >
-                    {{ item.answer === true ? '☑' : '☐' }} 是
-                  </button>
-                  <button
-                    type="button"
-                    class="ir-yn-btn"
-                    :class="{ active: item.answer === false }"
-                    :disabled="!canEdit || viewMode === 'preview'"
-                    @click="setQualityAnswer(item.key, false)"
-                  >
-                    {{ item.answer === false ? '☑' : '☐' }} 否
-                  </button>
-                </div>
-              </td>
-              <td>
-                <div v-if="item.reason" class="ir-q-reason">
-                  <span
-                    class="ir-q-dot"
-                    :class="item.passed === true ? 'pass' : item.passed === false ? 'fail' : 'idle'"
-                  />
-                  <span>{{ item.reason }}</span>
-                </div>
-                <div v-if="item.suggestion" class="ir-q-sug">
-                  建议：{{ item.suggestion }}
-                </div>
-                <span v-if="!item.reason && !item.suggestion" class="t-xs t-3">
-                  完成修改并提交人工复核后，由 AI 自动逐项核验
-                </span>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
     <!-- SRE 群体评审卡片 -->
     <section
       v-if="showGroupReviewBox || stage === 'ai_checked' || stage === 'published' || groupReview.status"
@@ -846,14 +972,9 @@ function formatShortTime(iso: string | null | undefined): string {
     <!-- 7 步标准事件报告正文 -->
     <section class="panel ir-card ir-doc-card" :class="{ 'is-preview': viewMode === 'preview' }">
       <div class="ir-doc-header" v-if="viewMode === 'preview'">
-        <h2 class="ir-doc-title">
-          {{ detail.event.jira_key || `INC-${detail.event.id}` }} · {{ detail.event.title }}
+        <h2 class="ir-doc-title t-num">
+          {{ detail.event.jira_key || `INC-${detail.event.id}` }}
         </h2>
-        <div class="t-xs t-3">
-          发生时间：{{ formatShortTime(detail.event.occurred_at) || '待补录' }} ·
-          负责人：{{ detail.owner_name || detail.owner || '未指派' }} ·
-          涉及系统：{{ (detail.event.system_ids || []).join(' / ') || '—' }}
-        </div>
       </div>
 
       <!-- 一、场景描述 -->
@@ -913,22 +1034,22 @@ function formatShortTime(iso: string | null | undefined): string {
         <div v-else class="ir-prose">{{ form.handling || '（暂未填写）' }}</div>
       </div>
 
-      <!-- 四、改进计划（短期解决方案 + 长期解决方案，结构化格式：跟进人 / 事 / 开始时间 / 结束时间） -->
+      <!-- 四、改进计划（短期解决方案 + 长期解决方案，支持仅填想法保存、选填 Jira 与逐条确定生成待办 & Jira） -->
       <div class="ir-section ir-section-plans">
         <div class="ir-sec-hd">
           <span class="ir-sec-idx">四</span>
           <h4>改进计划</h4>
-          <span class="t-xs t-3">结构化记录事项、跟进人、开始时间与结束时间，支持一键转待办与 Jira</span>
+          <span class="t-xs t-3">可先仅填写整改事项保存想法；确定跟进人与起止时间后可逐条点击「确定」生成待办与 Jira</span>
           <div class="ir-sec-ops">
             <button
               v-if="canEdit"
               type="button"
-              class="btn btn-sm btn-primary"
+              class="btn btn-sm"
               :disabled="Boolean(busyAction)"
               @click="openAiTasks"
             >
               <AiMark class="ir-ai-ico" />
-              一键转待办 & Jira
+              批量转待办 & Jira
             </button>
             <button
               v-if="totalTasks > 0"
@@ -965,10 +1086,10 @@ function formatShortTime(iso: string | null | undefined): string {
               </button>
             </div>
 
-            <!-- 编辑态：结构化行（事 / 跟进人 / 开始时间 / 结束时间 / 优先级） -->
+            <!-- 编辑态：结构化行（事 / 跟进人 / 开始时间 / 结束时间 / 优先级 / Jira 任务（选填） / 逐条确定生成） -->
             <div v-if="viewMode === 'edit' && canEdit" class="ir-plan-items-edit">
               <div v-if="planGroup.items.length === 0" class="t-xs t-3 ir-tl-empty">
-                暂无事项，点击右上角「+ 新增事项」填写整改事项、跟进人与起止时间。
+                暂无事项，点击右上角「+ 新增事项」可先记录整改事项想法，评审后再补填跟进人与起止时间并逐条生成。
               </div>
               <template v-else>
                 <div class="ir-pi-head">
@@ -977,19 +1098,21 @@ function formatShortTime(iso: string | null | undefined): string {
                   <span>开始时间</span>
                   <span>结束时间</span>
                   <span>优先级</span>
-                  <span />
+                  <span>Jira 任务（选填）</span>
+                  <span>操作</span>
                 </div>
                 <div
                   v-for="(item, idx) in planGroup.items"
                   :key="idx"
                   class="ir-pi-row"
+                  :class="{ 'is-generated': Boolean(item.task_id) }"
                 >
                   <input
                     v-model="item.title"
                     type="text"
                     maxlength="200"
                     class="input input-sm"
-                    placeholder="填写具体整改事项"
+                    placeholder="填写整改事项（可先仅填此项保存）"
                     @input="markDirty"
                   />
                   <select
@@ -1034,14 +1157,51 @@ function formatShortTime(iso: string | null | undefined): string {
                     <option value="medium">中</option>
                     <option value="low">低</option>
                   </select>
-                  <button
-                    type="button"
-                    class="btn btn-sm btn-ghost ir-tl-del"
-                    title="删除该事项"
-                    @click="removePlanItem(planGroup.kind, idx)"
-                  >
-                    ×
-                  </button>
+                  <input
+                    v-model="item.jira_key"
+                    type="text"
+                    maxlength="100"
+                    class="input input-sm t-num"
+                    placeholder="选填，如 OPS-123"
+                    aria-label="Jira 任务（选填）"
+                    :disabled="Boolean(item.task_id)"
+                    @input="markDirty"
+                  />
+                  <div class="ir-pi-ops">
+                    <button
+                      v-if="item.task_id"
+                      type="button"
+                      class="btn btn-sm ir-pi-done-btn"
+                      :title="
+                        item.jira_key
+                          ? `已生成待办并绑定 ${item.jira_key}，点击查看整改待办`
+                          : item.sync_state === 'queued'
+                            ? '已生成待办，Jira 同步中，点击查看'
+                            : '已生成整改待办，点击查看'
+                      "
+                      @click="emit('go-tasks')"
+                    >
+                      ✓ 已生成
+                    </button>
+                    <button
+                      v-else
+                      type="button"
+                      class="btn btn-sm btn-primary ir-pi-confirm-btn"
+                      :disabled="!canConfirmPlanItem(item) || Boolean(busyAction) || Boolean(busyPlanItemKey)"
+                      :title="planItemConfirmHint(item)"
+                      @click="handleConfirmPlanItem(planGroup.kind, idx)"
+                    >
+                      {{ busyPlanItemKey === `${planGroup.kind}-${idx}` ? '生成中…' : '确定' }}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-sm btn-ghost ir-tl-del"
+                      title="删除该事项"
+                      @click="removePlanItem(planGroup.kind, idx)"
+                    >
+                      ×
+                    </button>
+                  </div>
                 </div>
               </template>
             </div>
@@ -1053,10 +1213,11 @@ function formatShortTime(iso: string | null | undefined): string {
                   <tr>
                     <th style="width: 52px; text-align: center">序号</th>
                     <th>事项</th>
-                    <th style="width: 120px">跟进人</th>
-                    <th style="width: 120px">开始时间</th>
-                    <th style="width: 120px">结束时间</th>
-                    <th style="width: 84px">优先级</th>
+                    <th style="width: 112px">跟进人</th>
+                    <th style="width: 116px">开始时间</th>
+                    <th style="width: 116px">结束时间</th>
+                    <th style="width: 76px">优先级</th>
+                    <th style="width: 128px">Jira 任务</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -1067,6 +1228,11 @@ function formatShortTime(iso: string | null | undefined): string {
                     <td class="t-num">{{ item.start_date || '—' }}</td>
                     <td class="t-num">{{ item.end_date || '—' }}</td>
                     <td>{{ priorityLabel(item.priority) }}</td>
+                    <td class="t-num">
+                      <span v-if="item.jira_key" class="tag tag-processing">{{ item.jira_key }}</span>
+                      <span v-else-if="item.task_id && item.sync_state === 'queued'" class="tag tag-default">同步中…</span>
+                      <span v-else class="t-3">—</span>
+                    </td>
                   </tr>
                 </tbody>
               </table>
@@ -1212,6 +1378,117 @@ function formatShortTime(iso: string | null | undefined): string {
       </div>
     </section>
 
+    <!-- 质量测评表单弹窗 -->
+    <AppModal
+      :open="qualityModalOpen"
+      title="质量测评表单"
+      width="840px"
+      @close="qualityModalOpen = false"
+    >
+      <div class="ir-qm-top">
+        <div class="ir-card-title-group">
+          <span
+            v-if="qualityReview.status === 'passed'"
+            class="tag tag-success t-num"
+          >
+            AI 复核通过 · {{ qualityReview.score ?? 5 }}/{{ qualityReview.max_score ?? 5 }}
+          </span>
+          <span
+            v-else-if="qualityReview.status === 'failed'"
+            class="tag tag-warning t-num"
+          >
+            待完善 · {{ qualityReview.score ?? 0 }}/{{ qualityReview.max_score ?? 5 }}
+          </span>
+          <span v-else class="tag tag-default">待 AI 复核</span>
+          <span v-if="qualityReview.model_label" class="t-xs t-3">
+            {{ qualityReview.model_label }}
+          </span>
+        </div>
+
+        <button
+          v-if="canEdit"
+          type="button"
+          class="btn btn-sm ir-ai-btn"
+          :disabled="Boolean(busyAction)"
+          @click="handleAiQualityReview"
+        >
+          <AiMark class="ir-ai-ico" />
+          {{ busyAction === 'ai_review' ? '复核中…' : qualityReview.checked_at ? '重新 AI 质检' : 'AI 质量复核' }}
+        </button>
+      </div>
+
+      <div
+        v-if="qualityReview.summary"
+        class="ir-quality-summary"
+        :class="qualityReview.passed ? 'is-pass' : 'is-warn'"
+      >
+        <div><b>复核结论：</b>{{ qualityReview.summary }}</div>
+        <ul v-if="qualityReview.extra_issues && qualityReview.extra_issues.length" class="ir-extra-issues">
+          <li v-for="(issue, idx) in qualityReview.extra_issues" :key="idx">{{ issue }}</li>
+        </ul>
+      </div>
+
+      <div class="table-wrap">
+        <table class="table ir-quality-table">
+          <thead>
+            <tr>
+              <th style="width: 56px; text-align: center">序号</th>
+              <th style="width: 220px">质量测评项</th>
+              <th style="width: 136px; text-align: center">是 / 否</th>
+              <th>AI 复核依据与整改建议</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="item in qualityRows" :key="item.key">
+              <td class="t-num text-center t-2">{{ item.index }}</td>
+              <td class="font-medium">{{ item.label }}</td>
+              <td class="text-center">
+                <div class="ir-yn-group">
+                  <button
+                    type="button"
+                    class="ir-yn-btn"
+                    :class="{ active: item.answer === true }"
+                    :disabled="!canEdit || viewMode === 'preview'"
+                    @click="setQualityAnswer(item.key, true)"
+                  >
+                    {{ item.answer === true ? '☑' : '☐' }} 是
+                  </button>
+                  <button
+                    type="button"
+                    class="ir-yn-btn"
+                    :class="{ active: item.answer === false }"
+                    :disabled="!canEdit || viewMode === 'preview'"
+                    @click="setQualityAnswer(item.key, false)"
+                  >
+                    {{ item.answer === false ? '☑' : '☐' }} 否
+                  </button>
+                </div>
+              </td>
+              <td>
+                <div v-if="item.reason" class="ir-q-reason">
+                  <span
+                    class="ir-q-dot"
+                    :class="item.passed === true ? 'pass' : item.passed === false ? 'fail' : 'idle'"
+                  />
+                  <span>{{ item.reason }}</span>
+                </div>
+                <div v-if="item.suggestion" class="ir-q-sug">
+                  建议：{{ item.suggestion }}
+                </div>
+                <span v-if="!item.reason && !item.suggestion" class="t-xs t-3">
+                  完成修改并提交人工复核后，由 AI 自动逐项核验
+                </span>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <template #footer>
+        <button type="button" class="btn btn-sm" @click="qualityModalOpen = false">关闭</button>
+      </template>
+    </AppModal>
+
     <IncidentAiTasksModal
       :open="aiTasksOpen"
       :project-id="projectId"
@@ -1234,10 +1511,88 @@ function formatShortTime(iso: string | null | undefined): string {
   gap: 14px;
 }
 
-/* 5-Step Pipeline Stepper */
-.ir-stepper-card {
-  padding: 14px 18px;
-  background: linear-gradient(180deg, var(--bg-card) 0%, var(--bg-page) 100%);
+/* Left Hidden Flowchart Popover & Quality Modal Trigger */
+.ir-flow-popover-host {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.ir-flow-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  border-color: var(--primary-border);
+  background: var(--bg-card);
+  color: var(--text-1);
+}
+.ir-flow-trigger:hover,
+.ir-flow-trigger.active {
+  border-color: var(--primary);
+  background: var(--primary-bg);
+  color: var(--primary-active);
+}
+.ir-flow-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.ir-flow-dot.is-active { background: var(--primary); }
+.ir-flow-dot.is-done { background: var(--success); }
+.ir-flow-count {
+  padding: 1px 5px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-page);
+  font-size: 11px;
+  color: var(--text-2);
+}
+.ir-stepper-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  z-index: 65;
+  width: min(860px, calc(100vw - 36px));
+  padding: 12px 14px;
+  border-radius: var(--radius-lg, var(--radius));
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.16);
+}
+.ir-stepper-pop-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.ir-quality-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.ir-quality-trigger.is-pass {
+  border-color: var(--success-border);
+  background: var(--success-bg);
+  color: var(--success-strong);
+}
+.ir-quality-trigger.is-warn {
+  border-color: var(--warning-border);
+  background: var(--warning-bg);
+  color: var(--warning-text);
+}
+.ir-qt-badge {
+  font-size: 11px;
+  font-weight: 600;
+}
+.ir-qm-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
 }
 .ir-stepper {
   list-style: none;
@@ -1673,7 +2028,7 @@ function formatShortTime(iso: string | null | undefined): string {
 }
 .ir-pi-head {
   display: grid;
-  grid-template-columns: minmax(220px, 1.8fr) 128px 136px 136px 86px 30px;
+  grid-template-columns: minmax(200px, 1.8fr) 114px 128px 128px 78px 124px 92px;
   gap: 8px;
   font-size: var(--fs-xs);
   color: var(--text-3);
@@ -1681,22 +2036,46 @@ function formatShortTime(iso: string | null | undefined): string {
 }
 .ir-pi-row {
   display: grid;
-  grid-template-columns: minmax(220px, 1.8fr) 128px 136px 136px 86px 30px;
+  grid-template-columns: minmax(200px, 1.8fr) 114px 128px 128px 78px 124px 92px;
   gap: 8px;
   align-items: center;
 }
-@media (max-width: 980px) {
+.ir-pi-row.is-generated {
+  background: color-mix(in srgb, var(--success-bg) 35%, transparent);
+  border-radius: var(--radius-sm);
+}
+.ir-pi-ops {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.ir-pi-confirm-btn {
+  padding: 0 9px;
+  white-space: nowrap;
+}
+.ir-pi-done-btn {
+  padding: 0 7px;
+  white-space: nowrap;
+  border-color: var(--success-border);
+  background: var(--success-bg);
+  color: var(--success-strong);
+}
+@media (max-width: 1120px) {
   .ir-pi-head {
     display: none;
   }
   .ir-pi-row {
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     padding: 8px;
     border: 1px solid var(--border-2);
     border-radius: var(--radius-sm);
   }
   .ir-pi-row > :first-child {
     grid-column: 1 / -1;
+  }
+  .ir-pi-ops {
+    justify-content: flex-start;
   }
 }
 

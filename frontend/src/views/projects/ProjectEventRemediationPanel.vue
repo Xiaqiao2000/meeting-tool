@@ -96,6 +96,24 @@ type DetailWorkspaceTab = 'report' | 'tasks'
 
 const detailWorkspaceTab = ref<DetailWorkspaceTab>('report')
 const quickAiTasksOpen = ref(false)
+const sharedPopoverOpen = ref(false)
+let sharedPopoverTimer: ReturnType<typeof setTimeout> | null = null
+
+function openSharedPopover() {
+  if (sharedPopoverTimer) {
+    clearTimeout(sharedPopoverTimer)
+    sharedPopoverTimer = null
+  }
+  sharedPopoverOpen.value = true
+}
+
+function scheduleCloseSharedPopover() {
+  if (sharedPopoverTimer) clearTimeout(sharedPopoverTimer)
+  sharedPopoverTimer = setTimeout(() => {
+    sharedPopoverOpen.value = false
+    sharedPopoverTimer = null
+  }, 200)
+}
 
 const listLoading = ref(true)
 const listError = ref('')
@@ -1511,6 +1529,10 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   unmounted = true
+  if (sharedPopoverTimer) {
+    clearTimeout(sharedPopoverTimer)
+    sharedPopoverTimer = null
+  }
   cancelRemHitsRequest()
   ++listReqSeq
   ++detailReqSeq
@@ -1538,38 +1560,6 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-else-if="detail" class="rem-detail-flow">
-        <!-- 跨项目共享横幅 -->
-        <div v-if="detail.projects.length > 1" class="rem-banner rem-banner-shared">
-          <div class="rem-banner-main">
-            <span class="tag tag-processing">
-              共享事件{{ detail.event.jira_key ? ` · ${detail.event.jira_key}` : '' }}
-            </span>
-            <span>
-              关联 <b>{{ detail.projects.length }}</b> 个项目，方案与待办状态实时同步。
-            </span>
-          </div>
-          <div v-if="otherLinkedProjects.length > 0" class="rem-linked-actions">
-            <button
-              v-for="op in linkedProjectsPager.items.value"
-              :key="`${op.id}-${op.event_id}`"
-              type="button"
-              class="btn btn-sm btn-primary"
-              @click="jumpToLinkedProject(op)"
-            >
-              切至「{{ op.name }}」 ›
-            </button>
-            <CompactPagination
-              v-if="linkedProjectsPager.totalPages.value > 1"
-              v-model:page="linkedProjectsPager.page.value"
-              :page-size="linkedProjectsPager.pageSize.value"
-              :total="linkedProjectsPager.total.value"
-              compact
-              hide-single-page
-              unit="个项目"
-            />
-          </div>
-        </div>
-
         <!-- 权限边界提示条 -->
         <div v-if="!detail.can_manage" class="rem-banner rem-banner-readonly">
           <div class="rem-banner-main">
@@ -1598,7 +1588,6 @@ onBeforeUnmount(() => {
             <div class="rem-detail-head-main">
               <div class="rem-title-row">
                 <button type="button" class="btn btn-sm" @click="backToList">‹ 返回事件列表</button>
-                <h2 class="rem-detail-title">{{ detail.event.title }}</h2>
                 <span
                   v-if="detail.event.level"
                   class="tag"
@@ -1610,6 +1599,54 @@ onBeforeUnmount(() => {
                   {{ detail.event.jira_key }}
                 </span>
                 <span v-else class="tag tag-default">人工登记 · 无 Jira Key</span>
+
+                <!-- 跨项目共享事件（隐藏式悬浮/点击气泡，不占顶栏高度） -->
+                <div
+                  v-if="detail.projects.length > 1"
+                  class="rem-shared-popover-host"
+                  @mouseenter="openSharedPopover"
+                  @mouseleave="scheduleCloseSharedPopover"
+                >
+                  <button
+                    type="button"
+                    class="btn btn-sm rem-shared-trigger"
+                    :aria-expanded="sharedPopoverOpen"
+                    @click="sharedPopoverOpen = !sharedPopoverOpen"
+                  >
+                    <span>共享事件 ({{ detail.projects.length }} 项目)</span>
+                    <span aria-hidden="true">▾</span>
+                  </button>
+                  <div
+                    v-show="sharedPopoverOpen"
+                    class="rem-shared-popover"
+                    role="region"
+                    aria-label="跨项目共享关联"
+                  >
+                    <div class="t-xs t-2 mb-2">
+                      关联 <b>{{ detail.projects.length }}</b> 个项目，方案与待办状态实时同步。
+                    </div>
+                    <div v-if="otherLinkedProjects.length > 0" class="rem-linked-actions">
+                      <button
+                        v-for="op in linkedProjectsPager.items.value"
+                        :key="`${op.id}-${op.event_id}`"
+                        type="button"
+                        class="btn btn-sm btn-primary"
+                        @click="jumpToLinkedProject(op)"
+                      >
+                        切至「{{ op.name }}」 ›
+                      </button>
+                      <CompactPagination
+                        v-if="linkedProjectsPager.totalPages.value > 1"
+                        v-model:page="linkedProjectsPager.page.value"
+                        :page-size="linkedProjectsPager.pageSize.value"
+                        :total="linkedProjectsPager.total.value"
+                        compact
+                        hide-single-page
+                        unit="个项目"
+                      />
+                    </div>
+                  </div>
+                </div>
               </div>
 
               <div class="rem-meta-strip">
@@ -1883,29 +1920,39 @@ onBeforeUnmount(() => {
 
         <!-- 工作区二：短期 / 长期整改待办与 Jira 跟进 -->
         <template v-else>
-        <!-- 统一 AI 辅助入口（保留用于沉淀项目经验与方案参考） -->
+        <!-- 统一 AI 辅助入口 + 悬浮显示整改周期按钮 -->
         <div v-if="selectedEventId && selectedEventId > 0" class="rem-ai-unified">
-          <div class="rem-ai-mode-bar" role="tablist" aria-label="事件 AI 辅助模式">
-            <button
-              type="button"
-              role="tab"
-              class="pill-btn"
-              :class="{ active: eventAiMode === 'event' }"
-              :aria-selected="eventAiMode === 'event'"
-              @click="eventAiMode = 'event'"
-            >
-              转沉淀项目经验
-            </button>
-            <button
-              type="button"
-              role="tab"
-              class="pill-btn"
-              :class="{ active: eventAiMode === 'remediation' }"
-              :aria-selected="eventAiMode === 'remediation'"
-              @click="eventAiMode = 'remediation'"
-            >
-              AI 拟定整改方案
-            </button>
+          <div class="rem-ai-mode-row">
+            <div class="rem-ai-mode-bar" role="tablist" aria-label="事件 AI 辅助模式">
+              <button
+                type="button"
+                role="tab"
+                class="pill-btn"
+                :class="{ active: eventAiMode === 'event' }"
+                :aria-selected="eventAiMode === 'event'"
+                @click="eventAiMode = 'event'"
+              >
+                转沉淀项目经验
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="pill-btn"
+                :class="{ active: eventAiMode === 'remediation' }"
+                :aria-selected="eventAiMode === 'remediation'"
+                @click="eventAiMode = 'remediation'"
+              >
+                AI 拟定整改方案
+              </button>
+            </div>
+            <UnifiedDateFilterBar
+              v-model="remDateFilter"
+              label="整改周期"
+              hover-popover
+              popover-align="right"
+              compact
+              @change="onRemDateFilterChange"
+            />
           </div>
           <AiWritingPanel
             v-if="eventAiMode === 'event'"
@@ -1936,14 +1983,16 @@ onBeforeUnmount(() => {
             @apply="onApplyRemediationDraft"
           />
         </div>
-
-        <!-- 整改待办日期筛选（详情视图，独立于故障发生时间） -->
-        <UnifiedDateFilterBar
-          v-model="remDateFilter"
-          label="整改待办日期"
-          compact
-          @change="onRemDateFilterChange"
-        />
+        <div v-else class="flex justify-end">
+          <UnifiedDateFilterBar
+            v-model="remDateFilter"
+            label="整改周期"
+            hover-popover
+            popover-align="right"
+            compact
+            @change="onRemDateFilterChange"
+          />
+        </div>
 
         <div
           v-if="isRemDateActive && remHitsError"
@@ -2110,14 +2159,6 @@ onBeforeUnmount(() => {
                   }}
                 </button>
               </div>
-            </div>
-
-            <div
-              v-else
-              class="rem-plan-summary"
-              :class="[planSec.type, { 'is-empty': !planSec.summaryText }]"
-            >
-              {{ planSec.summaryText || '暂未填写方案说明' }}
             </div>
 
             <!-- 方案待办表格 -->
@@ -2379,6 +2420,14 @@ onBeforeUnmount(() => {
             >
               高级筛选<template v-if="activeAdvancedFilterCount > 0"> ({{ activeAdvancedFilterCount }})</template>
             </button>
+
+            <UnifiedDateFilterBar
+              v-model="remDateFilter"
+              label="整改周期"
+              hover-popover
+              compact
+              @change="onRemDateFilterChange"
+            />
           </div>
 
           <div class="rem-filter-right">
@@ -2462,16 +2511,6 @@ onBeforeUnmount(() => {
           </button>
 
           <span v-if="dateRangeInvalid" class="t-xs t-error">开始日期不能晚于结束日期</span>
-        </div>
-
-        <!-- 统一整改待办日期筛选（与上方高级筛选中的事件发生日期完全独立） -->
-        <div class="rem-task-date-bar-wrap">
-          <UnifiedDateFilterBar
-            v-model="remDateFilter"
-            label="整改待办日期"
-            compact
-            @change="onRemDateFilterChange"
-          />
         </div>
 
         <div
@@ -3056,7 +3095,7 @@ onBeforeUnmount(() => {
 
 .rem-list-panel {
   padding: 0;
-  overflow: hidden;
+  overflow: visible;
 }
 
 .rem-filter-bar {
@@ -3713,10 +3752,47 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 8px;
 }
+.rem-ai-mode-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
 .rem-ai-mode-bar {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+.rem-shared-popover-host {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.rem-shared-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-color: var(--primary-border);
+  background: var(--primary-bg);
+  color: var(--primary-active, var(--primary));
+  white-space: nowrap;
+}
+.rem-shared-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 50;
+  min-width: 280px;
+  max-width: min(440px, calc(100vw - 32px));
+  padding: 10px 12px;
+  border-radius: var(--radius-lg, var(--radius));
+  border: 1px solid var(--primary-border);
+  background: var(--bg-card);
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
+}
+.mb-2 {
+  margin-bottom: 8px;
 }
 .ml-1 {
   margin-left: 4px;

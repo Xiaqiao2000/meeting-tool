@@ -14,6 +14,7 @@ import type {
   IncidentAiTasksResponse,
   IncidentBatchTasksResponse,
   IncidentPlanItem,
+  IncidentPlanItemTaskResponse,
   IncidentTimelineEntry,
   JiraCreateOptions,
   JiraStatusRecord,
@@ -1346,6 +1347,29 @@ export const api = {
     return apiRequest<IncidentBatchTasksResponse>(
       `/api/projects/${Number(projectId)}/events/${Number(eventId)}/report/batch-tasks`,
       { method: 'POST', body: { tasks } }
+    )
+  },
+  createIncidentPlanItemTask(
+    projectId: number,
+    eventId: number,
+    payload: {
+      version?: number
+      plan: EventRemediationPlanType
+      index?: number
+      item: {
+        title: string
+        assignee: string
+        start_date: string
+        end_date: string
+        priority: TodoPriority
+        jira_key?: string
+      }
+      create_jira?: boolean
+    }
+  ) {
+    return apiRequest<IncidentPlanItemTaskResponse>(
+      `/api/projects/${Number(projectId)}/events/${Number(eventId)}/report/plan-item-task`,
+      { method: 'POST', body: payload }
     )
   },
   incidentReportExportUrl(projectId: number, eventId: number, format: 'md' | 'docx' = 'md') {

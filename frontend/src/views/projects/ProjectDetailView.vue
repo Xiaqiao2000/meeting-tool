@@ -132,6 +132,15 @@ let projectRequestSeq = 0
 type DetailTab = 'events' | 'milestones' | 'summaries' | 'board' | 'overview' | 'timeline'
 const activeTab = ref<DetailTab>('milestones')
 const initializedTab = ref(false)
+const headerExpanded = ref(false)
+const activeTabLabel = computed(() => {
+  if (activeTab.value === 'events') return `事件 (${project.value?.event_count ?? 0})`
+  if (activeTab.value === 'milestones') return `里程碑与待办 (${rawAllTodos.value.length})`
+  if (activeTab.value === 'summaries') return '项目总结'
+  if (activeTab.value === 'board') return '项目留言板'
+  if (activeTab.value === 'overview') return '概览'
+  return '时间线'
+})
 const selectedRemediationEventId = computed<number | null>(() =>
   parsePositiveIntQuery(route.query.event)
 )
@@ -176,6 +185,7 @@ function buildProjectTabQuery(tab: DetailTab, eventId: number | null = null): Re
 
 function selectDetailTab(tab: DetailTab) {
   activeTab.value = tab
+  headerExpanded.value = false
   void router.replace({
     path: `/projects/${projectId.value}`,
     query: buildProjectTabQuery(tab, null)
@@ -1592,6 +1602,7 @@ watch(
     jiraModalOpen.value = false
     singleJiraTodo.value = null
     healthReasonsOpen.value = false
+    headerExpanded.value = false
     msPagination.resetPage()
     msTodoPagination.reset()
     overviewMsPagination.resetPage()
@@ -1681,282 +1692,330 @@ onBeforeUnmount(() => {
     </div>
 
     <template v-else>
-      <!-- 项目头部概览卡片（合并页头、核心信息与健康指标） -->
-      <section class="proj-hero-card" aria-label="项目概览">
-        <div class="proj-hero-top">
-          <div class="t-xs t-3 proj-hero-crumb">
-            <RouterLink :to="returnPath">‹ {{ returnLabel }}</RouterLink>
-            <span class="crumb-sep">/</span>
-            <span class="t-2">{{ store.groupName(project.group_id) }}</span>
-            <span class="crumb-sep">/</span>
-            <span class="t-1">{{ project.name }}</span>
-          </div>
-
-          <div class="flex items-center gap-2 project-header-actions">
-            <button
-              type="button"
-              class="btn btn-sm btn-ai-summary"
-              title="调用工具助手一键总结该项目（里程碑、待办、临期、逾期与行动建议）"
-              @click="store.requestProjectSummary(project)"
-            >
-              <AiMark style="width: 13px; height: 13px" />
-              <span>一键总结</span>
-            </button>
-            <a class="btn btn-sm btn-file-export" :href="api.projectExportUrl(project.id)" download>项目导出</a>
-            <RouterLink :to="timelineLocation" class="btn btn-sm">
-              项目时间线
-            </RouterLink>
-            <button
-              v-if="store.canEditProjectMeta(project)"
-              type="button"
-              class="btn btn-sm"
-              @click="projectDrawerOpen = true"
-            >
-              编辑项目
-            </button>
-            <button
-              v-if="store.canDeleteProject(project)"
-              type="button"
-              class="btn btn-sm btn-danger"
-              @click="openDeleteProjectModal"
-            >
-              删除项目
-            </button>
-          </div>
+      <!-- 默认向上收起的紧凑顶条：点击展开项目头部概览与导航页签，未展开时主内容直接上顶 -->
+      <div class="proj-compact-dock" :class="{ 'is-expanded': headerExpanded }">
+        <div class="pcd-left">
+          <RouterLink :to="returnPath" class="pcd-back">‹ {{ returnLabel }}</RouterLink>
+          <span class="crumb-sep">/</span>
+          <button
+            type="button"
+            class="pcd-title-trigger"
+            :aria-expanded="headerExpanded"
+            title="点击展开或收起项目详情头部与导航页签"
+            @click="headerExpanded = !headerExpanded"
+          >
+            <span class="pcd-name ellipsis">{{ project.name }}</span>
+            <span class="tag pcd-tab-tag">{{ activeTabLabel }}</span>
+            <span
+              v-if="projectHealth && projectHealth.level !== 'normal'"
+              class="health-dot"
+              :class="`hd-${projectHealth.level}`"
+              :title="`健康度：${projectHealth.label}`"
+            />
+          </button>
         </div>
+        <div class="pcd-right">
+          <button
+            v-if="!headerExpanded"
+            type="button"
+            class="btn btn-sm btn-ai-summary"
+            title="调用工具助手一键总结该项目（里程碑、待办、临期、逾期与行动建议）"
+            @click="store.requestProjectSummary(project)"
+          >
+            <AiMark style="width: 13px; height: 13px" />
+            <span>一键总结</span>
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm pcd-toggle-btn"
+            :class="{ active: headerExpanded }"
+            :aria-expanded="headerExpanded"
+            @click="headerExpanded = !headerExpanded"
+          >
+            <span>{{ headerExpanded ? '收起头部' : '项目头部与页签' }}</span>
+            <span class="pcd-caret" :class="{ open: headerExpanded }" aria-hidden="true">▾</span>
+          </button>
+        </div>
+      </div>
 
-        <div class="proj-hero-main">
-          <div class="proj-hero-identity">
-            <div class="flex items-center gap-2 flex-wrap">
-              <h1 class="t-h1 proj-hero-title">{{ project.name }}</h1>
-              <span v-if="isEventsProject" class="tag tag-processing">事件维护</span>
-              <span class="tag" :class="projectStatusTagClass(project.status)">
-                {{ projectStatusLabel(project.status) }}
-              </span>
+      <!-- 隐藏式项目头部概览卡片 + 顶部标签页签（点击上方触发条展开） -->
+      <div v-if="headerExpanded" class="proj-header-collapsible">
+        <section class="proj-hero-card" aria-label="项目概览">
+          <div class="proj-hero-top">
+            <div class="t-xs t-3 proj-hero-crumb">
+              <RouterLink :to="returnPath">‹ {{ returnLabel }}</RouterLink>
+              <span class="crumb-sep">/</span>
+              <span class="t-2">{{ store.groupName(project.group_id) }}</span>
+              <span class="crumb-sep">/</span>
+              <span class="t-1">{{ project.name }}</span>
+            </div>
+
+            <div class="flex items-center gap-2 project-header-actions">
               <button
-                v-if="projectHealth"
                 type="button"
-                class="detail-health-badge"
-                :class="`dhb-${projectHealth.level}`"
-                :aria-expanded="healthReasonsOpen"
-                :title="projectHealth.reasons.join('；')"
-                @click="healthReasonsOpen = !healthReasonsOpen"
+                class="btn btn-sm btn-ai-summary"
+                title="调用工具助手一键总结该项目（里程碑、待办、临期、逾期与行动建议）"
+                @click="store.requestProjectSummary(project)"
               >
+                <AiMark style="width: 13px; height: 13px" />
+                <span>一键总结</span>
+              </button>
+              <a class="btn btn-sm btn-file-export" :href="api.projectExportUrl(project.id)" download>项目导出</a>
+              <RouterLink :to="timelineLocation" class="btn btn-sm">
+                项目时间线
+              </RouterLink>
+              <button
+                v-if="store.canEditProjectMeta(project)"
+                type="button"
+                class="btn btn-sm"
+                @click="projectDrawerOpen = true"
+              >
+                编辑项目
+              </button>
+              <button
+                v-if="store.canDeleteProject(project)"
+                type="button"
+                class="btn btn-sm btn-danger"
+                @click="openDeleteProjectModal"
+              >
+                删除项目
+              </button>
+            </div>
+          </div>
+
+          <div class="proj-hero-main">
+            <div class="proj-hero-identity">
+              <div class="flex items-center gap-2 flex-wrap">
+                <h1 class="t-h1 proj-hero-title">{{ project.name }}</h1>
+                <span v-if="isEventsProject" class="tag tag-processing">事件维护</span>
+                <span class="tag" :class="projectStatusTagClass(project.status)">
+                  {{ projectStatusLabel(project.status) }}
+                </span>
+                <button
+                  v-if="projectHealth"
+                  type="button"
+                  class="detail-health-badge"
+                  :class="`dhb-${projectHealth.level}`"
+                  :aria-expanded="healthReasonsOpen"
+                  :title="projectHealth.reasons.join('；')"
+                  @click="healthReasonsOpen = !healthReasonsOpen"
+                >
+                  <span
+                    class="health-dot"
+                    :class="`hd-${projectHealth.level}`"
+                    aria-hidden="true"
+                  />
+                  <span>健康度：{{ projectHealth.label }}</span>
+                  <span
+                    class="dhb-caret"
+                    :class="{ open: healthReasonsOpen }"
+                    aria-hidden="true"
+                  >
+                    ▾
+                  </span>
+                </button>
+              </div>
+
+              <div class="proj-hero-meta">
+                <span class="ph-meta-item">
+                  <span class="ph-meta-lbl">所属分组</span>
+                  <b>{{ store.groupName(project.group_id) }}</b>
+                </span>
+                <span class="ph-meta-dot" aria-hidden="true">·</span>
+                <span class="ph-meta-item">
+                  <span class="ph-meta-lbl">汇报人</span>
+                  <b>{{ store.personName(project.reporter) }}</b>
+                </span>
+                <span class="ph-meta-dot" aria-hidden="true">·</span>
+                <span class="ph-meta-item" :title="followersDisplay(project.followers).full">
+                  <span class="ph-meta-lbl">跟进人 ({{ project.followers.length }})</span>
+                  <b>{{ followersDisplay(project.followers).short }}</b>
+                </span>
+                <span class="ph-meta-dot" aria-hidden="true">·</span>
+                <span class="ph-meta-item">
+                  <span class="ph-meta-lbl">计划起止</span>
+                  <b class="t-num">
+                    {{
+                      project.start_date || project.end_date
+                        ? `${project.start_date || '—'} ~ ${project.end_date || '—'}`
+                        : '未设置'
+                    }}
+                  </b>
+                </span>
+              </div>
+            </div>
+
+            <dl class="proj-hero-kpis" :class="{ 'is-events': isEventsProject }">
+              <template v-if="isEventsProject">
+                <div class="ph-kpi-cell">
+                  <dt>事件总数</dt>
+                  <dd class="t-num" :class="{ 't-primary': (project.event_count ?? 0) > 0 }">
+                    <strong>{{ project.event_count ?? 0 }}</strong> <span class="ph-kpi-unit">条</span>
+                  </dd>
+                </div>
+                <div class="ph-kpi-cell">
+                  <dt>最近更新</dt>
+                  <dd class="t-num ph-kpi-time" :class="{ 't-3': !project.last_event_at }">
+                    {{ project.last_event_at ? formatDateTime(project.last_event_at) : '暂无更新' }}
+                  </dd>
+                </div>
+                <div v-if="project.event_system_ids && project.event_system_ids.length > 0" class="ph-kpi-cell">
+                  <dt>关联系统 ID</dt>
+                  <dd class="flex gap-1 flex-wrap mt-1">
+                    <span
+                      v-for="sid in project.event_system_ids"
+                      :key="sid"
+                      class="tag tag-processing t-num"
+                    >
+                      {{ sid }}
+                    </span>
+                  </dd>
+                </div>
+              </template>
+              <template v-else>
+                <div class="ph-kpi-cell">
+                  <dt>完成率 ({{ projectStats.done }}/{{ projectStats.total }})</dt>
+                  <dd class="ph-kpi-bar">
+                    <ProgressBar :rate="projectRate" width="68px" />
+                  </dd>
+                </div>
+                <div class="ph-kpi-cell">
+                  <dt>逾期</dt>
+                  <dd class="t-num" :class="{ 't-error': projectStats.overdue > 0 }">
+                    <strong>{{ projectStats.overdue }}</strong> <span class="ph-kpi-unit">条</span>
+                  </dd>
+                </div>
+                <div class="ph-kpi-cell">
+                  <dt>阻塞</dt>
+                  <dd
+                    class="t-num"
+                    :style="{ color: projectStats.blocked > 0 ? 'var(--warning-text)' : undefined }"
+                  >
+                    <strong>{{ projectStats.blocked }}</strong> <span class="ph-kpi-unit">条</span>
+                  </dd>
+                </div>
+              </template>
+            </dl>
+          </div>
+
+          <div v-if="project.risk" class="info-risk proj-hero-risk">
+            <span class="t-xs">⚠ 风险与需协调：</span>
+            <span>{{ project.risk }}</span>
+          </div>
+
+          <div
+            v-if="healthReasonsOpen && projectHealth"
+            class="detail-health-panel proj-hero-health-panel"
+            :class="`dhp-${projectHealth.level}`"
+            role="region"
+            aria-label="项目健康度判断依据"
+          >
+            <div class="dhp-hd">
+              <span class="dhp-title">
                 <span
                   class="health-dot"
                   :class="`hd-${projectHealth.level}`"
                   aria-hidden="true"
                 />
-                <span>健康度：{{ projectHealth.label }}</span>
-                <span
-                  class="dhb-caret"
-                  :class="{ open: healthReasonsOpen }"
-                  aria-hidden="true"
-                >
-                  ▾
-                </span>
-              </button>
-            </div>
-
-            <div class="proj-hero-meta">
-              <span class="ph-meta-item">
-                <span class="ph-meta-lbl">所属分组</span>
-                <b>{{ store.groupName(project.group_id) }}</b>
+                <span>健康度判断依据（{{ projectHealth.label }}）</span>
               </span>
-              <span class="ph-meta-dot" aria-hidden="true">·</span>
-              <span class="ph-meta-item">
-                <span class="ph-meta-lbl">汇报人</span>
-                <b>{{ store.personName(project.reporter) }}</b>
-              </span>
-              <span class="ph-meta-dot" aria-hidden="true">·</span>
-              <span class="ph-meta-item" :title="followersDisplay(project.followers).full">
-                <span class="ph-meta-lbl">跟进人 ({{ project.followers.length }})</span>
-                <b>{{ followersDisplay(project.followers).short }}</b>
-              </span>
-              <span class="ph-meta-dot" aria-hidden="true">·</span>
-              <span class="ph-meta-item">
-                <span class="ph-meta-lbl">计划起止</span>
-                <b class="t-num">
+              <div class="flex items-center gap-3">
+                <span v-if="projectHealth.daysSinceUpdate !== null" class="dhp-age t-num">
                   {{
-                    project.start_date || project.end_date
-                      ? `${project.start_date || '—'} ~ ${project.end_date || '—'}`
-                      : '未设置'
+                    projectHealth.daysSinceUpdate <= 0
+                      ? '今天已更新'
+                      : `距上次更新 ${projectHealth.daysSinceUpdate} 天`
                   }}
-                </b>
-              </span>
-            </div>
-          </div>
-
-          <dl class="proj-hero-kpis" :class="{ 'is-events': isEventsProject }">
-            <template v-if="isEventsProject">
-              <div class="ph-kpi-cell">
-                <dt>事件总数</dt>
-                <dd class="t-num" :class="{ 't-primary': (project.event_count ?? 0) > 0 }">
-                  <strong>{{ project.event_count ?? 0 }}</strong> <span class="ph-kpi-unit">条</span>
-                </dd>
-              </div>
-              <div class="ph-kpi-cell">
-                <dt>最近更新</dt>
-                <dd class="t-num ph-kpi-time" :class="{ 't-3': !project.last_event_at }">
-                  {{ project.last_event_at ? formatDateTime(project.last_event_at) : '暂无更新' }}
-                </dd>
-              </div>
-              <div v-if="project.event_system_ids && project.event_system_ids.length > 0" class="ph-kpi-cell">
-                <dt>关联系统 ID</dt>
-                <dd class="flex gap-1 flex-wrap mt-1">
-                  <span
-                    v-for="sid in project.event_system_ids"
-                    :key="sid"
-                    class="tag tag-processing t-num"
-                  >
-                    {{ sid }}
-                  </span>
-                </dd>
-              </div>
-            </template>
-            <template v-else>
-              <div class="ph-kpi-cell">
-                <dt>完成率 ({{ projectStats.done }}/{{ projectStats.total }})</dt>
-                <dd class="ph-kpi-bar">
-                  <ProgressBar :rate="projectRate" width="68px" />
-                </dd>
-              </div>
-              <div class="ph-kpi-cell">
-                <dt>逾期</dt>
-                <dd class="t-num" :class="{ 't-error': projectStats.overdue > 0 }">
-                  <strong>{{ projectStats.overdue }}</strong> <span class="ph-kpi-unit">条</span>
-                </dd>
-              </div>
-              <div class="ph-kpi-cell">
-                <dt>阻塞</dt>
-                <dd
-                  class="t-num"
-                  :style="{ color: projectStats.blocked > 0 ? 'var(--warning-text)' : undefined }"
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-text btn-sm dhp-close"
+                  @click="healthReasonsOpen = false"
                 >
-                  <strong>{{ projectStats.blocked }}</strong> <span class="ph-kpi-unit">条</span>
-                </dd>
+                  收起
+                </button>
               </div>
-            </template>
-          </dl>
-        </div>
-
-        <div v-if="project.risk" class="info-risk proj-hero-risk">
-          <span class="t-xs">⚠ 风险与需协调：</span>
-          <span>{{ project.risk }}</span>
-        </div>
-
-        <div
-          v-if="healthReasonsOpen && projectHealth"
-          class="detail-health-panel proj-hero-health-panel"
-          :class="`dhp-${projectHealth.level}`"
-          role="region"
-          aria-label="项目健康度判断依据"
-        >
-          <div class="dhp-hd">
-            <span class="dhp-title">
-              <span
-                class="health-dot"
-                :class="`hd-${projectHealth.level}`"
-                aria-hidden="true"
-              />
-              <span>健康度判断依据（{{ projectHealth.label }}）</span>
-            </span>
-            <div class="flex items-center gap-3">
-              <span v-if="projectHealth.daysSinceUpdate !== null" class="dhp-age t-num">
-                {{
-                  projectHealth.daysSinceUpdate <= 0
-                    ? '今天已更新'
-                    : `距上次更新 ${projectHealth.daysSinceUpdate} 天`
-                }}
-              </span>
-              <button
-                type="button"
-                class="btn btn-text btn-sm dhp-close"
-                @click="healthReasonsOpen = false"
-              >
-                收起
-              </button>
             </div>
+            <ul v-if="projectHealth.reasons.length > 0" class="dhp-list">
+              <li v-for="(reason, rIdx) in projectHealth.reasons" :key="rIdx">
+                {{ reason }}
+              </li>
+            </ul>
+            <div v-else class="t-xs t-3">暂无具体判断依据</div>
           </div>
-          <ul v-if="projectHealth.reasons.length > 0" class="dhp-list">
-            <li v-for="(reason, rIdx) in projectHealth.reasons" :key="rIdx">
-              {{ reason }}
-            </li>
-          </ul>
-          <div v-else class="t-xs t-3">暂无具体判断依据</div>
+        </section>
+
+        <!-- 顶部标签切换 -->
+        <div class="tabs detail-tabs" role="tablist" aria-label="项目详情视图切换">
+          <button
+            v-if="isEventsProject"
+            type="button"
+            role="tab"
+            class="tab"
+            :class="{ active: activeTab === 'events' }"
+            :aria-selected="activeTab === 'events'"
+            @click="selectDetailTab('events')"
+          >
+            事件 ({{ project.event_count ?? 0 }})
+          </button>
+          <button
+            v-else
+            type="button"
+            role="tab"
+            class="tab"
+            :class="{ active: activeTab === 'milestones' }"
+            :aria-selected="activeTab === 'milestones'"
+            @click="selectDetailTab('milestones')"
+          >
+            里程碑与待办 ({{ rawAllTodos.length }})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="tab"
+            :class="{ active: activeTab === 'summaries' }"
+            :aria-selected="activeTab === 'summaries'"
+            @click="selectDetailTab('summaries')"
+          >
+            项目总结
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="tab"
+            :class="{ active: activeTab === 'board' }"
+            :aria-selected="activeTab === 'board'"
+            @click="selectDetailTab('board')"
+          >
+            项目留言板
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="tab"
+            :class="{ active: activeTab === 'overview' }"
+            :aria-selected="activeTab === 'overview'"
+            @click="selectDetailTab('overview')"
+          >
+            概览
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="tab"
+            :class="{ active: activeTab === 'timeline' }"
+            :aria-selected="activeTab === 'timeline'"
+            @click="selectDetailTab('timeline')"
+          >
+            时间线
+          </button>
         </div>
-      </section>
+      </div>
 
       <div v-if="showLiveHostBanner && liveHostMeeting" class="live-host-banner">
         本项目在您主持的「{{ liveHostMeeting.title }}」议程中。
         <template v-if="isEventsProject">会中可为已有整改待办代建 Jira。</template>
         <template v-else>会中可新增里程碑，新建、编辑、转交或完成待办，也可为项目成员代建 Jira。</template>
-      </div>
-
-      <!-- 顶部标签切换 -->
-      <div class="tabs detail-tabs" role="tablist" aria-label="项目详情视图切换">
-        <button
-          v-if="isEventsProject"
-          type="button"
-          role="tab"
-          class="tab"
-          :class="{ active: activeTab === 'events' }"
-          :aria-selected="activeTab === 'events'"
-          @click="selectDetailTab('events')"
-        >
-          事件 ({{ project.event_count ?? 0 }})
-        </button>
-        <button
-          v-else
-          type="button"
-          role="tab"
-          class="tab"
-          :class="{ active: activeTab === 'milestones' }"
-          :aria-selected="activeTab === 'milestones'"
-          @click="selectDetailTab('milestones')"
-        >
-          里程碑与待办 ({{ rawAllTodos.length }})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="tab"
-          :class="{ active: activeTab === 'summaries' }"
-          :aria-selected="activeTab === 'summaries'"
-          @click="selectDetailTab('summaries')"
-        >
-          项目总结
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="tab"
-          :class="{ active: activeTab === 'board' }"
-          :aria-selected="activeTab === 'board'"
-          @click="selectDetailTab('board')"
-        >
-          项目留言板
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="tab"
-          :class="{ active: activeTab === 'overview' }"
-          :aria-selected="activeTab === 'overview'"
-          @click="selectDetailTab('overview')"
-        >
-          概览
-        </button>
-        <button
-          type="button"
-          role="tab"
-          class="tab"
-          :class="{ active: activeTab === 'timeline' }"
-          :aria-selected="activeTab === 'timeline'"
-          @click="selectDetailTab('timeline')"
-        >
-          时间线
-        </button>
       </div>
 
       <!-- ==================== 标签页 0：事件 ==================== -->
@@ -1991,6 +2050,13 @@ onBeforeUnmount(() => {
               </div>
               <input v-model="todoKeyword" type="search" class="input input-sm todo-search"
                 aria-label="搜索待办、Jira 单号、里程碑或跟进人" placeholder="待办、Jira 单号、里程碑或跟进人" />
+              <UnifiedDateFilterBar
+                v-model="todoDateFilter"
+                label="任务日期"
+                hover-popover
+                compact
+                @change="onTodoDateFilterChange"
+              />
             </div>
             <div class="flex gap-2 ms-toolbar-actions">
               <button
@@ -2030,15 +2096,6 @@ onBeforeUnmount(() => {
                 {{ selectedJiraButtonLabel }}
               </button>
             </div>
-          </div>
-
-          <div class="ms-toolbar-date-row">
-            <UnifiedDateFilterBar
-              v-model="todoDateFilter"
-              label="任务日期"
-              compact
-              @change="onTodoDateFilterChange"
-            />
           </div>
         </div>
 
@@ -3074,13 +3131,101 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
 }
 
+/* ==================== 紧凑顶条与可折叠项目头部 ==================== */
+.proj-compact-dock {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2) var(--sp-3);
+  padding: 6px var(--sp-3);
+  margin-bottom: var(--sp-3);
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-1);
+  flex-wrap: wrap;
+}
+.proj-compact-dock.is-expanded {
+  margin-bottom: var(--sp-2);
+  border-color: var(--primary-border);
+}
+.pcd-left,
+.pcd-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.pcd-back {
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  text-decoration: none;
+  white-space: nowrap;
+}
+.pcd-back:hover {
+  color: var(--primary);
+}
+.pcd-title-trigger {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 2px 6px;
+  border-radius: var(--radius-sm);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  cursor: pointer;
+  color: var(--text-1);
+  transition: background-color 0.14s ease;
+}
+.pcd-title-trigger:hover {
+  background: var(--bg-hover, var(--bg-page));
+}
+.pcd-name {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  max-width: min(360px, 42vw);
+}
+.pcd-tab-tag {
+  background: var(--primary-bg);
+  border-color: var(--primary-border);
+  color: var(--primary-active, var(--primary));
+  font-size: 11px;
+}
+.pcd-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.pcd-toggle-btn.active {
+  border-color: var(--primary-border);
+  background: var(--primary-bg);
+  color: var(--primary-active, var(--primary));
+}
+.pcd-caret {
+  font-size: 11px;
+  transition: transform 0.16s ease;
+}
+.pcd-caret.open {
+  transform: rotate(180deg);
+}
+.proj-header-collapsible {
+  margin-bottom: var(--sp-3);
+}
+.proj-header-collapsible .detail-tabs {
+  margin-bottom: 0;
+}
+
 /* ==================== 项目头部概览卡片 ==================== */
 .proj-hero-card {
   background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   padding: var(--sp-4) var(--sp-5);
-  margin-bottom: var(--sp-4);
+  margin-bottom: var(--sp-3);
   box-shadow: var(--shadow-1);
   display: flex;
   flex-direction: column;

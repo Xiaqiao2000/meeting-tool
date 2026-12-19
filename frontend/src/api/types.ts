@@ -226,6 +226,10 @@ export interface IncidentPlanItem {
   start_date: string
   end_date: string
   priority: TodoPriority
+  jira_key?: string
+  task_id?: number | null
+  sync_state?: string
+  jira_status?: string
 }
 
 export interface IncidentReportData {
@@ -316,6 +320,15 @@ export interface IncidentBatchTasksResponse {
   jira_skipped: Array<{ task_id: number; title: string; reason: string }>
   jira_gateway: boolean
   jira_create_configured: boolean
+  detail: EventRemediationDetail
+}
+
+export interface IncidentPlanItemTaskResponse {
+  task: EventRemediationTask
+  jira_queued: boolean
+  jira_bound: boolean
+  jira_skipped_reason: string
+  jira_gateway: boolean
   detail: EventRemediationDetail
 }
 

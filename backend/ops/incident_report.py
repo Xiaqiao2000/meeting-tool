@@ -87,8 +87,17 @@ def _default_owner_pair(event, case=None):
     return "", ""
 
 
-def normalize_plan_items(raw_items, *, default_assignee="", default_assignee_name="", default_start="", default_end="", default_priority="medium"):
-    """Normalize structured plan items: title(事), assignee(跟进人), start_date(开始时间), end_date(结束时间), priority."""
+def normalize_plan_items(
+    raw_items,
+    *,
+    default_assignee="",
+    default_assignee_name="",
+    default_start="",
+    default_end="",
+    default_priority="medium",
+    valid_task_ids=None,
+):
+    """Normalize structured plan items: title(事), assignee(跟进人), start_date, end_date, priority, optional jira_key & task_id."""
     if not isinstance(raw_items, list):
         return []
     by_user, by_name = _people_lookup()
@@ -102,10 +111,15 @@ def normalize_plan_items(raw_items, *, default_assignee="", default_assignee_nam
         start_d = _safe_iso_date(row.get("start_date"))
         end_d = _safe_iso_date(row.get("end_date") or row.get("due_date"))
         prio = row.get("priority") if row.get("priority") in ("urgent", "high", "medium", "low") else default_priority
-        if not title and not raw_assignee and not start_d and not end_d:
+        jira_key = _clean_str(row.get("jira_key"), 100)
+        raw_tid = row.get("task_id")
+        task_id = raw_tid if isinstance(raw_tid, int) and not isinstance(raw_tid, bool) and raw_tid > 0 else None
+        if task_id is not None and valid_task_ids is not None and task_id not in valid_task_ids:
+            task_id = None
+        if not title and not raw_assignee and not start_d and not end_d and not jira_key:
             continue
 
-        # Resolve assignee username & display name gracefully
+        # Resolve assignee username & display name gracefully (preserve blank when no default is requested)
         resolved_user = ""
         resolved_name = ""
         if raw_assignee in by_user:
@@ -116,20 +130,24 @@ def normalize_plan_items(raw_items, *, default_assignee="", default_assignee_nam
             resolved_user, resolved_name = by_name[raw_name]
         elif raw_assignee:
             resolved_user, resolved_name = raw_assignee, (raw_name or raw_assignee)
-        else:
+        elif default_assignee:
             resolved_user, resolved_name = default_assignee, (default_assignee_name or by_user.get(default_assignee, default_assignee))
 
         if start_d and end_d and start_d > end_d:
             end_d = start_d
 
-        out.append({
+        item_out = {
             "title": title,
             "assignee": resolved_user,
             "assignee_name": resolved_name,
             "start_date": start_d or default_start,
             "end_date": end_d or default_end,
             "priority": prio,
-        })
+            "jira_key": jira_key,
+        }
+        if task_id is not None:
+            item_out["task_id"] = task_id
+        out.append(item_out)
     return out
 
 
@@ -140,15 +158,25 @@ def format_plan_items_text(items):
         title = _clean_str(item.get("title"), 200)
         if not title:
             continue
-        who = _clean_str(item.get("assignee_name") or item.get("assignee"), 80) or "待指派"
-        sd = _clean_str(item.get("start_date"), 20) or "待定"
-        ed = _clean_str(item.get("end_date"), 20) or "待定"
-        lines.append(f"{idx}、事项：{title}｜跟进人：{who}｜开始时间：{sd}｜结束时间：{ed}")
+        who = _clean_str(item.get("assignee_name") or item.get("assignee"), 80)
+        sd = _clean_str(item.get("start_date"), 20)
+        ed = _clean_str(item.get("end_date"), 20)
+        jira_key = _clean_str(item.get("jira_key"), 100)
+        parts = [f"{idx}、事项：{title}"]
+        if who:
+            parts.append(f"跟进人：{who}")
+        if sd:
+            parts.append(f"开始时间：{sd}")
+        if ed:
+            parts.append(f"结束时间：{ed}")
+        if jira_key:
+            parts.append(f"Jira：{jira_key}")
+        lines.append("｜".join(parts))
     return "\n".join(lines)[:4000]
 
 
 def parse_plan_text_to_items(raw_text, *, default_assignee="", default_assignee_name="", default_start="", default_end="", default_priority="medium"):
-    """Parse either standardized `事项｜跟进人｜开始时间｜结束时间` lines or plain numbered lines into structured items."""
+    """Parse either standardized `事项｜跟进人｜开始时间｜结束时间｜Jira` lines or plain numbered lines into structured items."""
     text = _clean_str(raw_text, 4000)
     if not text:
         return []
@@ -163,6 +191,7 @@ def parse_plan_text_to_items(raw_text, *, default_assignee="", default_assignee_
             who = ""
             sd = ""
             ed = ""
+            jira_key = ""
             for part in parts:
                 if re.match(r"^(?:事项|事|内容|任务)[：:]", part):
                     title = re.sub(r"^(?:事项|事|内容|任务)[：:]\s*", "", part).strip()
@@ -174,6 +203,10 @@ def parse_plan_text_to_items(raw_text, *, default_assignee="", default_assignee_
                     sd = _safe_iso_date(part)
                 elif re.match(r"^(?:结束时间|结束日期|截止时间|截止日期|完成时间)[：:]", part):
                     ed = _safe_iso_date(part)
+                elif re.match(r"^(?:jira|jira任务|jira单号)[：:]", part, re.IGNORECASE):
+                    jira_key = re.sub(r"^(?:jira|jira任务|jira单号)[：:]\s*", "", part, flags=re.IGNORECASE).strip()
+                    if jira_key in ("—", "-", "无"):
+                        jira_key = ""
                 elif not title:
                     title = part
             if title:
@@ -183,6 +216,7 @@ def parse_plan_text_to_items(raw_text, *, default_assignee="", default_assignee_
                     "start_date": sd,
                     "end_date": ed,
                     "priority": default_priority,
+                    "jira_key": jira_key,
                 })
         else:
             raw_rows.append({
@@ -191,6 +225,7 @@ def parse_plan_text_to_items(raw_text, *, default_assignee="", default_assignee_
                 "start_date": "",
                 "end_date": "",
                 "priority": default_priority,
+                "jira_key": "",
             })
     return normalize_plan_items(
         raw_rows,
@@ -417,55 +452,65 @@ def seed_report_from_event(event, existing_short="", existing_long=""):
     }
 
 
-def normalized_report(event, case):
+def _enrich_plan_items_with_tasks(items, task_map):
+    """Sync live RemediationTask / RemediationJira status back onto plan items linked via task_id."""
+    enriched = []
+    for it in items or []:
+        row = dict(it)
+        tid = row.get("task_id")
+        if tid and tid in task_map:
+            t = task_map[tid]
+            job = getattr(t, "jira", None)
+            row["task_id"] = t.pk
+            row["sync_state"] = job.state if job else "unlinked"
+            row["jira_status"] = job.jira_status if job else ""
+            if job and job.jira_key:
+                row["jira_key"] = job.jira_key
+        elif tid is not None:
+            # Linked remediation task was deleted; release binding so the row can generate again
+            row.pop("task_id", None)
+            row["sync_state"] = ""
+            row["jira_status"] = ""
+        enriched.append(row)
+    return enriched
+
+
+def normalized_report(event, case, *, tasks=None):
     """Return a complete 7-section report payload with structured short_plan_items & long_plan_items."""
     raw = case.report_data if (case and isinstance(case.report_data, dict)) else {}
     short_val = (case.short_plan if case else "") or raw.get("short_plan") or ""
     long_val = (case.long_plan if case else "") or raw.get("long_plan") or ""
-    today = timezone.localdate()
-    today_iso = today.isoformat()
-    short_end_iso = (today + timedelta(days=7)).isoformat()
-    long_end_iso = (today + timedelta(days=30)).isoformat()
-    def_user, def_name = _default_owner_pair(event, case)
 
     if not raw or not any(raw.get(k) for k in ("scenario", "conclusion", "handling", "impact_scope")):
         seeded = seed_report_from_event(event, existing_short=short_val, existing_long=long_val)
         return {**seeded, **{k: v for k, v in raw.items() if v not in (None, "", [])}}
 
+    if tasks is None and case and case.pk:
+        tasks = list(case.tasks.select_related("jira"))
+    task_map = {t.pk: t for t in (tasks or [])}
+
+    # Preserve blank assignee / start_date / end_date on user-edited items (supports idea-only draft saving).
     short_items = normalize_plan_items(
         raw.get("short_plan_items"),
-        default_assignee=def_user,
-        default_assignee_name=def_name,
-        default_start=today_iso,
-        default_end=short_end_iso,
         default_priority="high",
     )
-    if not short_items and short_val:
+    if not short_items and short_val and "short_plan_items" not in raw:
         short_items = parse_plan_text_to_items(
             short_val,
-            default_assignee=def_user,
-            default_assignee_name=def_name,
-            default_start=today_iso,
-            default_end=short_end_iso,
             default_priority="high",
         )
     long_items = normalize_plan_items(
         raw.get("long_plan_items"),
-        default_assignee=def_user,
-        default_assignee_name=def_name,
-        default_start=today_iso,
-        default_end=long_end_iso,
         default_priority="medium",
     )
-    if not long_items and long_val:
+    if not long_items and long_val and "long_plan_items" not in raw:
         long_items = parse_plan_text_to_items(
             long_val,
-            default_assignee=def_user,
-            default_assignee_name=def_name,
-            default_start=today_iso,
-            default_end=long_end_iso,
             default_priority="medium",
         )
+
+    short_items = _enrich_plan_items_with_tasks(short_items, task_map)
+    long_items = _enrich_plan_items_with_tasks(long_items, task_map)
 
     return {
         "scenario": _clean_str(raw.get("scenario"), 4000),
@@ -1015,15 +1060,16 @@ def _md_plan_table(items, fallback_text):
     if not valid:
         return [fallback_text or "（暂未填写）"]
     rows = [
-        "| 序号 | 事项 | 跟进人 | 开始时间 | 结束时间 |",
-        "| :---: | --- | --- | :---: | :---: |",
+        "| 序号 | 事项 | 跟进人 | 开始时间 | 结束时间 | Jira 任务 |",
+        "| :---: | --- | --- | :---: | :---: | --- |",
     ]
     for idx, it in enumerate(valid, start=1):
         t = _clean_str(it.get("title"), 200).replace("|", "｜").replace("\n", " ")
         who = (_clean_str(it.get("assignee_name") or it.get("assignee"), 80) or "—").replace("|", "｜")
         sd = _clean_str(it.get("start_date"), 20) or "—"
         ed = _clean_str(it.get("end_date"), 20) or "—"
-        rows.append(f"| {idx} | {t} | {who} | {sd} | {ed} |")
+        jk = (_clean_str(it.get("jira_key"), 100) or "—").replace("|", "｜")
+        rows.append(f"| {idx} | {t} | {who} | {sd} | {ed} | {jk} |")
     return rows
 
 
@@ -1125,9 +1171,11 @@ def _add_docx_plan_table(doc, items, fallback_text):
     if not valid:
         doc.add_paragraph(fallback_text or "（暂未填写）")
         return
-    tbl = doc.add_table(rows=1, cols=5)
+    tbl = doc.add_table(rows=1, cols=6)
     hdr = tbl.rows[0].cells
-    hdr[0].text, hdr[1].text, hdr[2].text, hdr[3].text, hdr[4].text = "序号", "事项", "跟进人", "开始时间", "结束时间"
+    hdr[0].text, hdr[1].text, hdr[2].text, hdr[3].text, hdr[4].text, hdr[5].text = (
+        "序号", "事项", "跟进人", "开始时间", "结束时间", "Jira 任务"
+    )
     for idx, it in enumerate(valid, start=1):
         rc = tbl.add_row().cells
         rc[0].text = str(idx)
@@ -1135,6 +1183,7 @@ def _add_docx_plan_table(doc, items, fallback_text):
         rc[2].text = _clean_str(it.get("assignee_name") or it.get("assignee"), 80) or "—"
         rc[3].text = _clean_str(it.get("start_date"), 20) or "—"
         rc[4].text = _clean_str(it.get("end_date"), 20) or "—"
+        rc[5].text = _clean_str(it.get("jira_key"), 100) or "—"
 
 
 def render_report_docx(event, case):
@@ -1269,9 +1318,7 @@ def save_report(request, data, project_id, pk):
 
     case = case or new_case(event)
     report = normalized_report(event, case)
-    today = timezone.localdate()
-    today_iso = today.isoformat()
-    def_user, def_name = _default_owner_pair(event, case)
+    valid_task_ids = set(case.tasks.values_list("pk", flat=True)) if case.pk else set()
 
     for key, limit in (
         ("scenario", 4000),
@@ -1283,7 +1330,7 @@ def save_report(request, data, project_id, pk):
         if key in data:
             report[key] = text_field(data, key, report.get(key, ""), limit)
 
-    # Structured short_plan_items & long_plan_items take priority when supplied; sync formatted text both ways.
+    # Structured short_plan_items & long_plan_items take priority when supplied; preserve blank assignee/dates (idea-only).
     if "short_plan_items" in data:
         require(isinstance(data["short_plan_items"], list), "短期解决方案格式无效")
         for row in data["short_plan_items"]:
@@ -1293,21 +1340,14 @@ def save_report(request, data, project_id, pk):
                 require(not (sd and ed and sd > ed), "短期解决方案的结束时间不能早于开始时间")
         report["short_plan_items"] = normalize_plan_items(
             data["short_plan_items"],
-            default_assignee=def_user,
-            default_assignee_name=def_name,
-            default_start=today_iso,
-            default_end=(today + timedelta(days=7)).isoformat(),
             default_priority="high",
+            valid_task_ids=valid_task_ids,
         )
         report["short_plan"] = format_plan_items_text(report["short_plan_items"])
     elif "short_plan" in data:
         report["short_plan"] = text_field(data, "short_plan", report.get("short_plan", ""), 4000)
         report["short_plan_items"] = parse_plan_text_to_items(
             report["short_plan"],
-            default_assignee=def_user,
-            default_assignee_name=def_name,
-            default_start=today_iso,
-            default_end=(today + timedelta(days=7)).isoformat(),
             default_priority="high",
         )
 
@@ -1320,21 +1360,14 @@ def save_report(request, data, project_id, pk):
                 require(not (sd and ed and sd > ed), "长期解决方案的结束时间不能早于开始时间")
         report["long_plan_items"] = normalize_plan_items(
             data["long_plan_items"],
-            default_assignee=def_user,
-            default_assignee_name=def_name,
-            default_start=today_iso,
-            default_end=(today + timedelta(days=30)).isoformat(),
             default_priority="medium",
+            valid_task_ids=valid_task_ids,
         )
         report["long_plan"] = format_plan_items_text(report["long_plan_items"])
     elif "long_plan" in data:
         report["long_plan"] = text_field(data, "long_plan", report.get("long_plan", ""), 4000)
         report["long_plan_items"] = parse_plan_text_to_items(
             report["long_plan"],
-            default_assignee=def_user,
-            default_assignee_name=def_name,
-            default_start=today_iso,
-            default_end=(today + timedelta(days=30)).isoformat(),
             default_priority="medium",
         )
 
@@ -1580,6 +1613,177 @@ def ai_tasks(request, data, project_id, pk):
         long_plan_items=long_items,
         model_id=model_id,
     )
+
+
+@endpoint("POST")
+@transaction.atomic
+def create_plan_item_task(request, data, project_id, pk):
+    """Create a single remediation task (+ Jira queue or manual Jira binding) from one Section 4 plan row."""
+    from .remediation import task_view
+
+    event, case = source_and_case(project_id, pk, write=True)
+    permit(can_manage(request.user, event, case))
+    require(data.keys() <= {"version", "plan", "index", "item", "create_jira"}, "存在不支持的参数")
+
+    cur_version = case.version if case else 0
+    if "version" in data and data["version"] is not None:
+        require(
+            type(data.get("version")) is int and data["version"] == cur_version,
+            "事件报告已被其他人更新，请刷新核对后再生成待办",
+            409,
+        )
+
+    plan = choice(data, "plan", "", ("short", "long"))
+    raw_idx = data.get("index")
+    if raw_idx is not None:
+        require(type(raw_idx) is int and 0 <= raw_idx < 30, "事项索引无效")
+    raw_item = data.get("item")
+    require(isinstance(raw_item, dict), "整改事项数据无效")
+
+    title = text_field(raw_item, "title", "", 200, True)
+    raw_assignee = _clean_str(raw_item.get("assignee"), 150)
+    require(bool(raw_assignee), "请先为该整改事项选择跟进人")
+    target_person = assignee(request.user, raw_assignee, None)
+
+    start_raw = _clean_str(raw_item.get("start_date"), 20)
+    end_raw = _clean_str(raw_item.get("end_date") or raw_item.get("due_date"), 20)
+    require(bool(start_raw), "请先为该整改事项选择开始时间")
+    require(bool(end_raw), "请先为该整改事项选择结束时间")
+    start = date_field(start_raw)
+    due = date_field(end_raw)
+    require(start is not None and due is not None, "开始时间或结束时间格式无效")
+    require(start <= due, "结束时间不能早于开始时间")
+
+    default_prio = "high" if plan == "short" else "medium"
+    prio = choice(raw_item, "priority", default_prio, ("urgent", "high", "medium", "low"))
+    manual_jira_key = _clean_str(raw_item.get("jira_key"), 100)
+    want_jira = boolean(data.get("create_jira", True), "create_jira")
+
+    if case is None:
+        case = new_case(event)
+        case.save()
+    report = normalized_report(event, case)
+    items_key = "short_plan_items" if plan == "short" else "long_plan_items"
+    text_key = "short_plan" if plan == "short" else "long_plan"
+    items = list(report.get(items_key) or [])
+
+    if raw_idx is not None and 0 <= raw_idx < len(items):
+        existing_tid = items[raw_idx].get("task_id")
+        if existing_tid and case.tasks.filter(pk=existing_tid).exists():
+            require(False, "该整改事项已生成待办，请勿重复生成")
+
+    if manual_jira_key:
+        require(
+            not RemediationJira.objects.filter(jira_key=manual_jira_key).exists(),
+            f"Jira 任务 {manual_jira_key} 已绑定到其他整改待办，请核对",
+        )
+
+    task = RemediationTask.objects.create(
+        remediation=case,
+        plan=plan,
+        title=title,
+        assignee=target_person,
+        priority=prio,
+        due_date=due,
+        block_reason="",
+        done=False,
+    )
+    audit(
+        request.user,
+        "create",
+        task,
+        after={
+            **task_json(task),
+            "remediation_id": case.pk,
+            "project_id": project_id,
+            "source": "report_plan_item",
+            "start_date": start.isoformat(),
+        },
+    )
+
+    gateway = gateway_enabled()
+    jira_queued = False
+    jira_bound = False
+    jira_skipped_reason = ""
+    plan_label = "短期解决方案" if plan == "short" else "长期解决方案"
+    desc_bits = [
+        f"[{event.title} · {plan_label}] {task.title}",
+        f"计划排期：{start.isoformat()} ~ {due.isoformat()}",
+    ]
+    payload = {
+        "title": task.title,
+        "description": "\n".join(desc_bits),
+        "assignee": target_person.username,
+        "start_date": start.isoformat(),
+        "end_date": due.isoformat(),
+        "transition": None,
+        "_request_id": request_id.get(),
+        "project_id": project_id,
+    }
+
+    if manual_jira_key:
+        payload["manual_bind"] = True
+        RemediationJira.objects.create(
+            task=task,
+            jira_gateway=False,
+            state="synced",
+            jira_key=manual_jira_key,
+            jira_status="已绑定",
+            payload=payload,
+        )
+        audit(
+            request.user,
+            "jira_bind",
+            task,
+            after={"project_id": project_id, "jira_key": manual_jira_key, "source": "report_plan_item"},
+        )
+        jira_bound = True
+    elif want_jira:
+        if gateway:
+            jira_skipped_reason = "已创建整改待办；生产 Jira 网关需在待办行点击「转 Jira」补填系统与经办选项"
+        else:
+            RemediationJira.objects.create(task=task, jira_gateway=False, payload=payload)
+            audit(request.user, "jira_submit", task, after={"project_id": project_id, "source": "report_plan_item"})
+            jira_queued = True
+
+    updated_item = {
+        "title": title,
+        "assignee": target_person.username,
+        "assignee_name": target_person.first_name or target_person.username,
+        "start_date": start.isoformat(),
+        "end_date": due.isoformat(),
+        "priority": prio,
+        "jira_key": manual_jira_key,
+        "task_id": task.pk,
+    }
+    if raw_idx is not None and 0 <= raw_idx < len(items):
+        items[raw_idx] = updated_item
+    else:
+        items.append(updated_item)
+
+    report[items_key] = items
+    report[text_key] = format_plan_items_text(items)
+    setattr(case, text_key, report[text_key])
+    case.report_data = report
+    case.version = cur_version + 1
+    case.save()
+    changed(case)
+    audit(
+        request.user,
+        "report_plan_item_task",
+        case,
+        after={"project_id": project_id, "plan": plan, "task_id": task.pk, "jira_key": manual_jira_key},
+    )
+    # Reload task with jira relation for response
+    task = RemediationTask.objects.select_related("assignee", "jira").get(pk=task.pk)
+    return {
+        "task": task_view(request.user, task, True),
+        "jira_queued": jira_queued,
+        "jira_bound": jira_bound,
+        "jira_skipped_reason": jira_skipped_reason,
+        "jira_gateway": gateway,
+        "detail": detail_json(request.user, event, case),
+    }, 201
 
 
 @endpoint("POST")

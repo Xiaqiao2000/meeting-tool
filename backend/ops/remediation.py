@@ -190,7 +190,7 @@ def detail_json(user, event, case):
         "can_manage": manage,
         "can_group_review": can_group_review_user(user, event, case),
         "report_stage": (case.report_stage if case and case.report_stage else "draft"),
-        "report_data": normalized_report(event, case),
+        "report_data": normalized_report(event, case, tasks=rows),
         "quality_review": (case.quality_review if (case and isinstance(case.quality_review, dict)) else {}),
         "sre_group_review": (case.sre_group_review if (case and isinstance(case.sre_group_review, dict)) else {}),
         "report_published_at": stamp(case.report_published_at) if (case and case.report_published_at) else None,
@@ -221,30 +221,19 @@ def detail(request, data, project_id, pk):
         for key in ("short_plan", "long_plan"):
             setattr(case, key, text_field(data, key, getattr(case, key), 4000))
         if isinstance(case.report_data, dict) and case.report_data:
-            from datetime import timedelta
-            from .incident_report import _default_owner_pair, parse_plan_text_to_items
+            from .incident_report import parse_plan_text_to_items
 
             updated_report = dict(case.report_data)
-            today = timezone.localdate()
-            def_user, def_name = _default_owner_pair(event, case)
             if "short_plan" in data:
                 updated_report["short_plan"] = case.short_plan
                 updated_report["short_plan_items"] = parse_plan_text_to_items(
                     case.short_plan,
-                    default_assignee=def_user,
-                    default_assignee_name=def_name,
-                    default_start=today.isoformat(),
-                    default_end=(today + timedelta(days=7)).isoformat(),
                     default_priority="high",
                 )
             if "long_plan" in data:
                 updated_report["long_plan"] = case.long_plan
                 updated_report["long_plan_items"] = parse_plan_text_to_items(
                     case.long_plan,
-                    default_assignee=def_user,
-                    default_assignee_name=def_name,
-                    default_start=today.isoformat(),
-                    default_end=(today + timedelta(days=30)).isoformat(),
                     default_priority="medium",
                 )
             case.report_data = updated_report

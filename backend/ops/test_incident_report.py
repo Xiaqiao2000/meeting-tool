@@ -211,6 +211,143 @@ class IncidentReportLifecycleTests(TestCase):
         self.assertTrue(rows[0]["quality_passed"])
         self.assertEqual(rows[0]["total"], 3)
 
+    def test_idea_only_plan_save_optional_jira_and_single_item_generation(self):
+        self.client.force_login(self.sre)
+        detail = self.client.get(f"{self.base}/remediation").json()
+
+        # 4A: Save idea-only plan items (only title, blank assignee & start/end dates) + 4B optional jira_key
+        detail = self.patch_json(
+            f"{self.base}/report",
+            {
+                "version": detail["version"],
+                "scenario": "01:16经监控发现，EOD_1_日终批前批次执行异常，暂无直接业务交易影响。",
+                "conclusion": "原因为变更调整日终批前任务时遗漏上下游连线导致阻塞。",
+                "handling": "1、手动终止异常节点并重新触发往下执行；2、补充一键恢复脚本并验证恢复。",
+                "short_plan_items": [
+                    {
+                        "title": "先记录想法：补充一键恢复脚本与双人复核清单",
+                        "assignee": "",
+                        "start_date": "",
+                        "end_date": "",
+                        "priority": "high",
+                        "jira_key": "",
+                    },
+                    {
+                        "title": "绑定已有 Jira 的短期加固任务",
+                        "assignee": "",
+                        "start_date": "",
+                        "end_date": "",
+                        "priority": "high",
+                        "jira_key": "OPS-2026-901",
+                    },
+                ],
+                "long_plan_items": [
+                    {
+                        "title": "建设链路完整性自动校验服务化平台能力",
+                        "assignee": "",
+                        "start_date": "",
+                        "end_date": "",
+                        "priority": "medium",
+                        "jira_key": "",
+                    },
+                ],
+                "impact_scope": "EOD_1 批次延迟 28 分钟，无客户交易业务影响。",
+                "timeline": [{"time": "01:16", "actor": "值班SRE", "action": "发现异常并处置"}],
+                "analysis_path": "从 01:16 到 01:18 耗时 2 分钟定位依赖连线遗漏。",
+            },
+        )
+        sp_items = detail["report_data"]["short_plan_items"]
+        self.assertEqual(len(sp_items), 2)
+        self.assertEqual(sp_items[0]["assignee"], "")
+        self.assertEqual(sp_items[0]["start_date"], "")
+        self.assertEqual(sp_items[0]["end_date"], "")
+        self.assertEqual(sp_items[1]["jira_key"], "OPS-2026-901")
+
+        # Approve & AI check still passes cleanly with idea-only items
+        detail = self.post_json(
+            f"{self.base}/report/sre-approve",
+            {"version": detail["version"], "auto_ai_review": True, "model_id": "local"},
+        )
+        self.assertEqual(detail["report_stage"], "ai_checked")
+
+        # 4C: Confirm single row 0 (auto-queues Jira) without altering report_stage
+        today_str = timezone.localdate().isoformat()
+        end_str = (timezone.localdate() + timedelta(days=5)).isoformat()
+        res0 = self.post_json(
+            f"{self.base}/report/plan-item-task",
+            {
+                "version": detail["version"],
+                "plan": "short",
+                "index": 0,
+                "item": {
+                    "title": sp_items[0]["title"],
+                    "assignee": self.member.username,
+                    "start_date": today_str,
+                    "end_date": end_str,
+                    "priority": "high",
+                    "jira_key": "",
+                },
+                "create_jira": True,
+            },
+            code=201,
+        )
+        self.assertTrue(res0["jira_queued"])
+        self.assertFalse(res0["jira_bound"])
+        self.assertEqual(res0["detail"]["report_stage"], "ai_checked")
+        self.assertEqual(res0["detail"]["report_data"]["short_plan_items"][0]["task_id"], res0["task"]["id"])
+        self.assertEqual(res0["detail"]["report_data"]["short_plan_items"][0]["sync_state"], "queued")
+
+        # Duplicate generation on the same row is rejected cleanly
+        dup_resp = self.client.post(
+            f"{self.base}/report/plan-item-task",
+            {
+                "version": res0["detail"]["version"],
+                "plan": "short",
+                "index": 0,
+                "item": {
+                    "title": sp_items[0]["title"],
+                    "assignee": self.member.username,
+                    "start_date": today_str,
+                    "end_date": end_str,
+                    "priority": "high",
+                },
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(dup_resp.status_code, 400)
+
+        # 4B + 4C: Confirm single row 1 with pre-filled manual jira_key -> binds Jira directly as synced
+        res1 = self.post_json(
+            f"{self.base}/report/plan-item-task",
+            {
+                "version": res0["detail"]["version"],
+                "plan": "short",
+                "index": 1,
+                "item": {
+                    "title": sp_items[1]["title"],
+                    "assignee": self.sre.username,
+                    "start_date": today_str,
+                    "end_date": end_str,
+                    "priority": "high",
+                    "jira_key": "OPS-2026-901",
+                },
+                "create_jira": True,
+            },
+            code=201,
+        )
+        self.assertTrue(res1["jira_bound"])
+        self.assertFalse(res1["jira_queued"])
+        self.assertEqual(res1["task"]["jira_key"], "OPS-2026-901")
+        self.assertEqual(res1["task"]["sync_state"], "synced")
+        self.assertEqual(res1["detail"]["report_data"]["short_plan_items"][1]["jira_key"], "OPS-2026-901")
+        self.assertEqual(RemediationTask.objects.count(), 2)
+        self.assertEqual(RemediationJira.objects.count(), 2)
+
+        # Markdown export includes Jira column & bound key
+        md_text = self.client.get(f"{self.base}/report/export?format=md").content.decode("utf-8")
+        self.assertIn("Jira 任务", md_text)
+        self.assertIn("OPS-2026-901", md_text)
+
 
 class ProjectOneClickSummaryTests(TestCase):
     def test_project_brief_includes_milestones_due_soon_and_overdue(self):
