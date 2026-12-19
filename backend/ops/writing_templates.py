@@ -523,8 +523,8 @@ def messages_for(doc, slots, action, style, text, custom_instruction=""):
         if any_multiline else "每格只写一段，无换行，不要输出 Markdown。"
     )
     number_rule = (
-        "数字、版本号、端口、日期与指标必须严格来自该格依据，严禁凭空编造未出现的数字、百分比或承诺日期。"
-        "如依据中含 [已脱敏] 等占位符，可原样保留，不得还原隐私。"
+        "数字、版本号、端口、日期与指标必须严格来自该格依据，优先沿用依据中的阿拉伯数字，严禁凭空编造未出现的数字、百分比或承诺日期。"
+        "避免使用「均已/全部完成」等绝对化概括词。如依据中含 [已脱敏] 等占位符，可原样保留，不得还原隐私。"
     )
     length_hint = (
         f"按「{style_label}」风格{action}（{style_desc}参考每格 {style_target} 字以内）。"
@@ -551,7 +551,10 @@ def messages_for(doc, slots, action, style, text, custom_instruction=""):
 ARABIC_NUM = re.compile(r"\d+(?:\.\d+)?")
 CN_QUANT = re.compile(r"[零〇一二三四五六七八九十百千万亿两]+\s*(?:项|个|人|名|位|起|场|天|条|次|组|件|份|年|月|日|号|周(?!期)|小时|分钟|%|％)")
 RELATIVE_DATE = re.compile(r"(?:星期|周)[一二三四五六日天]|明天|后天|下周|下月|明年")
-STEP_PREFIX = re.compile(r"(?m)^\s*\d+[.、)）]\s*")
+STEP_PREFIX = re.compile(r"(?m)^\s*\d{1,2}[.、)）]\s*")
+INLINE_LIST_ORDINAL = re.compile(r"(?<=[：:；;。\s])\d{1,2}[.、)）]\s*")
+CN_SMALL_DIGITS = {"零": "0", "〇": "0", "一": "1", "二": "2", "两": "2", "三": "3", "四": "4",
+                   "五": "5", "六": "6", "七": "7", "八": "8", "九": "9", "十": "10"}
 FORBIDDEN_BASE = re.compile(r"(?i)<(?:script|iframe|object|embed|svg|img|style|a\b)[^>]*>|javascript:|[\x00]")
 FORBIDDEN_STRICT_INLINE = re.compile(r"(?i)https?://|<[^>]+>|javascript:|[\x00\r\n\t`]|^\s*(?:#|[-*] |\d+[.、])")
 FORBIDDEN_MULTILINE = re.compile(r"(?im)https?://|<[^>]+>|javascript:|[\x00\t`]|^\s*#+\s")
@@ -568,8 +571,11 @@ def _extract_fact_numbers(facts):
     return nums
 
 
-def _numbers_supported(body, facts, *, allow_code=False, allow_dates=False):
-    checked_body = STEP_PREFIX.sub("", body) if allow_code else body
+def _numbers_supported(body, facts, *, allow_code=False, allow_dates=False, allow_list_ordinals=False):
+    checked_body = body
+    if allow_code or allow_list_ordinals:
+        checked_body = STEP_PREFIX.sub("", checked_body)
+        checked_body = INLINE_LIST_ORDINAL.sub("", checked_body)
     fact_nums = _extract_fact_numbers(facts)
     for num in ARABIC_NUM.findall(checked_body):
         if num in fact_nums:
@@ -580,8 +586,11 @@ def _numbers_supported(body, facts, *, allow_code=False, allow_dates=False):
         return False
     for match in CN_QUANT.findall(checked_body):
         if match not in (facts or ""):
-            # Allow generic Chinese idiomatic "一步"/"一次" only in knowledge SOP? Better check facts!
             if allow_code and re.fullmatch(r"一(?:次|步|项|个|条|组|分钟|小时)", match):
+                continue
+            cn_num = re.match(r"^[零〇一二三四五六七八九十两]+", match)
+            arabic = CN_SMALL_DIGITS.get(cn_num.group(0)) if cn_num else None
+            if arabic and arabic in fact_nums:
                 continue
             return False
     if not allow_dates:
@@ -601,7 +610,8 @@ def validate_block(value, facts, limit, pending=False, *, allow_multiline=False,
     else:
         forbidden = FORBIDDEN_STRICT_INLINE
     require(not forbidden.search(body) and sanitize_text(body) == body, "模型内容不符合模板")
-    require(_numbers_supported(body, facts, allow_code=allow_code, allow_dates=allow_dates),
+    require(_numbers_supported(body, facts, allow_code=allow_code, allow_dates=allow_dates,
+                               allow_list_ordinals=allow_multiline or allow_markdown),
             "模型正文不得编造原文未出现的数字或日期")
     require(supported_claims(body, facts, pending=pending), "模型引入未经确认的安排、状态或效果")
     return body
