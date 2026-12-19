@@ -1259,6 +1259,13 @@ onBeforeUnmount(() => {
           @select-group="selectGroup"
           @open-project="goDetail"
         />
+        <UnifiedDateFilterBar
+          v-model="taskDateFilter"
+          label="任务日期"
+          hover-popover
+          compact
+          @change="onTaskDateFilterChange"
+        />
       </div>
 
       <form class="filter-bar proj-filter-bar" @submit.prevent="applySearch(true)">
@@ -1314,15 +1321,6 @@ onBeforeUnmount(() => {
           <button type="button" class="btn" @click="resetFilters">重置</button>
         </div>
       </form>
-
-      <div class="proj-toolbar-date-row">
-        <UnifiedDateFilterBar
-          v-model="taskDateFilter"
-          label="任务日期"
-          compact
-          @change="onTaskDateFilterChange"
-        />
-      </div>
     </section>
 
     <div
@@ -2171,6 +2169,12 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: var(--sp-3);
+}
+.proj-toolbar-nav-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-3);
 }
 .proj-toolbar-nav-row :deep(.proj-nav) {
   margin-bottom: 0;
