@@ -9,31 +9,45 @@ import CompactPagination from './CompactPagination.vue'
 import { api, ApiError } from '@/api/client'
 import type { EventRemediationTask, JiraCreateOptions, JiraSubmitResultItem, JiraTodo, Meeting, WritingGenerateResponse } from '@/api/types'
 import { useClientPagination } from '@/composables/useClientPagination'
+import { useJiraGatewayOptions } from '@/composables/useJiraGatewayOptions'
 import { useAppStore } from '@/stores/app'
 import JiraStatus from '@/components/JiraStatus.vue'
 import { jiraAssigneeText, jiraReadFailed, jiraStatusText, priorityLabel, priorityTagClass, shortDate, syncStateMeta } from '@/utils/format'
-import { isTodoJiraUnlinked } from '@/utils/jiraActions'
+import {
+  JIRA_DATE_FIELDS,
+  JIRA_DATE_LABELS,
+  JIRA_DATE_RANGE_ERROR,
+  isTodoJiraUnlinked,
+  normalizeEventSystemText,
+  validateJiraGatewayRow,
+  type EventJiraSystemResolution,
+  type JiraDateField,
+  type JiraGatewayField,
+  type JiraGatewayFieldErrors
+} from '@/utils/jiraActions'
 
-type RowField =
-  | 'start_date'
-  | 'end_date'
-  | 'project_key'
-  | 'assignee'
-  | 'category'
-  | 'estimate_hours'
-type RowFieldErrors = Partial<Record<RowField, string>>
-const dateLabels = { start_date: '开始日期', end_date: '截止日期' } as const
-type DateField = keyof typeof dateLabels
-const dateFields = ['start_date', 'end_date'] as const
+type RowField = JiraGatewayField
+type RowFieldErrors = JiraGatewayFieldErrors
+const dateLabels = JIRA_DATE_LABELS
+type DateField = JiraDateField
+const dateFields = JIRA_DATE_FIELDS
 type RowDraft = JiraCreateOptions & Record<DateField, string>
-const rangeError = '截止日期不能早于开始日期'
+const rangeError = JIRA_DATE_RANGE_ERROR
 
 const props = defineProps<{
   open: boolean
   todos: JiraTodo[]
   openOnly?: boolean
   meeting?: Meeting | null
-  remediation?: { projectId: number; eventId: number; taskId: number; version: number; canRetry: boolean }
+  remediation?: {
+    projectId: number
+    eventId: number
+    taskId: number
+    version: number
+    canRetry: boolean
+    eventSystem?: string
+    jiraCreateConfigured?: boolean
+  }
 }>()
 
 const emit = defineEmits<{
@@ -65,31 +79,59 @@ watch(authorizationExpired, expired => {
 })
 const results = ref<Record<number, JiraSubmitResultItem>>({})
 const draft = ref<Record<number, RowDraft>>({})
-const categories = ref<string[]>([])
-const systems = ref<{ systemId: string; systemName: string }[]>([])
-const catalogState = ref<'loading' | 'ready' | 'unconfigured' | 'empty' | 'error'>('loading')
+const userEditedProjectKey = ref<Record<number, boolean>>({})
+const jiraOpts = useJiraGatewayOptions()
+const {
+  systems,
+  catalogState,
+  categories,
+  defaultProjectKey,
+  createUrlConfigured,
+  members,
+  projectNames,
+  loadingOptions,
+  optionsError,
+  catalogNoticeText
+} = jiraOpts
 
-async function loadSystems(opened: number) {
-  catalogState.value = 'loading'
-  systems.value = []
-  try {
-    const catalog = await api.listJiraSystems()
-    if (opened !== session) return
-    systems.value = catalog.systems
-    catalogState.value = catalog.configured ? (catalog.systems.length ? 'ready' : 'empty') : 'unconfigured'
-  } catch {
-    if (opened === session) catalogState.value = 'error'
+function eventSystemOf(todo: JiraTodo): string {
+  if (!isRemediationMode.value) return ''
+  return normalizeEventSystemText(todo.system) || normalizeEventSystemText(props.remediation?.eventSystem)
+}
+
+function rowSystemResolution(todo: JiraTodo): EventJiraSystemResolution | null {
+  if (!isRemediationMode.value) return null
+  return jiraOpts.resolveEventSystem(eventSystemOf(todo))
+}
+
+function applyEventDefaultSystems() {
+  if (!isRemediationMode.value) return
+  for (const { todo } of displayRows.value) {
+    if (!isRowGatewayEditable(todo)) continue
+    const row = draft.value[todo.id]
+    if (!row || userEditedProjectKey.value[todo.id]) continue
+    const resolution = rowSystemResolution(todo)
+    if (!resolution || resolution.status === 'loading') continue
+    row.project_key = resolution.matchedId
+    if (row.project_key) clearFieldError(todo.id, 'project_key')
   }
 }
-const defaultProjectKey = ref('YWFW')
-const createUrlConfigured = ref(false)
-const members = ref<Record<number, string[]>>({})
-const projectNames = ref<Record<number, string>>({})
+
+function onProjectKeyChange(todoId: number) {
+  userEditedProjectKey.value = { ...userEditedProjectKey.value, [todoId]: true }
+  clearFieldError(todoId, 'project_key')
+}
+
+async function loadSystems(opened: number) {
+  await jiraOpts.loadSystems(() => opened === session)
+  if (opened === session) {
+    applyEventDefaultSystems()
+  }
+}
+
 const invalidOrigAssignee = ref<Record<number, string>>({})
 const fieldErrors = ref<Record<number, RowFieldErrors>>({})
 const validationSummary = ref('')
-const loadingOptions = ref(false)
-const optionsError = ref('')
 const batchCategory = ref('')
 const batchCategoryId = useId()
 const confirmHintId = useId()
@@ -159,7 +201,7 @@ function buildValidationSummary(errMap: Record<number, RowFieldErrors>): string 
     }
     if (errs.category) reasons.push('未选择运维支持分类')
     if (errs.assignee) reasons.push('未选择有效经办人')
-    if (errs.project_key) reasons.push('系统ID格式有误')
+    if (errs.project_key) reasons.push(errs.project_key === '请选择系统ID' ? '未选择系统ID' : '系统ID格式有误')
     if (errs.estimate_hours) reasons.push('预估工时格式有误')
     if (reasons.length) {
       details.push(`第 ${index + 1} 行「${todo.title}」（${reasons.join('、')}）`)
@@ -174,64 +216,32 @@ function buildValidationSummary(errMap: Record<number, RowFieldErrors>): string 
 
 async function loadOptions() {
   const opened = session
-  loadingOptions.value = true
-  optionsError.value = ''
-  try {
-    if (!store.state.people.length) {
-      await store.refreshCatalog()
-      if (opened !== session) return
-    }
-    const [projects, options] = await Promise.all([api.listProjects(), api.getJiraCreateOptions()])
-    if (opened !== session) return
+  const ok = await jiraOpts.loadOptions(() => opened === session)
+  if (!ok || opened !== session) return
 
-    const defKey = (options.default_project_key || 'YWFW').trim().toUpperCase()
-    createUrlConfigured.value = options.create_url_configured
-    defaultProjectKey.value = defKey
-    categories.value = Array.isArray(options.categories) ? options.categories : []
-    if (batchCategory.value && !categories.value.includes(batchCategory.value)) {
-      batchCategory.value = ''
-    }
-
-    const pNames: Record<number, string> = {}
-    const pMembers: Record<number, string[]> = {}
-    for (const p of projects) {
-      pNames[p.id] = p.name
-      pMembers[p.id] = store.filterSelectableMemberIds(
-        [...new Set([p.reporter, ...(p.followers || [])])].filter(
-          (id) => Boolean(id && store.personOf(id)?.active && store.personOf(id)?.role !== 'pending')
-        )
-      )
-    }
-    projectNames.value = pNames
-    members.value = pMembers
-
-    const nextInvalidOrig: Record<number, string> = {}
-    for (const todo of frozenBatch.value) {
-      const row = draft.value[todo.id]
-      if (!row) continue
-      if (!row.project_key) {
-        row.project_key = defKey
-      }
-      if (todo.jira_gateway && isTodoJiraUnlinked(todo)) {
-        const allowed = pMembers[todo.project_id] || []
-        if (!row.assignee || !allowed.includes(row.assignee)) {
-          if (row.assignee) {
-            nextInvalidOrig[todo.id] = row.assignee
-          }
-          row.assignee = ''
-        }
-      }
-    }
-    invalidOrigAssignee.value = nextInvalidOrig
-  } catch (err) {
-    if (opened === session) {
-      optionsError.value = err instanceof ApiError && err.reference
-        ? `建单选项加载失败（排查编号 ${err.reference}）`
-        : '建单选项加载失败'
-    }
-  } finally {
-    if (opened === session) loadingOptions.value = false
+  if (batchCategory.value && !categories.value.includes(batchCategory.value)) {
+    batchCategory.value = ''
   }
+
+  const defKey = defaultProjectKey.value
+  const nextInvalidOrig: Record<number, string> = {}
+  for (const todo of frozenBatch.value) {
+    const row = draft.value[todo.id]
+    if (!row) continue
+    if (!isRemediationMode.value && !row.project_key && !userEditedProjectKey.value[todo.id]) {
+      row.project_key = defKey
+    }
+    if (todo.jira_gateway && isTodoJiraUnlinked(todo)) {
+      const allowed = jiraOpts.membersForProject(todo.project_id)
+      if (!row.assignee || !allowed.includes(row.assignee)) {
+        if (row.assignee) {
+          nextInvalidOrig[todo.id] = row.assignee
+        }
+        row.assignee = ''
+      }
+    }
+  }
+  invalidOrigAssignee.value = nextInvalidOrig
 }
 
 const latestTodos = ref<Record<number, JiraTodo>>({})
@@ -284,6 +294,14 @@ const rowsPagination = useClientPagination(displayRows, 10)
 const isRemediationMode = computed(() =>
   Boolean(props.remediation && props.remediation.eventId > 0)
 )
+
+const remediationEventSystem = computed(() => {
+  if (!isRemediationMode.value) return ''
+  const fromRows = displayRows.value
+    .map(({ todo }) => normalizeEventSystemText(todo.system))
+    .find(Boolean)
+  return fromRows || normalizeEventSystemText(props.remediation?.eventSystem)
+})
 
 const availableDraftTodos = computed(() =>
   displayRows.value.map((r) => r.todo).filter((t) => !deletedIds.value.has(t.id))
@@ -513,10 +531,16 @@ const selectionChanged = computed(() => {
 const confirmDisabledReason = computed(() => {
   if (submitting.value) return '正在提交本次请求，请稍候。'
   if (selectionChanged.value) return '部分待办已完成或不可选，请重新勾选。'
+  if (isRemediationMode.value && gatewayBatch.value && (catalogState.value === 'loading' || refreshingStates.value)) {
+    return '正在核对事件系统，请稍候。'
+  }
   if (loadingOptions.value) return '正在读取建单选项，加载完成后即可继续。'
   if (optionsError.value) return `${optionsError.value}，请重新加载。`
+  if (props.remediation?.jiraCreateConfigured === false) {
+    return 'Jira 建单尚未配置，当前不可建单。请联系管理员配置后重试。'
+  }
   if (gatewayBatch.value && !createUrlConfigured.value) {
-    return '生产 Jira 建单地址尚未配置，当前仅可预览。请联系管理员配置建单地址。'
+    return '生产 Jira 建单地址尚未配置，当前不可建单。请联系管理员配置建单地址。'
   }
   return ''
 })
@@ -545,29 +569,15 @@ function hasTodoStateChanged(prev: JiraTodo | undefined, next: JiraTodo): boolea
 }
 
 async function refreshGatewayMembers(opened: number) {
-  await store.refreshCatalog()
-  if (opened !== session) return
-  const projects = await api.listProjects('fresh')
-  if (opened !== session) return
-  const pNames: Record<number, string> = {}
-  const pMembers: Record<number, string[]> = {}
-  for (const p of projects) {
-    pNames[p.id] = p.name
-    pMembers[p.id] = store.filterSelectableMemberIds(
-      [...new Set([p.reporter, ...(p.followers || [])])].filter(
-        (id) => Boolean(id && store.personOf(id)?.active && store.personOf(id)?.role !== 'pending')
-      )
-    )
-  }
-  projectNames.value = pNames
-  members.value = pMembers
+  const ok = await jiraOpts.refreshMembers(() => opened === session)
+  if (!ok || opened !== session) return
 
   const nextInvalidOrig: Record<number, string> = { ...invalidOrigAssignee.value }
   for (const { todo } of displayRows.value) {
     if (!isRowGatewayEditable(todo)) continue
     const row = draft.value[todo.id]
     if (!row) continue
-    const allowed = pMembers[todo.project_id] || []
+    const allowed = jiraOpts.membersForProject(todo.project_id)
     if (row.assignee && !allowed.includes(row.assignee)) {
       nextInvalidOrig[todo.id] = row.assignee
       row.assignee = ''
@@ -583,10 +593,19 @@ async function refreshTodoStates(forceEmit = false) {
   const opened = session
   try {
     const context = props.remediation
-    const all = context
-      ? (await api.getEventRemediation(context.projectId, context.eventId)).tasks
-          .map(task => ({ ...task, project_id: context.projectId }))
-      : await api.listTodos(undefined, 'fresh')
+    let all: JiraTodo[]
+    if (context) {
+      const remDetail = await api.getEventRemediation(context.projectId, context.eventId)
+      const fallbackSystem =
+        normalizeEventSystemText(remDetail.event?.system) || normalizeEventSystemText(context.eventSystem)
+      all = (remDetail.tasks || []).map((task) => ({
+        ...task,
+        project_id: context.projectId,
+        system: normalizeEventSystemText(task.system) || fallbackSystem || undefined
+      }))
+    } else {
+      all = await api.listTodos(undefined, 'fresh')
+    }
     if (opened !== session) return
     const targetIds = new Set(frozenBatch.value.map((t) => t.id))
     const foundIds = new Set<number>()
@@ -633,6 +652,7 @@ async function refreshTodoStates(forceEmit = false) {
     }
     deletedIds.value = nextDeleted
     latestTodos.value = map
+    applyEventDefaultSystems()
 
     for (const { todo } of displayRows.value) {
       if (!isRowGatewayEditable(todo)) {
@@ -751,16 +771,11 @@ watch(
       refreshingStates.value = false
       deletedIds.value = new Set()
       results.value = {}
-      categories.value = []
-      createUrlConfigured.value = false
-      defaultProjectKey.value = 'YWFW'
-      members.value = {}
-      projectNames.value = {}
+      jiraOpts.reset()
+      userEditedProjectKey.value = {}
       invalidOrigAssignee.value = {}
       fieldErrors.value = {}
       validationSummary.value = ''
-      optionsError.value = ''
-      loadingOptions.value = false
       batchCategory.value = ''
 
       const snapshot = props.todos.map((t) => ({ ...t }))
@@ -810,6 +825,7 @@ watch(
       deletedIds.value = new Set()
       refreshingStates.value = false
       draft.value = {}
+      userEditedProjectKey.value = {}
       fieldErrors.value = {}
       validationSummary.value = ''
       stopPolling()
@@ -839,84 +855,26 @@ function validateGatewayRows(ids: number[]): {
     if (!idSet.has(todo.id) || !todo.jira_gateway) continue
     const row = draft.value[todo.id]
     if (!row) continue
-    const errs: RowFieldErrors = {}
-
-    const start = todo.start_date || row.start_date
-    const end = todo.end_date || row.end_date
-    for (const field of dateFields) {
-      if (todo[field]) continue
-      const value = row[field]
-      if (!value) errs[field] = '请选择' + dateLabels[field]
-      else if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) errs[field] = dateLabels[field] + '格式无效'
-    }
-    if (start && end && start > end) {
-      errs[todo.end_date ? 'start_date' : 'end_date'] = rangeError
-    }
-    for (const field of dateFields) {
-      if (!firstTarget && errs[field]) {
-        firstTarget = { todoId: todo.id, field }
-        firstToast = '「' + todo.title + '」' + errs[field]
+    const check = validateJiraGatewayRow({
+      title: todo.title,
+      isEvent: isRemediationMode.value,
+      defaultProjectKey: defaultProjectKey.value,
+      categories: categories.value,
+      allowedMembers: jiraOpts.membersForProject(todo.project_id),
+      existingStartDate: todo.start_date,
+      existingEndDate: todo.end_date,
+      draft: row,
+      description: descriptionOverride(todo),
+      includeDatesInOptions: false
+    })
+    if (!check.ok) {
+      nextErrors[todo.id] = check.errors
+      if (!firstTarget && check.firstField) {
+        firstTarget = { todoId: todo.id, field: check.firstField }
+        firstToast = check.firstToast
       }
-    }
-
-    const projectKey = (row.project_key ?? '').trim().toUpperCase() || defaultProjectKey.value
-    if (!projectKey || projectKey.length > 98 || !/^[A-Z][A-Z0-9_]*$/.test(projectKey)) {
-      errs.project_key = '需大写字母开头（字母/数字/下划线）'
-      if (!firstTarget) {
-        firstTarget = { todoId: todo.id, field: 'project_key' }
-        firstToast = `「${todo.title}」的系统ID格式不正确`
-      }
-    }
-
-    const allowed = members.value[todo.project_id] || []
-    const selectedAssignee = row.assignee
-    if (!selectedAssignee || !allowed.includes(selectedAssignee)) {
-      errs.assignee = allowed.length
-        ? '请选择项目汇报人或跟进人中的在用人员'
-        : '该项目暂无在用成员，请先维护项目在用成员'
-      if (!firstTarget) {
-        firstTarget = { todoId: todo.id, field: 'assignee' }
-        firstToast = allowed.length
-          ? `请为「${todo.title}」选择项目汇报人或跟进人中的在用人员作为经办人`
-          : `「${todo.title}」所属项目暂无在用成员，请先维护项目在用成员`
-      }
-    }
-
-    if (!row.category || !categories.value.includes(row.category)) {
-      errs.category = '请选择运维支持分类'
-      if (!firstTarget) {
-        firstTarget = { todoId: todo.id, field: 'category' }
-        firstToast = `请为「${todo.title}」选择运维支持分类`
-      }
-    }
-
-    const hours = (row.estimate_hours ?? '').trim()
-    if (
-      hours &&
-      (hours.length > 16 || !/^[0-9]+(?:\.[0-9]+)?$/.test(hours) || !/[1-9]/.test(hours))
-    ) {
-      errs.estimate_hours = '请填大于 0 的数字，或留空默认 2'
-      if (!firstTarget) {
-        firstTarget = { todoId: todo.id, field: 'estimate_hours' }
-        firstToast = `「${todo.title}」预估工时请填写大于零的小时数`
-      }
-    }
-
-    if (Object.keys(errs).length > 0) {
-      nextErrors[todo.id] = errs
-    } else {
-      const opt: JiraCreateOptions = {
-        project_key: projectKey,
-        assignee: selectedAssignee,
-        category: row.category,
-        estimate_hours: hours
-      }
-      for (const field of dateFields) {
-        if (!todo[field]) opt[field] = row[field]
-      }
-      const description = descriptionOverride(todo)
-      if (description) opt.description = description
-      options[todo.id] = opt
+    } else if (check.option) {
+      options[todo.id] = check.option
     }
   }
 
@@ -947,7 +905,7 @@ async function focusField(todoId: number, field: RowField) {
 }
 
 async function runSubmit(isRetry = false, specificIds?: number[]) {
-  if (submitting.value || authorizationExpired.value || (!isRetry && selectionChanged.value)) return
+  if (submitting.value || authorizationExpired.value || (!isRetry && Boolean(confirmDisabledReason.value))) return
 
   let ids =
     specificIds && specificIds.length
@@ -1141,7 +1099,10 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
           <b class="t-1">{{ store.state.user?.name || '—' }}（{{ store.state.user?.id || '—' }}）</b>
         </span>
         <span class="jira-meta-sep" aria-hidden="true">·</span>
-        <span class="jira-meta-item t-2">
+        <span v-if="isRemediationMode" class="jira-meta-item t-2">
+          事件系统 <b class="t-1">{{ remediationEventSystem || '未标明（请下拉选择）' }}</b>
+        </span>
+        <span v-else class="jira-meta-item t-2">
           默认系统 <b class="t-num t-1">{{ defaultProjectKey || 'YWFW' }}</b>
         </span>
         <span class="jira-meta-sep" aria-hidden="true">·</span>
@@ -1233,8 +1194,8 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
       {{ validationSummary }}
     </div>
 
-    <p v-if="gatewayBatch && ['error', 'empty', 'unconfigured'].includes(catalogState)" class="t-xs t-2" role="status">
-      {{ catalogState === 'error' ? '系统清单加载失败' : catalogState === 'empty' ? '暂无投产系统' : '尚未配置系统清单' }}，可手动输入系统 ID。
+    <p v-if="gatewayBatch && catalogNoticeText" class="t-xs t-2" role="status">
+      {{ catalogNoticeText }}
       <button v-if="catalogState === 'error'" type="button" class="link-btn" @click="loadSystems(session)">重试</button>
     </p>
     <div v-if="displayRows.length > 0 && gatewayBatch" ref="tableShellRef" class="jira-table-shell">
@@ -1275,7 +1236,7 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
               截止日期
               <span v-if="hasEditableMissingEndDate" class="jira-req">*</span>
             </th>
-            <th scope="col">系统ID</th>
+            <th scope="col">系统ID <span v-if="isRemediationMode" class="jira-req">*</span></th>
             <th scope="col">Jira 经办人 <span class="jira-req">*</span></th>
             <th scope="col">运维支持分类 <span class="jira-req">*</span></th>
             <th scope="col">预估工时</th>
@@ -1338,7 +1299,7 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
                   maxlength="98"
                   :title="catalogState === 'ready' ? '按名称或 ID 搜索投产系统' : '输入 Jira 系统 ID'"
                   :disabled="catalogState === 'loading' || loadingOptions || submitting"
-                  @update:model-value="clearFieldError(todo.id, 'project_key')"
+                  @update:model-value="onProjectKeyChange(todo.id)"
                 />
                 <div
                   v-if="fieldErrors[todo.id]?.project_key"
@@ -1347,9 +1308,16 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
                 >
                   {{ fieldErrors[todo.id]?.project_key }}
                 </div>
+                <div
+                  v-else-if="isRemediationMode && !draft[todo.id]?.project_key && rowSystemResolution(todo)?.hint"
+                  class="t-xs"
+                  :class="rowSystemResolution(todo)?.status === 'loading' ? 't-3' : 'jira-warn-hint'"
+                >
+                  {{ rowSystemResolution(todo)?.hint }}
+                </div>
               </template>
               <span v-else class="t-num t-sm t-2">
-                {{ todo.jira_gateway ? draft[todo.id]?.project_key || defaultProjectKey || '—' : '—' }}
+                {{ todo.jira_gateway ? draft[todo.id]?.project_key || (isRemediationMode ? '—' : defaultProjectKey || '—') : '—' }}
               </span>
             </td>
 

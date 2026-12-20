@@ -12,6 +12,7 @@ import type {
   Group,
   IncidentAiTaskDraft,
   IncidentAiTasksResponse,
+  IncidentBatchTaskItem,
   IncidentBatchTasksResponse,
   IncidentPlanItem,
   IncidentPlanItemTaskResponse,
@@ -1342,11 +1343,16 @@ export const api = {
   batchCreateIncidentTasks(
     projectId: number,
     eventId: number,
-    tasks: Array<Omit<IncidentAiTaskDraft, 'rationale'>>
+    tasks: IncidentBatchTaskItem[],
+    version?: number
   ) {
+    const body: Record<string, unknown> = { tasks }
+    if (version !== undefined && version !== null) {
+      body.version = Number(version)
+    }
     return apiRequest<IncidentBatchTasksResponse>(
       `/api/projects/${Number(projectId)}/events/${Number(eventId)}/report/batch-tasks`,
-      { method: 'POST', body: { tasks } }
+      { method: 'POST', body }
     )
   },
   createIncidentPlanItemTask(
@@ -1365,6 +1371,7 @@ export const api = {
         jira_key?: string
       }
       create_jira?: boolean
+      jira_options?: JiraCreateOptions
     }
   ) {
     return apiRequest<IncidentPlanItemTaskResponse>(

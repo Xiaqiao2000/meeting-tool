@@ -115,7 +115,7 @@ export type JiraTodo = Pick<Todo,
   'id' | 'project_id' | 'title' | 'priority' | 'assignee' | 'start_date' | 'end_date' |
   'jira_key' | 'jira_status' | 'jira_gateway' | 'jira_assignee_account' | 'jira_assignee_name' |
   'sync_state' | 'sync_error'
-> & { description?: string }
+> & { description?: string; system?: string }
 
 export type JiraStatusRecord = Pick<Todo, 'id' | 'jira_key' | 'jira_status' | 'sync_state' | 'sync_error'>
 
@@ -202,6 +202,8 @@ export interface ProjectEvent {
   occurred_at?: string | null
   source?: ProjectEventSource
   jira_key?: string | null
+  /** 事件实际所属系统（与采集范围 system_ids 区分） */
+  system?: string
   system_ids?: string[]
   level?: string
   affected_service?: string
@@ -307,6 +309,10 @@ export interface IncidentAiTaskDraft {
   rationale?: string
 }
 
+export interface IncidentBatchTaskItem extends Omit<IncidentAiTaskDraft, 'rationale'> {
+  jira_options?: JiraCreateOptions
+}
+
 export interface IncidentAiTasksResponse {
   tasks: IncidentAiTaskDraft[]
   generated_by: 'ai' | 'template'
@@ -329,6 +335,7 @@ export interface IncidentPlanItemTaskResponse {
   jira_bound: boolean
   jira_skipped_reason: string
   jira_gateway: boolean
+  jira_create_configured?: boolean
   detail: EventRemediationDetail
 }
 
@@ -370,6 +377,7 @@ export interface EventRemediationTask extends Omit<JiraTodo, 'project_id'> {
   block_reason: string
   done: boolean
   can_toggle: boolean
+  system?: string
 }
 
 export interface EventRemediationDetail {
@@ -381,6 +389,8 @@ export interface EventRemediationDetail {
   long_plan: string
   can_manage: boolean
   can_group_review?: boolean
+  jira_gateway?: boolean
+  jira_create_configured?: boolean
   report_stage?: IncidentReportStage
   report_data?: IncidentReportData
   quality_review?: IncidentQualityReview
@@ -494,7 +504,7 @@ export interface MeetingEvent extends ProjectEvent {
   total: number
   done: number
   overdue: number
-  tasks: { id: number; plan: 'short' | 'long'; title: string; assignee_name: string; done: boolean; due_date: string | null; block_reason: string }[]
+  tasks: { id: number; plan: 'short' | 'long'; title: string; assignee_name: string; done: boolean; due_date: string | null; block_reason: string; system?: string }[]
 }
 
 export interface MeetingProject extends Project {
@@ -517,6 +527,7 @@ export interface MeetingReviewItem extends Todo {
   overdue_days?: number | null
   event_id?: number | null
   due_date?: string | null
+  system?: string
 }
 
 export interface MeetingReview {
@@ -790,6 +801,7 @@ export interface WorkItem extends Todo {
   project_ids?: number[]
   event_id?: number | null
   event_title?: string
+  system?: string
   plan?: EventRemediationPlanType
   can_toggle?: boolean
   can_edit?: boolean

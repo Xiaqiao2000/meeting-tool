@@ -77,7 +77,7 @@ def event_rows(project):
         yield (event.pk, item["jira_key"], event.title, event.description, local_time(event.occurred_at) or "待补录",
                "自动采集" if event.incident_id else "手工登记", "、".join(item["system_ids"]),
                item["level"], item["event_reason_type"], item["affected_service"], item["handle_process"],
-               item["recorder_name"], event.detail_url, local_time(event.updated_at))
+               item["recorder_name"], event.detail_url, local_time(event.updated_at), item["system"])
 
 
 def plan_rows(events):
@@ -113,8 +113,8 @@ def event_sheets(project):
     events = events_query().filter(project=project).select_related("project__reporter").order_by("occurred_at", "pk")
     link_columns = ("项目事件ID", "事件编号", "事件名称")
     return [
-        ("事件", (*link_columns, "事件描述", "故障发生时间", "来源", "系统", "级别", "事件原因类型", "业务影响",
-                 "处置过程", "记录人", "详情链接", "更新时间"), event_rows(project)),
+        ("事件", (*link_columns, "事件描述", "故障发生时间", "来源", "采集系统ID", "级别", "事件原因类型", "业务影响",
+                 "处置过程", "记录人", "详情链接", "更新时间", "事件系统"), event_rows(project)),
         ("整改方案", (*link_columns, "整改负责人", "短期方案", "长期方案"), plan_rows(events)),
         ("整改待办", (*link_columns, "所属方案", "待办ID", "待办标题", "跟进人", "状态", "优先级", "截止日期",
                      "阻塞原因", *JIRA_COLUMNS, "Jira 开始日期", "Jira 截止日期"), remediation_task_rows(events)),

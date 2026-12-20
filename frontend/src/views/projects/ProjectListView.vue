@@ -2176,8 +2176,14 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   gap: var(--sp-2) var(--sp-3);
 }
-.proj-toolbar-nav-row :deep(.proj-nav) {
+.proj-toolbar-nav-row :deep(.navigator) {
+  display: flex;
   margin-bottom: 0;
+}
+.proj-toolbar-nav-row :deep(.udb-trigger-btn) {
+  min-height: var(--ctl-md);
+  padding-inline: var(--sp-3);
+  font-size: var(--fs-body);
 }
 .proj-filter-bar {
   margin-bottom: 0 !important;

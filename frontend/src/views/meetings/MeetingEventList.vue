@@ -5,6 +5,7 @@ import JiraStatus from '@/components/JiraStatus.vue'
 import { useClientPagination } from '@/composables/useClientPagination'
 import type { MeetingEvent } from '@/api/types'
 import { formatDateTime, jiraFields } from '@/utils/format'
+import { normalizeEventSystemText } from '@/utils/jiraActions'
 
 const props = defineProps<{ events?: MeetingEvent[] }>()
 const page = useClientPagination(computed(() => props.events ?? []), 8)
@@ -15,6 +16,10 @@ const tasks = computed(() =>
 )
 const taskPage = useClientPagination(tasks, 8)
 watch([openId, page.page], () => taskPage.resetPage())
+
+function eventSystemText(ev: Pick<MeetingEvent, 'system'>): string {
+  return normalizeEventSystemText(ev.system)
+}
 </script>
 
 <template>
@@ -25,12 +30,13 @@ watch([openId, page.page], () => taskPage.resetPage())
     <article v-for="ev in page.items.value" :key="ev.id">
       <button class="event-row" type="button" :aria-expanded="openId === ev.id" @click="openId = openId === ev.id ? null : ev.id">
         <span class="event-name"><small v-if="ev.jira_key">{{ ev.jira_key }}</small><strong>{{ ev.title }}</strong></span>
+        <span v-if="eventSystemText(ev)" class="tag tag-default event-system-tag">{{ eventSystemText(ev) }}</span>
         <span class="reasons"><span v-for="reason in ev.reasons" :key="reason" class="tag" :class="reason === '仍有逾期待办' ? 'tag-warning' : 'tag-default'">{{ reason }}</span></span>
         <span class="event-progress">整改待办 {{ ev.done }}/{{ ev.total }}</span>
         <span class="t-primary">{{ openId === ev.id ? '收起' : '展开' }}</span>
       </button>
       <div v-if="openId === ev.id" class="event-detail">
-        <div class="t-sm t-2">发生时间 {{ ev.occurred_at ? formatDateTime(ev.occurred_at) : '待补录' }} · 负责人 {{ ev.owner_name || '待指派' }}</div>
+        <div class="t-sm t-2">发生时间 {{ ev.occurred_at ? formatDateTime(ev.occurred_at) : '待补录' }} · 负责人 {{ ev.owner_name || '待指派' }}<template v-if="eventSystemText(ev)"> · 所属系统 {{ eventSystemText(ev) }}</template></div>
         <div v-if="ev.affected_service || ev.handle_process" class="t-sm t-2">
           <span v-if="ev.affected_service">影响服务 {{ ev.affected_service }}</span>
           <p v-if="ev.handle_process">处置记录 {{ ev.handle_process }}</p>
@@ -59,6 +65,7 @@ watch([openId, page.page], () => taskPage.resetPage())
 .event-name { flex:1 1 12rem; display:grid; gap:2px; color:var(--text-1); overflow-wrap:anywhere; }
 .event-progress { white-space:nowrap; font-variant-numeric:tabular-nums; }
 .event-name small { color:var(--primary-active); }
+.event-system-tag { max-width:100%; overflow-wrap:anywhere; }
 .reasons { display:flex; flex-wrap:wrap; gap:var(--sp-1); }
 .event-detail { padding:var(--sp-3); background:var(--bg-page); overflow-wrap:anywhere; }
 .event-detail dl { display:grid; grid-template-columns:max-content 1fr; gap:var(--sp-2) var(--sp-3); }

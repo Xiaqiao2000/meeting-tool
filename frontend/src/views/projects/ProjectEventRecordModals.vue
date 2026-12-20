@@ -10,6 +10,7 @@ import {
   toDatetimeLocalInput,
   toIsoWithLocalOffset
 } from '@/utils/format'
+import { normalizeEventSystemText } from '@/utils/jiraActions'
 
 const DEFAULT_DETAIL_URL = 'https://www.baidu.com/'
 const TITLE_MAX_LEN = 100
@@ -816,6 +817,12 @@ defineExpose({
         </span>
         <span v-if="occurredAtModal.target.jira_key" class="tag tag-default t-num">
           {{ occurredAtModal.target.jira_key }}
+        </span>
+        <span
+          v-if="normalizeEventSystemText(occurredAtModal.target.system)"
+          class="tag tag-default"
+        >
+          {{ normalizeEventSystemText(occurredAtModal.target.system) }}
         </span>
       </div>
       <div class="t-body t-1" style="font-weight: 500; word-break: break-word">

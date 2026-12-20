@@ -23,6 +23,14 @@ from .remediation import assignee, can_manage, changed, source_and_case
 from .runtime_log import event, request_id
 
 
+def event_create_fields(source, owner, user, options, start, end):
+    """Only event jobs use the collected system. Never substitute the ordinary todo default."""
+    require(isinstance(options, dict), "建单选项格式无效")
+    project_key = options.get("project_key", source.system)
+    require(isinstance(project_key, str) and project_key.strip(), "请选择事件对应的 Jira 系统")
+    return create_fields(owner, source.project, user, {**options, "project_key": project_key}, start, end)
+
+
 @endpoint("POST")
 def submit(request, data, project_id, pk, task_id):
     require(task_id <= 2**63 - 1, "待办不存在", 404)
@@ -83,7 +91,7 @@ def _submit(request, data, project_id, pk, task_id, retrying, options, origin_id
             if task.due_date and options.get("end_date"):
                 require(task.due_date == date_field(options["end_date"]), "待办截止日期已变更，请刷新后确认", 409)
             require(not (start and end and start > end), "截止日期不能早于开始日期")
-            payload.update(create_fields(task.assignee.username, source.project, request.user, options, start, end))
+            payload.update(event_create_fields(source, task.assignee.username, request.user, options, start, end))
             if task.due_date is None:
                 task.due_date = end
                 task.version += 1

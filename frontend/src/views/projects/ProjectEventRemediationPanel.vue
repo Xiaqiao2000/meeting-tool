@@ -51,6 +51,7 @@ import {
   priorityTagClass,
   todayStr
 } from '@/utils/format'
+import { normalizeEventSystemText } from '@/utils/jiraActions'
 
 const props = defineProps<{
   project: Project
@@ -386,6 +387,7 @@ const filteredListItems = computed(() => {
         item.recorder_name || '',
         item.owner || '',
         item.owner_name || '',
+        normalizeEventSystemText(item.system),
         (item.system_ids || []).join(' ')
       ]
         .join(' ')
@@ -514,10 +516,29 @@ const deleteTaskModal = reactive({
 })
 
 const jiraTask = ref<EventRemediationTask | null>(null)
-const jiraContext = computed(() => jiraTask.value && props.selectedEventId
-  ? { projectId: props.project.id, eventId: props.selectedEventId, taskId: jiraTask.value.id,
-      version: jiraTask.value.version, canRetry: jiraTask.value.can_create_jira }
-  : undefined)
+const jiraContext = computed(() =>
+  jiraTask.value && props.selectedEventId
+    ? {
+        projectId: props.project.id,
+        eventId: props.selectedEventId,
+        taskId: jiraTask.value.id,
+        version: jiraTask.value.version,
+        canRetry: jiraTask.value.can_create_jira,
+        eventSystem:
+          normalizeEventSystemText(jiraTask.value.system) ||
+          normalizeEventSystemText(detail.value?.event.system),
+        jiraCreateConfigured: detail.value?.jira_create_configured
+      }
+    : undefined
+)
+
+function eventSystemText(ev: Pick<ProjectEvent, 'system'> | null | undefined): string {
+  return normalizeEventSystemText(ev?.system)
+}
+
+function eventScopeSystemIds(ev: Pick<ProjectEvent, 'system_ids'> | null | undefined): string[] {
+  return (ev?.system_ids || []).map((sid) => sid.trim()).filter(Boolean)
+}
 
 function resetPlanEditor(planType: EventRemediationPlanType) {
   const ed = planEditors[planType]
@@ -533,6 +554,7 @@ function resetPlanEditor(planType: EventRemediationPlanType) {
 
 function resetDetailEditors() {
   jiraTask.value = null
+  quickAiTasksOpen.value = false
   resetPlanEditor('short')
   resetPlanEditor('long')
   savingBothPlans.value = false
@@ -1735,20 +1757,9 @@ onBeforeUnmount(() => {
                   <span>{{ detail.event.affected_service }}</span>
                 </span>
 
-                <span
-                  v-if="detail.event.system_ids && detail.event.system_ids.length > 0"
-                  class="rem-meta-item"
-                >
-                  <span class="meta-k">涉及系统</span>
-                  <span class="rem-chips">
-                    <span
-                      v-for="sid in detail.event.system_ids"
-                      :key="sid"
-                      class="tag tag-default t-num"
-                    >
-                      {{ sid }}
-                    </span>
-                  </span>
+                <span v-if="eventSystemText(detail.event)" class="rem-meta-item">
+                  <span class="meta-k">所属系统</span>
+                  <span class="tag tag-default">{{ eventSystemText(detail.event) }}</span>
                 </span>
               </div>
 
@@ -1849,6 +1860,18 @@ onBeforeUnmount(() => {
               <div class="rem-fact-row">
                 <span class="meta-k">最近更新时间</span>
                 <span class="t-num">{{ formatCompactTime(detail.event.updated_at) || '—' }}</span>
+              </div>
+              <div v-if="eventScopeSystemIds(detail.event).length > 0" class="rem-fact-row">
+                <span class="meta-k">采集范围</span>
+                <span class="rem-chips">
+                  <span
+                    v-for="sid in eventScopeSystemIds(detail.event)"
+                    :key="sid"
+                    class="tag tag-default t-num"
+                  >
+                    {{ sid }}
+                  </span>
+                </span>
               </div>
               <div class="rem-fact-row full">
                 <span class="meta-k">故障现象描述（→ 一、场景描述）</span>
@@ -2419,7 +2442,7 @@ onBeforeUnmount(() => {
               v-model="searchKeyword"
               type="search"
               class="input input-sm rem-search-input"
-              placeholder="搜索事件、Jira 或人员"
+              placeholder="搜索事件、系统、Jira 或人员"
               aria-label="搜索事件"
             />
 
@@ -2631,20 +2654,17 @@ onBeforeUnmount(() => {
                   <td>
                     <div class="rem-ev-cell">
                       <span class="rem-ev-title">{{ item.title }}</span>
-                      <span
-                        v-if="item.affected_service || (item.system_ids && item.system_ids.length)"
-                        class="t-xs t-3"
+                      <div
+                        v-if="eventSystemText(item) || item.affected_service"
+                        class="rem-ev-sub t-xs t-3"
                       >
-                        <template v-if="item.affected_service">{{ item.affected_service }}</template>
-                        <template
-                          v-if="item.affected_service && item.system_ids && item.system_ids.length"
-                        >
-                          ·
-                        </template>
-                        <template v-if="item.system_ids && item.system_ids.length">
-                          {{ item.system_ids.join(' / ') }}
-                        </template>
-                      </span>
+                        <span v-if="eventSystemText(item)" class="tag tag-default rem-sys-tag">
+                          {{ eventSystemText(item) }}
+                        </span>
+                        <span v-if="item.affected_service" class="rem-ev-service">
+                          {{ item.affected_service }}
+                        </span>
+                      </div>
                       <span v-if="item.description" class="t-xs t-2 rem-ev-desc-preview">
                         {{ item.description }}
                       </span>
@@ -2939,7 +2959,20 @@ onBeforeUnmount(() => {
     <!-- 复用的事件增改删 / 补录时间 / 导出弹窗 -->
     <JiraSyncModal
       :open="Boolean(jiraTask)"
-      :todos="jiraTask ? [{ ...jiraTask, project_id: project.id }] : []"
+      :todos="
+        jiraTask
+          ? [
+              {
+                ...jiraTask,
+                project_id: project.id,
+                system:
+                  normalizeEventSystemText(jiraTask.system) ||
+                  normalizeEventSystemText(detail?.event.system) ||
+                  undefined
+              }
+            ]
+          : []
+      "
       :remediation="jiraContext"
       :meeting="liveMeeting"
       @close="jiraTask = null"
@@ -2958,6 +2991,10 @@ onBeforeUnmount(() => {
       :open="quickAiTasksOpen"
       :project-id="project.id"
       :event-id="detail.event.id"
+      :event-system="detail.event.system"
+      :detail-version="detail.version"
+      :jira-gateway="detail.jira_gateway"
+      :jira-create-configured="detail.jira_create_configured"
       :short-plan="detail.short_plan || detail.report_data?.short_plan || ''"
       :long-plan="detail.long_plan || detail.report_data?.long_plan || ''"
       :short-plan-items="detail.report_data?.short_plan_items"
@@ -2965,6 +3002,7 @@ onBeforeUnmount(() => {
       :default-assignee="detail.owner"
       @close="quickAiTasksOpen = false"
       @created="onReportDetailUpdated"
+      @refresh="loadDetail(true)"
     />
   </div>
 </template>
@@ -3210,6 +3248,18 @@ onBeforeUnmount(() => {
 .rem-ev-title {
   font-weight: 600;
   color: var(--text-1);
+  overflow-wrap: anywhere;
+}
+
+.rem-ev-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+
+.rem-sys-tag {
+  max-width: 100%;
   overflow-wrap: anywhere;
 }
 

@@ -188,7 +188,7 @@ def remediation_items(user, projects, following, mine, today, stats_only, window
     )
     links = defaultdict(list)
     incidents, manuals = set(), set()
-    for event in candidates.only("project_id", "incident_id", "title"):
+    for event in candidates.select_related("incident").only("project_id", "incident_id", "incident__system", "title"):
         links[event_key(event.incident_id, event.pk)].append(event)
         if event.incident_id:
             incidents.add(event.incident_id)
@@ -210,7 +210,7 @@ def remediation_items(user, projects, following, mine, today, stats_only, window
         manage = (user.effective_role == "admin" or case.owner_id == user.pk
                   or user.effective_role == "sre" and project.pk in involved)
         row = {
-            **task_view(user, task, manage),
+            **task_view(user, task, manage, event),
             "item_kind": task.plan + "_remediation", "milestone_id": None,
             "project_id": project.pk, "project_name": project.name, "project_ids": [e.project_id for e in entries],
             "project_names": [projects[e.project_id].name for e in entries],
@@ -257,7 +257,7 @@ def filtered_items(user, params):
         if scope == "team" and others_only and row["assignee"] == user.username:
             continue
         if term:
-            keys = ("title", "milestone_title", "description", "assignee", "assignee_name", "jira_key")
+            keys = ("title", "milestone_title", "description", "assignee", "assignee_name", "jira_key", "system")
             candidates = [*row["project_names"], *(row.get(key) for key in keys)]
             if not any(term in (value or "").casefold() for value in candidates):
                 continue

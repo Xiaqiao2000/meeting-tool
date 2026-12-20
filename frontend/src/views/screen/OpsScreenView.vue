@@ -245,11 +245,6 @@ function setReportTabRef(tab: ReportTab, el: unknown) {
   }
 }
 
-// 倒计时状态
-const remainingSeconds = ref(600)
-const countdownPaused = ref(false)
-let countdownTimer: ReturnType<typeof setInterval> | null = null
-
 function computeStatsForTodos(todoList: Todo[]): StatsSummary & { rate: number | null; noJira: number } {
   let done = 0
   let overdue = 0
@@ -1493,12 +1488,6 @@ watch(
   { immediate: true }
 )
 
-function resetCountdownForProject(proj: ScreenProjectView | null) {
-  const mins = proj?.minutes || 10
-  remainingSeconds.value = mins * 60
-  countdownPaused.value = false
-}
-
 watch(
   [() => currentProject.value?.id, selectedMeetingId, () => selectedMeeting.value?.status === 'ended'],
   ([pid, mid, ended], [prevPid, prevMid]) => {
@@ -1511,21 +1500,8 @@ watch(
     jiraModalOpen.value = false
     selectedTodoIds.value = []
     cancelEditTitle()
-    resetCountdownForProject(currentProject.value)
   }
 )
-
-const countdownDisplay = computed(() => {
-  const sec = remainingSeconds.value
-  const isOver = sec < 0
-  const abs = Math.abs(sec)
-  const mm = String(Math.floor(abs / 60)).padStart(2, '0')
-  const ss = String(abs % 60).padStart(2, '0')
-  return {
-    text: `${isOver ? '+' : ''}${mm}:${ss}`,
-    cls: isOver ? 'over' : sec <= 120 ? 'warn' : ''
-  }
-})
 
 const presentingProject = ref(false)
 
@@ -1619,9 +1595,6 @@ function jumpToProject(projectId: number) {
 
 function switchMode(nextMode: ScreenMode) {
   mode.value = nextMode
-  if (nextMode === 'report' && currentProject.value) {
-    resetCountdownForProject(currentProject.value)
-  }
 }
 
 // ==================== 5. 汇报模式：事件项目列表、就地编辑与待办操作 ====================
@@ -3030,9 +3003,6 @@ async function loadMeetingScope(
     if (targetMode) {
       mode.value = targetMode
     }
-    if (mode.value === 'report' && !silent) {
-      resetCountdownForProject(currentProject.value)
-    }
   } catch (err) {
     if (seq !== scopeReqSeq || unmounted) return
     if (isAuthError(err) || (store.state.user?.id || '') !== reqUserId || (err instanceof ApiError && err.status === 404)) {
@@ -3343,12 +3313,6 @@ onMounted(async () => {
   updateClock()
   clockTimer = setInterval(updateClock, 1000)
 
-  countdownTimer = setInterval(() => {
-    if (mode.value === 'report' && !countdownPaused.value && currentProject.value) {
-      remainingSeconds.value -= 1
-    }
-  }, 1000)
-
   await applyRouteQuery()
   if (unmounted) return
   routeSyncReady.value = true
@@ -3465,7 +3429,6 @@ onBeforeUnmount(() => {
   unmounted = true
   scopeReqSeq += 1
   if (clockTimer) clearInterval(clockTimer)
-  if (countdownTimer) clearInterval(countdownTimer)
   if (retryRefreshTimer) clearTimeout(retryRefreshTimer)
   if (offSync) offSync()
 })
@@ -4633,33 +4596,8 @@ onBeforeUnmount(() => {
                     }}
                   </button>
 
-                  <div class="report-cd-bar">
-                    <div class="cd-meta">
-                      <span class="t-xs t-3">{{ currentProject.minutes }} 分钟</span>
-                      <span v-if="isMeetingEnded" class="tag tag-default cd-readonly-tag">
-                        已结束 · 只读快照
-                      </span>
-                    </div>
-                    <div class="cd-num" :class="countdownDisplay.cls">
-                      {{ countdownDisplay.text }}
-                    </div>
-                    <div class="cd-actions">
-                      <button
-                        type="button"
-                        class="btn btn-sm"
-                        @click="countdownPaused = !countdownPaused"
-                      >
-                        {{ countdownPaused ? '继续' : '暂停' }}
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-sm"
-                        @click="resetCountdownForProject(currentProject)"
-                      >
-                        重置
-                      </button>
-                    </div>
-                  </div>
+                  <span v-if="scopeType === 'meeting'" class="t-sm t-2">预计用时 {{ currentProject.minutes }} 分钟</span>
+                  <span v-if="isMeetingEnded" class="tag tag-default">已结束 · 只读快照</span>
                 </div>
               </div>
 
@@ -5095,13 +5033,12 @@ onBeforeUnmount(() => {
                                 {{ ev.title }}
                               </a>
                               <span v-else class="ev-title-text">{{ ev.title }}</span>
-                              <span
-                                v-for="sysId in ev.system_ids || []"
-                                :key="sysId"
-                                class="badge"
-                              >
-                                {{ sysId }}
+                              <span v-if="ev.system" class="badge event-system" :title="ev.system">
+                                {{ ev.system }}
                               </span>
+                            </div>
+                            <div v-if="ev.system_ids?.length" class="ev-sub-meta t-xs t-3">
+                              采集系统 ID：{{ ev.system_ids.join(' / ') }}
                             </div>
                             <div
                               v-if="ev.affected_service || ev.event_reason_type"
@@ -5932,12 +5869,11 @@ onBeforeUnmount(() => {
             <span v-if="eventTimeTarget.jira_key" class="tag tag-success t-num">
               {{ eventTimeTarget.jira_key }}
             </span>
-            <span
-              v-for="sysId in eventTimeTarget.system_ids || []"
-              :key="sysId"
-              class="badge"
-            >
-              {{ sysId }}
+            <span v-if="eventTimeTarget.system" class="badge event-system" :title="eventTimeTarget.system">
+              {{ eventTimeTarget.system }}
+            </span>
+            <span v-if="eventTimeTarget.system_ids?.length" class="t-xs t-3">
+              采集系统 ID：{{ eventTimeTarget.system_ids.join(' / ') }}
             </span>
           </div>
           <div class="t-body t-1" style="font-weight: 500; word-break: break-word">
@@ -6102,7 +6038,6 @@ onBeforeUnmount(() => {
   --fs-sm: clamp(0.875rem, 0.14rem + 0.96cqi, 2.4375rem);
   --fs-xs: clamp(0.8125rem, 0.14rem + 0.82cqi, 2.0625rem);
   --fs-kpi: clamp(1.75rem, 0.35rem + 2.15cqi, 5.25rem);
-  --fs-timer: clamp(1.5rem, 0.3rem + 1.65cqi, 4.125rem);
   --fs-ctrl: clamp(0.875rem, 0.35rem + 0.62cqi, 1.875rem);
   --fs-table-ctl: clamp(0.8125rem, 0.25rem + 0.68cqi, 1.875rem);
   --fs-tag: clamp(0.75rem, 0.22rem + 0.64cqi, 1.75rem);
@@ -6419,56 +6354,6 @@ onBeforeUnmount(() => {
   background: var(--success-bg);
 }
 
-.report-cd-bar {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--sp-2) var(--sp-3);
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  padding: var(--sp-1) var(--sp-3);
-  box-shadow: var(--shadow-1);
-}
-
-.cd-meta {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--sp-1);
-  flex-wrap: wrap;
-}
-
-.cd-meta .t-xs {
-  font-size: var(--fs-ctrl);
-}
-
-.cd-readonly-tag {
-  margin-left: var(--sp-1);
-}
-
-.cd-num {
-  font-size: var(--fs-timer);
-  font-weight: 700;
-  font-family: var(--font-num);
-  color: var(--primary);
-  line-height: 1;
-  min-width: 3.4em;
-  text-align: center;
-}
-
-.cd-num.warn {
-  color: var(--warning-text);
-}
-
-.cd-num.over {
-  color: var(--error);
-}
-
-.cd-actions {
-  display: flex;
-  gap: var(--sp-1);
-}
-
 /* ==================== 主内容三栏网格与面板防压扁 ==================== */
 .screen-bd {
   height: auto;
@@ -6653,6 +6538,13 @@ onBeforeUnmount(() => {
   background: var(--border-2);
   color: var(--text-2);
   white-space: nowrap;
+}
+
+.badge.event-system {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .badge.r {

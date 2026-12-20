@@ -96,7 +96,7 @@ class ProjectExportTests(TestCase):
                                          event_system_ids=["PAY"])
         self.other.group = self.group
         self.other.save()
-        source = Incident.objects.create(jira_key="EV-18", system_ids=["PAY"], reason="分流异常",
+        source = Incident.objects.create(jira_key="EV-18", system="支付平台", system_ids=["PAY"], reason="分流异常",
                                          reason_type="变更", affected_service="支付", handle_process="切换路由")
         shared = ProjectEvent.objects.create(project=project, incident=source, title="本项目关联事件", occurred_at=self.now)
         ProjectEvent.objects.create(project=self.other, incident=source, title="其他项目关联标题")
@@ -125,6 +125,8 @@ class ProjectExportTests(TestCase):
         events = {r["事件名称"]: r for r in self.records(book, "事件")}
         self.assertEqual(set(events), {"本项目关联事件", "人工补录", "旧版未登记发生时间"})
         self.assertEqual(events["本项目关联事件"]["业务影响"], "支付")
+        self.assertEqual(events["本项目关联事件"]["事件系统"], "支付平台")
+        self.assertEqual(events["本项目关联事件"]["采集系统ID"], "PAY")
         self.assertEqual(events["旧版未登记发生时间"]["故障发生时间"], "待补录")
         self.assertEqual(events["本项目关联事件"]["故障发生时间"], self.now.replace(tzinfo=None))
         plans = {r["事件名称"]: r for r in self.records(book, "整改方案")}

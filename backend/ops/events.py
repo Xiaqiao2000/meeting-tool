@@ -37,6 +37,7 @@ def event_json(record):
         "source": "collected" if incident else "manual",
         "occurred_at": stamp(timezone.localtime(record.occurred_at)) if record.occurred_at else None,
         "jira_key": incident.jira_key if incident else "",
+        "system": record.system,
         "system_ids": incident.system_ids if incident else [],
         "level": incident.level if incident else "",
         "affected_service": incident.affected_service if incident else "",
@@ -82,6 +83,7 @@ def events(request, data, project_id, pk=None):
                 Q(title__icontains=keyword)
                 | Q(description__icontains=keyword)
                 | Q(incident__jira_key__icontains=keyword)
+                | Q(incident__system__icontains=keyword)
                 | Q(incident__affected_service__icontains=keyword)
                 | Q(recorder__first_name__icontains=keyword)
                 | Q(recorder__username__icontains=keyword)
@@ -197,6 +199,6 @@ def export_events(request, data, project_id):
             yield (project.name, timezone.localtime(row.occurred_at).strftime("%Y-%m-%d %H:%M:%S"),
                    item["title"], item["description"], item["jira_key"], ",".join(item["system_ids"]),
                    item["level"], item["affected_service"], item["handle_process"], item["recorder_name"],
-                   item["detail_url"])
-    return workbook_response("项目事件", ["项目", "故障发生时间", "事件名称", "事件描述", "事件编号", "系统",
-                                        "级别", "业务影响", "处置过程", "记录人", "详情链接"], values())
+                   item["detail_url"], item["system"])
+    return workbook_response("项目事件", ["项目", "故障发生时间", "事件名称", "事件描述", "事件编号", "采集系统ID",
+                                        "级别", "业务影响", "处置过程", "记录人", "详情链接", "事件系统"], values())

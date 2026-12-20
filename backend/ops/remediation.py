@@ -6,7 +6,7 @@ from django.utils import timezone
 
 from .events import event_json
 from .http import audit, boolean, choice, date_field, endpoint, local_date_bounds, permit, person, require, stamp, text_field, version
-from .jira_create_api import READBACK_FAILED, gateway_enabled
+from .jira_create_api import READBACK_FAILED, create_url_configured, gateway_enabled
 from .models import EventRemediation, Incident, Person, Project, ProjectEvent, RemediationDay, RemediationJira, RemediationTask
 from .projects import project_manager
 
@@ -81,10 +81,10 @@ def task_json(task):
             "block_reason": task.block_reason, "done": task.done}
 
 
-def task_view(user, task, manage):
+def task_view(user, task, manage, event):
     job = getattr(task, "jira", None)
     allowed = manage or user.pk == task.assignee_id
-    return {**task_json(task), "can_toggle": allowed, "can_create_jira": allowed,
+    return {**task_json(task), "system": event.system, "can_toggle": allowed, "can_create_jira": allowed,
             "jira_key": job.jira_key if job else None, "jira_status": job.jira_status if job else "",
             "jira_gateway": job.jira_gateway if job else gateway_enabled(),
             "jira_assignee_account": job.jira_assignee_account if job else "",
@@ -112,7 +112,8 @@ def source_and_case(project_id, pk, *, write):
     if not write:
         return event, case_of(event)
     if event.incident_id:
-        Incident.objects.select_for_update().only("id").get(pk=event.incident_id)
+        # The shared source may have been refreshed through another project while waiting.
+        event.incident = Incident.objects.select_for_update().get(pk=event.incident_id)
         key = {"incident_id": event.incident_id}
     else:
         key = {"manual_event_id": pk}
@@ -183,9 +184,12 @@ def detail_json(user, event, case):
 
     rows = list(case.tasks.select_related("assignee", "jira").order_by("pk")) if case else []
     created, completed = remediation_times([task.pk for task in rows])
+    gateway = gateway_enabled()
     return {
         **state(event, case),
         "event": event_json(event),
+        "jira_gateway": gateway,
+        "jira_create_configured": create_url_configured() if gateway else True,
         "projects": projects,
         "can_manage": manage,
         "can_group_review": can_group_review_user(user, event, case),
@@ -194,7 +198,7 @@ def detail_json(user, event, case):
         "quality_review": (case.quality_review if (case and isinstance(case.quality_review, dict)) else {}),
         "sre_group_review": (case.sre_group_review if (case and isinstance(case.sre_group_review, dict)) else {}),
         "report_published_at": stamp(case.report_published_at) if (case and case.report_published_at) else None,
-        "tasks": [{**task_view(user, t, manage), "created_at": created.get(t.pk),
+        "tasks": [{**task_view(user, t, manage, event), "created_at": created.get(t.pk),
                    "completed_at": completed.get(t.pk)} for t in rows],
     }
 
@@ -320,7 +324,7 @@ def write_task(request, data, project_id, pk, task_id=None):
         context = {"remediation_id": case.pk, "project_id": project_id}
         audit(request.user, "create" if create else "update", task, before={**before, **context} if before else None,
               after={**task_json(task), **context})
-    return task_view(request.user, task, manage), 201 if create else 200
+    return task_view(request.user, task, manage, event), 201 if create else 200
 
 
 def meeting_event_query(project_ids, start, end):
@@ -366,6 +370,6 @@ def meeting_events(project_ids, start, end):
                 **event_json(event), **{k: v for k, v in state(event, case).items()
                                        if k not in ("version", "recovered", "recovered_at")},
                 "reasons": reasons, "total": len(tasks), "done": sum(t.done for t in tasks), "overdue": overdue,
-                "tasks": [meeting_task_json(t) for t in tasks],
+                "tasks": [{**meeting_task_json(t), "system": event.system} for t in tasks],
             })
     return result

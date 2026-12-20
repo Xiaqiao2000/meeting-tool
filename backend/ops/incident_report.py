@@ -18,6 +18,7 @@ from .http import Problem, audit, boolean, choice, date_field, endpoint, permit,
 from .jira_create_api import create_url_configured, gateway_enabled
 from .models import EventRemediation, Incident, Person, Project, ProjectEvent, RemediationJira, RemediationTask
 from .remediation import assignee, can_manage, changed, detail_json, new_case, owner_of, source_and_case, task_json
+from .remediation_jira import event_create_fields
 from .runtime_log import event as log_event, request_id
 
 REPORT_STAGES = ("draft", "sre_approved", "ai_checked", "published")
@@ -318,7 +319,7 @@ def seed_report_from_event(event, existing_short="", existing_long=""):
     affected = _clean_str(incident.affected_service if incident else "", 2000)
     reason_type = _clean_str(incident.reason_type if incident else "", 200)
     level = _clean_str(incident.level if incident else "", 80)
-    systems = list(incident.system_ids) if incident and incident.system_ids else []
+    systems = [event.system] if event.system else []
     occurred_str = timezone.localtime(event.occurred_at).strftime("%Y-%m-%d %H:%M") if event.occurred_at else ""
 
     today = timezone.localdate()
@@ -580,7 +581,7 @@ def _event_facts_text(event, report=None):
         f"事件标题：{event.title}",
         f"发生时间：{occurred}",
         f"事件级别：{(incident.level if incident else '') or '未标注'}",
-        f"涉及系统：{', '.join(incident.system_ids) if incident and incident.system_ids else '未标注'}",
+        f"涉及系统：{event.system or '未标注'}",
         f"影响服务：{(incident.affected_service if incident else '') or '未标注'}",
         f"原因分类：{(incident.reason_type if incident else '') or '未标注'}",
         f"拉取的故障现象描述：\n{(incident.reason if incident else event.description) or '无'}",
@@ -1615,6 +1616,45 @@ def ai_tasks(request, data, project_id, pk):
     )
 
 
+def _lock_plan_assignees(items):
+    # A Jira assignee can differ from the task owner. Lock both in stable order.
+    names = {
+        row["assignee"]
+        for item in items if isinstance(item, dict)
+        for row in (item, item.get("jira_options"))
+        if isinstance(row, dict) and isinstance(row.get("assignee"), str) and row["assignee"]
+    }
+    if len(names) > 1:
+        list(Person.objects.select_for_update().filter(username__in=names).order_by("pk").values_list("pk", flat=True))
+
+
+def _plan_jira_payload(event, task, start, due):
+    label = "短期解决方案" if task.plan == "short" else "长期解决方案"
+    description = f"[{event.title} · {label}] {task.title}"
+    if start or due:
+        description += f"\n计划排期：{start.isoformat() if start else '未定'} ~ {due.isoformat() if due else '未定'}"
+    return {
+        "title": task.title, "description": description, "assignee": task.assignee.username,
+        "start_date": stamp(start), "end_date": stamp(due), "transition": None,
+        "_request_id": request_id.get(), "project_id": event.project_id,
+    }
+
+
+def _queue_plan_jira(user, event, task, start, due, data, gateway, source):
+    payload = _plan_jira_payload(event, task, start, due)
+    if gateway:
+        # Older clients only confirmed task creation on the gateway path.
+        if "jira_options" not in data:
+            return "请在整改待办行点击「转 Jira」补填系统与建单选项"
+        require(create_url_configured(), "生产 Jira 建单地址待配置，当前可预览填写")
+        payload.update(event_create_fields(event, task.assignee.username, user, data["jira_options"], start, due))
+    else:
+        require("jira_options" not in data, "建单接口配置已变化，请刷新")
+    RemediationJira.objects.create(task=task, jira_gateway=gateway, payload=payload)
+    audit(user, "jira_submit", task, after={"project_id": event.project_id, "source": source})
+    return ""
+
+
 @endpoint("POST")
 @transaction.atomic
 def create_plan_item_task(request, data, project_id, pk):
@@ -1623,10 +1663,10 @@ def create_plan_item_task(request, data, project_id, pk):
 
     event, case = source_and_case(project_id, pk, write=True)
     permit(can_manage(request.user, event, case))
-    require(data.keys() <= {"version", "plan", "index", "item", "create_jira"}, "存在不支持的参数")
+    require(data.keys() <= {"version", "plan", "index", "item", "create_jira", "jira_options"}, "存在不支持的参数")
 
     cur_version = case.version if case else 0
-    if "version" in data and data["version"] is not None:
+    if "jira_options" in data or data.get("version") is not None:
         require(
             type(data.get("version")) is int and data["version"] == cur_version,
             "事件报告已被其他人更新，请刷新核对后再生成待办",
@@ -1643,6 +1683,8 @@ def create_plan_item_task(request, data, project_id, pk):
     title = text_field(raw_item, "title", "", 200, True)
     raw_assignee = _clean_str(raw_item.get("assignee"), 150)
     require(bool(raw_assignee), "请先为该整改事项选择跟进人")
+    if "jira_options" in data:
+        _lock_plan_assignees([{"assignee": raw_assignee, "jira_options": data["jira_options"]}])
     target_person = assignee(request.user, raw_assignee, None)
 
     start_raw = _clean_str(raw_item.get("start_date"), 20)
@@ -1705,23 +1747,8 @@ def create_plan_item_task(request, data, project_id, pk):
     jira_queued = False
     jira_bound = False
     jira_skipped_reason = ""
-    plan_label = "短期解决方案" if plan == "short" else "长期解决方案"
-    desc_bits = [
-        f"[{event.title} · {plan_label}] {task.title}",
-        f"计划排期：{start.isoformat()} ~ {due.isoformat()}",
-    ]
-    payload = {
-        "title": task.title,
-        "description": "\n".join(desc_bits),
-        "assignee": target_person.username,
-        "start_date": start.isoformat(),
-        "end_date": due.isoformat(),
-        "transition": None,
-        "_request_id": request_id.get(),
-        "project_id": project_id,
-    }
-
     if manual_jira_key:
+        payload = _plan_jira_payload(event, task, start, due)
         payload["manual_bind"] = True
         try:
             RemediationJira.objects.create(
@@ -1742,12 +1769,10 @@ def create_plan_item_task(request, data, project_id, pk):
         )
         jira_bound = True
     elif want_jira:
-        if gateway:
-            jira_skipped_reason = "已创建整改待办；生产 Jira 网关需在待办行点击「转 Jira」补填系统与经办选项"
-        else:
-            RemediationJira.objects.create(task=task, jira_gateway=False, payload=payload)
-            audit(request.user, "jira_submit", task, after={"project_id": project_id, "source": "report_plan_item"})
-            jira_queued = True
+        jira_skipped_reason = _queue_plan_jira(
+            request.user, event, task, start, due, data, gateway, "report_plan_item"
+        )
+        jira_queued = not jira_skipped_reason
 
     updated_item = {
         "title": title,
@@ -1780,7 +1805,7 @@ def create_plan_item_task(request, data, project_id, pk):
     # Reload task with jira relation for response
     task = RemediationTask.objects.select_related("assignee", "jira").get(pk=task.pk)
     return {
-        "task": task_view(request.user, task, True),
+        "task": task_view(request.user, task, True, event),
         "jira_queued": jira_queued,
         "jira_bound": jira_bound,
         "jira_skipped_reason": jira_skipped_reason,
@@ -1795,15 +1820,22 @@ def batch_tasks(request, data, project_id, pk):
     """Batch-create remediation tasks from structured plan items and optionally submit Jira jobs with start/end dates."""
     event, case = source_and_case(project_id, pk, write=True)
     permit(can_manage(request.user, event, case))
-    require(data.keys() <= {"tasks"}, "存在不支持的参数")
+    require(data.keys() <= {"tasks", "version"}, "存在不支持的参数")
     raw_tasks = data.get("tasks")
     require(isinstance(raw_tasks, list) and 1 <= len(raw_tasks) <= 20, "请至少勾选 1 条待办（单次最多 20 条）")
 
+    # Gateway submissions can create external issues. Reject repeated confirmations
+    # under the same case lock, while accepting legacy task-only clients.
+    versioned = "version" in data or any(isinstance(t, dict) and "jira_options" in t for t in raw_tasks)
+    current = case.version if case else 0
+    if versioned:
+        require(type(data.get("version")) is int, "请提供当前整改版本")
+        require(data["version"] == current, "整改待办已更新，请刷新核对后再提交", 409)
     if case is None:
         case = new_case(event)
         case.save()
-    elif case.version == 0:
-        case.version = 1
+    elif versioned or current == 0:
+        case.version = current + 1
         case.save(update_fields=["version"])
 
     gateway = gateway_enabled()
@@ -1811,21 +1843,7 @@ def batch_tasks(request, data, project_id, pk):
     jira_queued = 0
     jira_skipped = []
 
-    # Pre-lock all referenced active Person rows in canonical pk order to prevent AB-BA deadlocks
-    # when multiple users concurrently submit batch tasks with overlapping assignees in different orders.
-    raw_assignees = [
-        item.get("assignee")
-        for item in raw_tasks
-        if isinstance(item, dict) and isinstance(item.get("assignee"), str) and item.get("assignee")
-    ]
-    if raw_assignees:
-        list(
-            Person.objects.select_for_update()
-            .filter(username__in=set(raw_assignees))
-            .order_by("pk")
-            .values_list("pk", flat=True)
-        )
-
+    _lock_plan_assignees(raw_tasks)
     for idx, item in enumerate(raw_tasks, start=1):
         require(isinstance(item, dict), f"第 {idx} 条待办格式无效")
         plan = choice(item, "plan", "short", ("short", "long"))
@@ -1857,29 +1875,10 @@ def batch_tasks(request, data, project_id, pk):
         created_rows.append(task)
 
         if want_jira:
-            if gateway:
-                jira_skipped.append({
-                    "task_id": task.pk,
-                    "title": task.title,
-                    "reason": "生产 Jira 网关需在待办行点击「转 Jira」补充系统与经办选项",
-                })
+            reason = _queue_plan_jira(request.user, event, task, start, due, item, gateway, "ai_report_batch")
+            if reason:
+                jira_skipped.append({"task_id": task.pk, "title": task.title, "reason": reason})
             else:
-                plan_label = "短期解决方案" if plan == "short" else "长期解决方案"
-                desc_bits = [f"[{event.title} · {plan_label}] {task.title}"]
-                if start or due:
-                    desc_bits.append(f"计划排期：{start.isoformat() if start else '未定'} ~ {due.isoformat() if due else '未定'}")
-                payload = {
-                    "title": task.title,
-                    "description": "\n".join(desc_bits),
-                    "assignee": target_person.username,
-                    "start_date": start.isoformat() if start else None,
-                    "end_date": due.isoformat() if due else None,
-                    "transition": None,
-                    "_request_id": request_id.get(),
-                    "project_id": project_id,
-                }
-                RemediationJira.objects.create(task=task, jira_gateway=False, payload=payload)
-                audit(request.user, "jira_submit", task, after={"project_id": project_id, "source": "ai_report_batch"})
                 jira_queued += 1
 
     changed(case)

@@ -9,36 +9,84 @@ import * as format from '../src/utils/format.ts'
 import * as actions from '../src/utils/jiraActions.ts'
 import * as pagination from '../src/composables/useClientPagination.ts'
 
-// 真实弹窗 setup 和 Vue 响应式生命周期，接口和子组件全部在内存中替代。
+// 真实弹窗 setup、共享 composable 和 Vue 响应式生命周期，接口和子组件全部在内存中替代。
 const source = readFileSync(new URL('../src/components/JiraSyncModal.vue', import.meta.url), 'utf8')
 const script = compileScript(parse(source).descriptor, { id: 'jira-sync' })
 const { outputText } = ts.transpileModule(script.content, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
 })
 
-function mountModal(t) {
+const composableSource = readFileSync(
+  new URL('../src/composables/useJiraGatewayOptions.ts', import.meta.url),
+  'utf8'
+)
+const { outputText: composableOutputText } = ts.transpileModule(composableSource, {
+  compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+})
+
+class MockApiError extends Error {
+  constructor(message, status, data) {
+    super(message)
+    this.status = status
+    this.data = data
+  }
+  get reference() {
+    return ''
+  }
+}
+
+function mountModal(t, opts = {}) {
   const props = vue.reactive({ open: false, todos: [], remediation: undefined })
   const requests = []
+  const toasts = []
   const store = {
-    state: { people: ['demo'] }, personOf: () => ({ active: true, role: 'member' }),
-    filterSelectableMemberIds: ids => ids, toast() {}, notifyError(err) { throw err }
+    state: { people: ['demo'] },
+    personOf: () => ({ active: true, role: 'member' }),
+    personName: id => id,
+    isPickerHiddenPerson: () => false,
+    filterSelectableMemberIds: ids => ids,
+    refreshCatalog: async () => {},
+    toast(msg, type) { toasts.push({ msg, type }) },
+    notifyError(err) { throw err }
   }
   const api = {
-    listJiraSystems: async () => ({ configured: true, systems: [] }),
-    listProjects: async () => [1, 2].map(id => ({ id, reporter: 'demo' })),
-    getJiraCreateOptions: async () => ({ categories: ['演示'], create_url_configured: true }),
+    listJiraSystems: opts.listJiraSystems || (async () => ({
+      configured: opts.systemsConfigured ?? true,
+      systems: opts.systems || []
+    })),
+    listProjects: async () => (opts.projects || [1, 2].map(id => ({ id, name: '项目' + id, reporter: 'demo' }))),
+    getJiraCreateOptions: async () => ({
+      categories: opts.categories || ['演示'],
+      default_project_key: opts.defaultProjectKey || 'YWFW',
+      create_url_configured: opts.createUrlConfigured ?? true
+    }),
     listTodos: async () => props.todos,
-    getEventRemediation: async () => ({ tasks: props.todos }),
-    submitJira: async (ids, options, meetingId, openOnly) => { requests.push({ ids, options, openOnly }); return [] },
+    getEventRemediation: opts.getEventRemediation || (async () => ({
+      event: opts.remediationEvent || {},
+      tasks: props.todos
+    })),
+    submitJira: async (ids, options, meetingId, openOnly) => { requests.push({ kind: 'submit', ids, options, openOnly }); return [] },
+    retryJira: async (ids) => { requests.push({ kind: 'retry', ids }); return [] },
     submitRemediationJira: async (project, event, id, version, retry, options) => {
-      requests.push({ project, event, id, options })
+      requests.push({ kind: 'remediation', project, event, id, version, retry, options })
       return { todo_id: id, state: 'linked' }
     }
   }
   const modules = {
-    vue, '@/api/client': { api }, '@/stores/app': { useAppStore: () => store },
-    '@/utils/format': format, '@/utils/jiraActions': actions, '@/composables/useClientPagination': pagination
+    vue,
+    '@/api/client': { api, ApiError: MockApiError },
+    '@/stores/app': { useAppStore: () => store },
+    '@/utils/format': format,
+    '@/utils/jiraActions': actions,
+    '@/composables/useClientPagination': pagination
   }
+  const composableExports = {}
+  runInNewContext(composableOutputText, {
+    exports: composableExports,
+    require: id => modules[id]
+  })
+  modules['@/composables/useJiraGatewayOptions'] = composableExports
+
   const exports = {}
   runInNewContext(outputText, { exports, require: id => id.endsWith('.vue') ? {} : modules[id] })
   let vm
@@ -56,12 +104,13 @@ function mountModal(t) {
     await new Promise(resolve => setImmediate(resolve))
   }
   const close = async () => { props.open = false; await vue.nextTick() }
-  return { vm, requests, open, close, props }
+  return { vm, requests, toasts, open, close, props }
 }
 
-const row = (id, project_id, jira_gateway = false) => ({
+const row = (id, project_id, jira_gateway = false, extra = {}) => ({
   id, project_id, jira_gateway, title: '演示', description: '原文' + project_id, assignee: 'demo',
-  sync_state: 'unlinked', jira_key: null, start_date: '2026-01-01', end_date: '2026-01-02'
+  sync_state: 'unlinked', jira_key: null, start_date: '2026-01-01', end_date: '2026-01-02',
+  ...extra
 })
 const remediation = { projectId: 2, eventId: 3, taskId: 1, version: 1, canRetry: true }
 const doc = { sections: [{ label: '测试', text: '初始批次内容' }] }
@@ -135,3 +184,139 @@ for (const gateway of [false, true]) {
     assert.equal(requests[0].options[2].description, '补充说明')
   })
 }
+
+const SYNTH_SYSTEMS = [
+  { systemId: 'PAY_CORE', systemName: '支付核心系统' },
+  { systemId: 'SETTLE_V2', systemName: '清算中心' }
+]
+
+test('整改待办按 system ID / 名称自动匹配默认且可修改，异步加载不覆盖用户手工选择', async t => {
+  // 1) 按 system ID（不区分大小写）自动匹配并可手动修改
+  const m1 = mountModal(t, { systems: SYNTH_SYSTEMS })
+  await m1.open(
+    [row(1, 2, true, { system: 'pay_core' })],
+    { ...remediation, eventSystem: 'pay_core' }
+  )
+  assert.equal(m1.vm.draft.value[1].project_key, 'PAY_CORE')
+  assert.equal(m1.vm.remediationEventSystem.value, 'pay_core')
+  m1.vm.draft.value[1].project_key = 'SETTLE_V2'
+  m1.vm.onProjectKeyChange(1)
+  m1.vm.draft.value[1].category = '演示'
+  await m1.vm.runSubmit()
+  assert.equal(m1.requests.length, 1)
+  assert.equal(m1.requests[0].options.project_key, 'SETTLE_V2')
+
+  // 2) 按系统名称自动匹配，且目录延迟返回时不覆盖用户已修改值
+  let resolveSystems
+  const deferredSystems = new Promise(resolve => { resolveSystems = resolve })
+  const m2 = mountModal(t, { listJiraSystems: () => deferredSystems })
+  await m2.open(
+    [row(1, 2, true, { system: '支付核心系统' })],
+    { ...remediation, eventSystem: '支付核心系统' }
+  )
+  assert.equal(m2.vm.draft.value[1].project_key, '')
+  m2.vm.draft.value[1].project_key = 'SETTLE_V2'
+  m2.vm.onProjectKeyChange(1)
+  resolveSystems({ configured: true, systems: SYNTH_SYSTEMS })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(m2.vm.draft.value[1].project_key, 'SETTLE_V2')
+})
+
+test('整改待办 system 缺失或不匹配时不回填 YWFW 且阻断空系统提交', async t => {
+  const { vm, requests, open, close } = mountModal(t, { systems: SYNTH_SYSTEMS })
+
+  // 缺失 system
+  await open([row(1, 2, true)], { ...remediation, eventSystem: '' })
+  assert.equal(vm.draft.value[1].project_key, '')
+  assert.equal(vm.rowSystemResolution(vm.displayRows.value[0].todo)?.status, 'missing')
+  vm.draft.value[1].category = '演示'
+  await vm.runSubmit()
+  assert.equal(requests.length, 0)
+  assert.equal(vm.fieldErrors.value[1]?.project_key, '请选择系统ID')
+
+  // 不匹配目录的 system
+  await close()
+  await open([row(1, 2, true, { system: '未知模拟系统' })], { ...remediation, eventSystem: '未知模拟系统' })
+  assert.equal(vm.draft.value[1].project_key, '')
+  assert.equal(vm.rowSystemResolution(vm.displayRows.value[0].todo)?.status, 'unmatched')
+  vm.draft.value[1].category = '演示'
+  await vm.runSubmit()
+  assert.equal(requests.length, 0)
+  assert.equal(vm.fieldErrors.value[1]?.project_key, '请选择系统ID')
+
+  // 手动选择目录系统后可提交
+  vm.draft.value[1].project_key = 'PAY_CORE'
+  vm.onProjectKeyChange(1)
+  await vm.runSubmit()
+  assert.equal(requests.length, 1)
+  assert.equal(requests[0].options.project_key, 'PAY_CORE')
+})
+
+test('普通待办仍回落 defaultProjectKey（YWFW），失败重试与未配置阻断符合预期', async t => {
+  // 普通待办回落 YWFW
+  const m1 = mountModal(t, { systems: SYNTH_SYSTEMS, defaultProjectKey: 'YWFW' })
+  await m1.open([row(1, 1, true)])
+  assert.equal(m1.vm.draft.value[1].project_key, 'YWFW')
+  m1.vm.draft.value[1].project_key = ''
+  m1.vm.draft.value[1].category = '演示'
+  await m1.vm.runSubmit()
+  assert.equal(m1.requests.length, 1)
+  assert.equal(m1.requests[0].options[1].project_key, 'YWFW')
+
+  // 未配置建单时阻断首次提交，但失败重试仍直接走 submitRemediationJira(retry=true)
+  const m2 = mountModal(t, { systems: SYNTH_SYSTEMS, createUrlConfigured: false })
+  await m2.open(
+    [row(1, 2, true, { system: 'PAY_CORE' })],
+    { ...remediation, eventSystem: 'PAY_CORE', jiraCreateConfigured: false }
+  )
+  assert.match(m2.vm.confirmDisabledReason.value, /尚未配置/)
+  m2.vm.draft.value[1].category = '演示'
+  await m2.vm.runSubmit(false)
+  assert.equal(m2.requests.length, 0)
+
+  // 失败重试无需补填选项且照常提交 retry=true
+  await m2.close()
+  await m2.open(
+    [row(1, 2, true, { sync_state: 'failed' })],
+    { ...remediation, eventSystem: '' }
+  )
+  await m2.vm.runSubmit(true, [1])
+  assert.equal(m2.requests.length, 1)
+  assert.equal(m2.requests[0].retry, true)
+  assert.equal(m2.requests[0].options, undefined)
+})
+
+test('refreshTodoStates 拉取整改详情时透传 event.system 补齐缺失系统', async t => {
+  const { vm, open } = mountModal(t, {
+    systems: SYNTH_SYSTEMS,
+    getEventRemediation: async () => ({
+      event: { id: 3, system: '清算中心' },
+      tasks: [row(1, 2, true, { system: '' })]
+    })
+  })
+  await open([row(1, 2, true)], { ...remediation, eventSystem: '' })
+  assert.equal(vm.draft.value[1].project_key, '')
+  await vm.refreshTodoStates(false)
+  assert.equal(vm.displayRows.value[0].todo.system, '清算中心')
+  assert.equal(vm.draft.value[1].project_key, 'SETTLE_V2')
+})
+
+test('刷新事件系统时替换旧预填，未匹配则清空，并保留用户选定的系统', async t => {
+  let system = '清算中心'
+  const { vm, open } = mountModal(t, {
+    systems: SYNTH_SYSTEMS,
+    getEventRemediation: async () => ({ event: { id: 3, system }, tasks: [row(1, 2, true, { system })] })
+  })
+  await open([row(1, 2, true, { system: 'PAY_CORE' })], { ...remediation, eventSystem: 'PAY_CORE' })
+  assert.equal(vm.draft.value[1].project_key, 'PAY_CORE')
+  await vm.refreshTodoStates()
+  assert.equal(vm.draft.value[1].project_key, 'SETTLE_V2')
+  system = '未知系统'
+  await vm.refreshTodoStates()
+  assert.equal(vm.draft.value[1].project_key, '')
+  vm.draft.value[1].project_key = 'PAY_CORE'
+  vm.onProjectKeyChange(1)
+  system = '清算中心'
+  await vm.refreshTodoStates()
+  assert.equal(vm.draft.value[1].project_key, 'PAY_CORE')
+})

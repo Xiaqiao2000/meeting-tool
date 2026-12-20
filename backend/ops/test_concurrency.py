@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 import threading
+from unittest.mock import patch
 
 from django.db import connections
 from django.test import Client, TransactionTestCase
@@ -105,6 +106,29 @@ class MultiUserConcurrencyTests(TransactionTestCase):
         self.assertTrue(all(c in (201, 409, 400) for c in codes), f"unexpected codes: {codes}")
         self.assertEqual(RemediationTask.objects.filter(remediation__incident__jira_key="CONC-INC-001").count(), 1)
         self.assertEqual(RemediationJira.objects.count(), 1)
+
+    @patch("ops.incident_report.gateway_enabled", return_value=True)
+    @patch("ops.incident_report.create_url_configured", return_value=True)
+    def test_replayed_gateway_batch_only_queues_once(self, configured, gateway):
+        today = timezone.localdate().isoformat()
+        url = f"/api/projects/{self.ev_proj1.pk}/events/{self.ev1.pk}/report/batch-tasks"
+        data = {
+            "version": self.ev1.incident.remediation.version,
+            "tasks": [{
+                "title": "核对告警覆盖", "plan": "short", "assignee": self.sre1.username,
+                "start_date": today, "due_date": today, "create_jira": True,
+                "jira_options": {"category": "脚本开发", "project_key": "PAY", "assignee": self.sre2.username},
+            }],
+        }
+
+        def worker(idx):
+            client = Client()
+            client.force_login(self.sre1 if idx % 2 else self.sre2)
+            return client.post(url, data, content_type="application/json").status_code
+
+        self.assertCountEqual(self._run_parallel(4, worker), [201, 409, 409, 409])
+        self.assertEqual(RemediationTask.objects.count(), 1)
+        self.assertEqual(RemediationJira.objects.get().payload["project_key"], "PAY")
 
     def test_concurrent_cross_project_batch_tasks_opposite_assignees_no_deadlock(self):
         today = timezone.localdate().isoformat()

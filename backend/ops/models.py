@@ -65,6 +65,8 @@ class Project(Versioned):
 
 class Incident(models.Model):
     jira_key = models.CharField(max_length=100, unique=True)
+    # Returned by the source. system_ids below records the queries that matched.
+    system = models.CharField(max_length=200, blank=True, default="", db_default="")
     system_ids = models.JSONField(default=list)
     reason = models.TextField()
     affected_service = models.TextField(blank=True)
@@ -84,6 +86,10 @@ class ProjectEvent(Versioned):
     recorder = models.ForeignKey(Person, null=True, on_delete=models.PROTECT)
     detail_url = models.URLField(max_length=2048, blank=True, default="https://www.baidu.com/")
     updated_at = models.DateTimeField(auto_now=True)
+
+    @property
+    def system(self):
+        return self.incident.system if self.incident_id else ""
 
     class Meta:
         ordering = ["-updated_at", "-pk"]

@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import AiMark from '@/components/AiMark.vue'
 import AppModal from '@/components/AppModal.vue'
 import ConfirmedDateTime from '@/components/ConfirmedDateTime.vue'
+import JiraSystemPicker from '@/components/JiraSystemPicker.vue'
 import IncidentAiTasksModal from './IncidentAiTasksModal.vue'
 import { api, ApiError } from '@/api/client'
 import type {
@@ -11,10 +12,18 @@ import type {
   IncidentQualityItem,
   IncidentReportStage,
   IncidentTimelineEntry,
+  JiraCreateOptions,
   TodoPriority
 } from '@/api/types'
+import { useJiraGatewayOptions } from '@/composables/useJiraGatewayOptions'
 import { useAppStore } from '@/stores/app'
 import { formatDateTime, priorityLabel } from '@/utils/format'
+import {
+  normalizeEventSystemText,
+  validateJiraGatewayRow,
+  type JiraGatewayField,
+  type JiraGatewayFieldErrors
+} from '@/utils/jiraActions'
 
 const props = defineProps<{
   projectId: number
@@ -58,6 +67,121 @@ const busyAction = ref<'' | 'draft' | 'save' | 'sre_approve' | 'ai_review' | 'gr
 const busyPlanItemKey = ref('')
 const dirty = ref(false)
 const conflictMsg = ref('')
+
+// Single plan-item gateway Jira confirmation modal state (reuses shared composable)
+const planJiraOpts = useJiraGatewayOptions()
+let planJiraSession = 0
+const planJiraModal = reactive({
+  open: false,
+  kind: 'short' as 'short' | 'long',
+  index: -1,
+  project_key: '',
+  category: '',
+  assignee: '',
+  estimate_hours: '',
+  userEditedProjectKey: false,
+  errors: {} as JiraGatewayFieldErrors
+})
+
+const planJiraTargetItem = computed<IncidentPlanItem | null>(() => {
+  if (!planJiraModal.open || planJiraModal.index < 0) return null
+  const list = planJiraModal.kind === 'short' ? form.short_plan_items : form.long_plan_items
+  return list[planJiraModal.index] ?? null
+})
+
+const planJiraEventSystem = computed(() => normalizeEventSystemText(props.detail.event.system))
+const planJiraSystemResolution = computed(() => planJiraOpts.resolveEventSystem(props.detail.event.system))
+const planJiraConfigured = computed(() =>
+  planJiraOpts.isCreateConfigured(props.detail.jira_create_configured)
+)
+const planJiraProjectMembers = computed(() => planJiraOpts.membersForProject(props.projectId))
+
+const planJiraNeedsAssigneePicker = computed(() => {
+  const item = planJiraTargetItem.value
+  if (!item || !planJiraOpts.optionsLoaded.value) return false
+  const orig = item.assignee.trim()
+  return !orig || !planJiraProjectMembers.value.includes(orig)
+})
+
+const planJiraEffectiveAssignee = computed(() => {
+  const item = planJiraTargetItem.value
+  const orig = item?.assignee.trim() || ''
+  if (orig && planJiraProjectMembers.value.includes(orig)) return orig
+  return planJiraModal.assignee.trim()
+})
+
+const planJiraSubmitDisabled = computed(() => {
+  if (!planJiraModal.open || Boolean(busyPlanItemKey.value)) return true
+  if (!planJiraConfigured.value || planJiraOpts.catalogState.value === 'loading') return true
+  if (planJiraOpts.loadingOptions.value || Boolean(planJiraOpts.optionsError.value)) return true
+  if (!planJiraOpts.optionsLoaded.value) return true
+  return false
+})
+
+function clearPlanJiraError(field: JiraGatewayField) {
+  if (!planJiraModal.errors[field]) return
+  const next = { ...planJiraModal.errors }
+  delete next[field]
+  planJiraModal.errors = next
+}
+
+function onPlanJiraProjectKeyChange(val: string) {
+  planJiraModal.project_key = val
+  planJiraModal.userEditedProjectKey = true
+  clearPlanJiraError('project_key')
+}
+
+function applyPlanJiraDefaultSystem() {
+  if (!planJiraModal.open || planJiraModal.userEditedProjectKey) return
+  const { status, matchedId } = planJiraSystemResolution.value
+  if (status === 'loading') return
+  planJiraModal.project_key = matchedId
+  if (matchedId) clearPlanJiraError('project_key')
+}
+
+watch(planJiraEventSystem, applyPlanJiraDefaultSystem)
+
+async function loadPlanJiraGatewayOptions(opened = planJiraSession) {
+  const isCurrent = () => opened === planJiraSession
+  await planJiraOpts.loadAll(isCurrent)
+  if (!isCurrent()) return
+  applyPlanJiraDefaultSystem()
+}
+
+async function retryPlanJiraSystems() {
+  const opened = planJiraSession
+  await planJiraOpts.loadSystems(() => opened === planJiraSession)
+  if (opened === planJiraSession) {
+    applyPlanJiraDefaultSystem()
+  }
+}
+
+async function retryPlanJiraOptions() {
+  const opened = planJiraSession
+  await planJiraOpts.loadOptions(() => opened === planJiraSession)
+}
+
+function openPlanJiraModal(kind: 'short' | 'long', idx: number) {
+  planJiraSession++
+  const opened = planJiraSession
+  planJiraModal.kind = kind
+  planJiraModal.index = idx
+  planJiraModal.project_key = ''
+  planJiraModal.category = ''
+  planJiraModal.assignee = ''
+  planJiraModal.estimate_hours = ''
+  planJiraModal.userEditedProjectKey = false
+  planJiraModal.errors = {}
+  planJiraModal.open = true
+  planJiraOpts.reset()
+  void loadPlanJiraGatewayOptions(opened)
+}
+
+function closePlanJiraModal() {
+  if (busyPlanItemKey.value) return
+  planJiraSession++
+  planJiraModal.open = false
+}
 
 const flowPopoverVisible = computed(() => flowHovered.value || flowPinned.value)
 
@@ -119,6 +243,7 @@ function closeFlowPopover() {
 }
 
 onBeforeUnmount(() => {
+  planJiraSession++
   if (flowCloseTimer) {
     clearTimeout(flowCloseTimer)
     flowCloseTimer = null
@@ -204,9 +329,18 @@ function planItemConfirmHint(item: IncidentPlanItem): string {
   if (item.start_date > item.end_date) {
     return '结束时间不能早于开始时间'
   }
-  return item.jira_key?.trim()
-    ? `点击确定生成该条待办并绑定 Jira「${item.jira_key.trim()}」`
-    : '点击确定单条生成整改待办与 Jira 任务'
+  if (item.jira_key?.trim()) {
+    return `点击确定生成该条待办并绑定 Jira「${item.jira_key.trim()}」`
+  }
+  if (!props.detail.jira_gateway && props.detail.jira_create_configured === false) {
+    return 'Jira 建单尚未配置，当前不可自动建单；点击确定仅生成整改待办'
+  }
+  if (props.detail.jira_gateway) {
+    return props.detail.jira_create_configured === false
+      ? 'Jira 建单尚未配置，当前不可发起建单；点击确定可仅生成整改待办'
+      : '点击确定配置网关建单选项并生成整改待办与 Jira'
+  }
+  return '点击确定单条生成整改待办与 Jira 任务'
 }
 
 function canConfirmPlanItem(item: IncidentPlanItem): boolean {
@@ -220,21 +354,21 @@ function canConfirmPlanItem(item: IncidentPlanItem): boolean {
   )
 }
 
-async function handleConfirmPlanItem(kind: 'short' | 'long', idx: number) {
-  if (!canEdit.value || busyAction.value || busyPlanItemKey.value) return
+async function submitPlanItemTask(
+  kind: 'short' | 'long',
+  idx: number,
+  opts: { createJira: boolean; jiraOptions?: JiraCreateOptions; unconfiguredHint?: boolean }
+): Promise<boolean> {
+  if (!canEdit.value || busyAction.value || busyPlanItemKey.value) return false
   const list = kind === 'short' ? form.short_plan_items : form.long_plan_items
   const item = list[idx]
-  if (!item || item.task_id) return
-  if (!canConfirmPlanItem(item)) {
-    store.toast(planItemConfirmHint(item), 'info')
-    return
-  }
+  if (!item || item.task_id) return false
 
   const key = `${kind}-${idx}`
   busyPlanItemKey.value = key
   conflictMsg.value = ''
   try {
-    const res = await api.createIncidentPlanItemTask(props.projectId, props.detail.event.id, {
+    const reqPayload: Parameters<typeof api.createIncidentPlanItemTask>[2] = {
       version: props.detail.version,
       plan: kind,
       index: idx,
@@ -246,8 +380,10 @@ async function handleConfirmPlanItem(kind: 'short' | 'long', idx: number) {
         priority: item.priority,
         jira_key: (item.jira_key || '').trim()
       },
-      create_jira: true
-    })
+      create_jira: opts.createJira,
+      ...(opts.jiraOptions ? { jira_options: opts.jiraOptions } : {})
+    }
+    const res = await api.createIncidentPlanItemTask(props.projectId, props.detail.event.id, reqPayload)
 
     // Sync generated task binding back onto this row without discarding other unsaved idea rows
     item.task_id = res.task.id
@@ -265,19 +401,115 @@ async function handleConfirmPlanItem(kind: 'short' | 'long', idx: number) {
       store.toast(`已生成待办并绑定 Jira「${res.task.jira_key}」`, 'success', 3800)
     } else if (res.jira_queued) {
       store.toast('已生成整改待办并自动提交 Jira 建单', 'success', 3800)
+    } else if (opts.unconfiguredHint || res.jira_create_configured === false) {
+      store.toast('已生成整改待办；Jira 建单未配置，不可发起建单', 'info', 4600)
     } else if (res.jira_skipped_reason) {
       store.toast(res.jira_skipped_reason, 'info', 4600)
+    } else if (opts.createJira) {
+      store.toast('已生成整改待办，但未发起 Jira 建单，请在待办中核对', 'info', 4600)
     } else {
       store.toast('已生成整改待办', 'success')
     }
+    return true
   } catch (err) {
     if (err instanceof ApiError && err.status === 409) {
       conflictMsg.value = err.message || '事件报告已被他人更新，请刷新核对后再试。'
+      planJiraModal.open = false
     } else {
       store.notifyError(err, '生成待办与 Jira 失败')
     }
+    return false
   } finally {
     busyPlanItemKey.value = ''
+  }
+}
+
+async function handleConfirmPlanItem(kind: 'short' | 'long', idx: number) {
+  if (!canEdit.value || busyAction.value || busyPlanItemKey.value) return
+  const list = kind === 'short' ? form.short_plan_items : form.long_plan_items
+  const item = list[idx]
+  if (!item || item.task_id) return
+  if (!canConfirmPlanItem(item)) {
+    store.toast(planItemConfirmHint(item), 'info')
+    return
+  }
+
+  // 已填 Jira 单号：保持原绑定逻辑不变，不传 jira_options
+  if (item.jira_key?.trim()) {
+    await submitPlanItemTask(kind, idx, { createJira: true })
+    return
+  }
+
+  // 网关模式：弹出网关建单确认弹窗
+  if (props.detail.jira_gateway) {
+    openPlanJiraModal(kind, idx)
+    return
+  }
+
+  // 直连模式：若未配置建单则仅创建待办并明确提示，不误报 Jira 成功
+  const directCreateJira = props.detail.jira_create_configured !== false
+  await submitPlanItemTask(kind, idx, {
+    createJira: directCreateJira,
+    unconfiguredHint: !directCreateJira
+  })
+}
+
+async function confirmPlanJiraLocalOnly() {
+  if (!planJiraModal.open || !planJiraTargetItem.value) return
+  const ok = await submitPlanItemTask(planJiraModal.kind, planJiraModal.index, {
+    createJira: false,
+    unconfiguredHint: !planJiraConfigured.value
+  })
+  if (ok) {
+    planJiraSession++
+    planJiraModal.open = false
+  }
+}
+
+async function confirmPlanJiraWithGateway() {
+  const item = planJiraTargetItem.value
+  if (!planJiraModal.open || !item) return
+  if (!planJiraConfigured.value) {
+    store.toast('Jira 建单尚未配置，当前不可发起建单', 'info', 4200)
+    return
+  }
+  if (planJiraSubmitDisabled.value) {
+    store.toast(planJiraOpts.optionsError.value || '建单选项尚未加载完成，请稍候重试', 'error')
+    return
+  }
+
+  const check = validateJiraGatewayRow({
+    title: item.title,
+    isEvent: true,
+    defaultProjectKey: planJiraOpts.defaultProjectKey.value,
+    categories: planJiraOpts.categories.value,
+    allowedMembers: planJiraProjectMembers.value,
+    existingStartDate: '',
+    existingEndDate: '',
+    draft: {
+      project_key: planJiraModal.project_key,
+      category: planJiraModal.category,
+      assignee: planJiraEffectiveAssignee.value,
+      estimate_hours: planJiraModal.estimate_hours,
+      start_date: item.start_date,
+      end_date: item.end_date
+    },
+    includeDatesInOptions: true
+  })
+  if (!check.ok || !check.option) {
+    planJiraModal.errors = check.errors
+    store.toast(check.firstToast || '请先完善网关建单必填项', 'error')
+    return
+  }
+
+  planJiraModal.errors = {}
+  const ok = await submitPlanItemTask(planJiraModal.kind, planJiraModal.index, {
+    createJira: true,
+    jiraOptions: check.option
+  })
+  if (ok) {
+    planJiraSession++
+    planJiraModal.open = false
   }
 }
 
@@ -357,6 +589,8 @@ function syncFromDetail(d: EventRemediationDetail, force = false, resetViewMode 
   }
   if (resetViewMode) {
     viewMode.value = d.report_stage === 'published' ? 'preview' : 'edit'
+    planJiraSession++
+    planJiraModal.open = false
   }
   showGroupReviewBox.value = d.report_stage === 'ai_checked'
   dirty.value = false
@@ -368,6 +602,10 @@ watch(
   (next, prev) => {
     const switchedEvent = !prev || prev.event.id !== next.event.id
     syncFromDetail(next, switchedEvent || !dirty.value, switchedEvent)
+    if (planJiraModal.open && !busyPlanItemKey.value && prev && next.version !== prev.version) {
+      closePlanJiraModal()
+      conflictMsg.value = '事件报告已更新，请核对最新改进计划后再确认建单。'
+    }
   },
   { immediate: true }
 )
@@ -1522,6 +1760,160 @@ function formatShortTime(iso: string | null | undefined): string {
       </template>
     </AppModal>
 
+    <!-- 单项改进计划网关建单确认弹窗 -->
+    <AppModal
+      :open="planJiraModal.open"
+      title="生成整改待办并转 Jira"
+      width="560px"
+      :dismissible="!busyPlanItemKey"
+      @close="closePlanJiraModal"
+    >
+      <div v-if="planJiraTargetItem" class="ir-pj-wrap">
+        <div class="ir-pj-summary">
+          <div class="font-medium t-1">{{ planJiraTargetItem.title }}</div>
+          <div class="t-xs t-2 ir-pj-meta">
+            <span>跟进人：{{ planAssigneeLabel(planJiraTargetItem) }}</span>
+            <span>·</span>
+            <span class="t-num">{{ planJiraTargetItem.start_date }} ~ {{ planJiraTargetItem.end_date }}</span>
+            <span>·</span>
+            <span>事件系统：<b class="t-1">{{ planJiraEventSystem || '未标明（请下拉选择）' }}</b></span>
+          </div>
+        </div>
+
+        <div v-if="!planJiraConfigured" class="ir-alert ir-alert-warn" role="status">
+          Jira 建单尚未配置，当前不可发起 Jira 建单。您仍可点击「仅生成整改待办」创建本地跟进待办。
+        </div>
+
+        <template v-else>
+          <div v-if="planJiraOpts.optionsError.value" class="ir-alert ir-alert-warn" role="alert">
+            {{ planJiraOpts.optionsError.value }}
+            <button type="button" class="link-btn" @click="retryPlanJiraOptions">重试</button>
+          </div>
+          <div v-if="planJiraOpts.catalogNoticeText.value" class="t-xs t-3" role="status">
+            {{ planJiraOpts.catalogNoticeText.value }}
+            <button
+              v-if="planJiraOpts.catalogState.value === 'error'"
+              type="button"
+              class="link-btn"
+              @click="retryPlanJiraSystems"
+            >
+              重试
+            </button>
+          </div>
+
+          <div class="ir-pj-form">
+            <div class="form-item" style="margin-bottom: 0">
+              <label class="form-label">系统 ID <span class="ir-req">*</span></label>
+              <JiraSystemPicker
+                :model-value="planJiraModal.project_key"
+                :systems="planJiraOpts.systems.value"
+                :searchable="planJiraOpts.catalogState.value === 'ready'"
+                class="input input-sm t-num"
+                :class="{ 'input-error': Boolean(planJiraModal.errors.project_key) }"
+                maxlength="98"
+                :disabled="planJiraOpts.catalogState.value === 'loading' || planJiraOpts.loadingOptions.value || Boolean(busyPlanItemKey)"
+                @update:model-value="onPlanJiraProjectKeyChange"
+              />
+              <div v-if="planJiraModal.errors.project_key" class="form-error show" role="alert">
+                {{ planJiraModal.errors.project_key }}
+              </div>
+              <div
+                v-else-if="!planJiraModal.project_key.trim() && planJiraSystemResolution.hint"
+                class="t-xs ir-pj-hint"
+              >
+                {{ planJiraSystemResolution.hint }}
+              </div>
+            </div>
+
+            <div class="form-item" style="margin-bottom: 0">
+              <label class="form-label">运维支持分类 <span class="ir-req">*</span></label>
+              <select
+                v-model="planJiraModal.category"
+                class="select select-compact"
+                :class="{ 'input-error': Boolean(planJiraModal.errors.category) }"
+                :disabled="planJiraOpts.loadingOptions.value || Boolean(busyPlanItemKey)"
+                @change="clearPlanJiraError('category')"
+              >
+                <option value="">请选择运维支持分类</option>
+                <option v-for="cat in planJiraOpts.categories.value" :key="cat" :value="cat">
+                  {{ cat }}
+                </option>
+              </select>
+              <div v-if="planJiraModal.errors.category" class="form-error show" role="alert">
+                {{ planJiraModal.errors.category }}
+              </div>
+            </div>
+
+            <div v-if="planJiraNeedsAssigneePicker" class="form-item" style="margin-bottom: 0">
+              <label class="form-label">Jira 经办人 <span class="ir-req">*</span></label>
+              <select
+                v-model="planJiraModal.assignee"
+                class="select select-compact"
+                :class="{ 'input-error': Boolean(planJiraModal.errors.assignee) }"
+                :disabled="planJiraOpts.loadingOptions.value || Boolean(busyPlanItemKey)"
+                @change="clearPlanJiraError('assignee')"
+              >
+                <option value="">
+                  {{ planJiraProjectMembers.length ? '请补选项目在用成员' : '该项目暂无在用成员' }}
+                </option>
+                <option v-for="id in planJiraProjectMembers" :key="id" :value="id">
+                  {{ store.personName(id) }}（{{ id }}）
+                </option>
+              </select>
+              <div v-if="planJiraModal.errors.assignee" class="form-error show" role="alert">
+                {{ planJiraModal.errors.assignee }}
+              </div>
+              <div v-else class="t-xs ir-pj-hint">
+                当前跟进人 {{ planAssigneeLabel(planJiraTargetItem) }} 不在项目在用成员中，请补选 Jira 经办人
+              </div>
+            </div>
+
+            <div class="form-item" style="margin-bottom: 0">
+              <label class="form-label">预估工时（小时，选填）</label>
+              <input
+                v-model="planJiraModal.estimate_hours"
+                type="text"
+                inputmode="decimal"
+                maxlength="16"
+                placeholder="留空默认 2 小时"
+                class="input input-sm t-num"
+                :class="{ 'input-error': Boolean(planJiraModal.errors.estimate_hours) }"
+                :disabled="Boolean(busyPlanItemKey)"
+                @input="clearPlanJiraError('estimate_hours')"
+              />
+              <div v-if="planJiraModal.errors.estimate_hours" class="form-error show" role="alert">
+                {{ planJiraModal.errors.estimate_hours }}
+              </div>
+            </div>
+          </div>
+        </template>
+      </div>
+
+      <template #footer>
+        <div class="flex items-center justify-end w-full gap-2">
+          <button type="button" class="btn btn-sm" :disabled="Boolean(busyPlanItemKey)" @click="closePlanJiraModal">
+            取消
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="Boolean(busyPlanItemKey)"
+            @click="confirmPlanJiraLocalOnly"
+          >
+            {{ planJiraConfigured ? '仅生成待办' : '仅生成整改待办' }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-primary"
+            :disabled="planJiraSubmitDisabled"
+            @click="confirmPlanJiraWithGateway"
+          >
+            {{ busyPlanItemKey ? '提交中…' : '确认生成待办并转 Jira' }}
+          </button>
+        </div>
+      </template>
+    </AppModal>
+
     <IncidentAiTasksModal
       :open="aiTasksOpen"
       :project-id="projectId"
@@ -1531,8 +1923,13 @@ function formatShortTime(iso: string | null | undefined): string {
       :short-plan-items="form.short_plan_items"
       :long-plan-items="form.long_plan_items"
       :default-assignee="detail.owner"
+      :event-system="detail.event.system"
+      :detail-version="detail.version"
+      :jira-gateway="detail.jira_gateway"
+      :jira-create-configured="detail.jira_create_configured"
       @close="aiTasksOpen = false"
       @created="handleTasksCreated"
+      @refresh="emit('refresh')"
     />
   </div>
 </template>
@@ -2158,6 +2555,42 @@ function formatShortTime(iso: string | null | undefined): string {
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+}
+
+/* Single plan-item gateway Jira confirm modal */
+.ir-pj-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ir-pj-summary {
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-2);
+  background: var(--bg-page);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ir-pj-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.ir-pj-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ir-req {
+  color: var(--error);
+  font-weight: 600;
+}
+.ir-pj-hint {
+  margin-top: 4px;
+  color: var(--warning-text);
+  line-height: 1.4;
 }
 
 @media (max-width: 1080px) {

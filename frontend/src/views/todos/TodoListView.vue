@@ -16,6 +16,7 @@ import { api, ApiError } from '@/api/client'
 import type {
   DateFilterBy,
   DateFilterPreset,
+  JiraTodo,
   Milestone,
   Project,
   Todo,
@@ -51,7 +52,8 @@ import {
   canInlineCreateJiraTodo,
   canRetryJiraTodo,
   filterJiraSubmittableTodos,
-  formatJiraActionLabel
+  formatJiraActionLabel,
+  normalizeEventSystemText
 } from '@/utils/jiraActions'
 
 type ViewScope = 'mine' | 'team' | 'all'
@@ -77,6 +79,7 @@ interface RemediationModalContext {
   taskId: number
   version: number
   canRetry: boolean
+  eventSystem?: string
 }
 
 interface SavedFilterView {
@@ -250,6 +253,7 @@ function normalizeWorkItem(
     project_ids: rawProjIds.length > 0 ? rawProjIds : projectId > 0 ? [projectId] : [],
     event_id: raw.event_id ?? null,
     event_title: raw.event_title,
+    system: kind === 'todo' ? undefined : normalizeEventSystemText(raw.system) || undefined,
     plan:
       raw.plan ??
       (kind === 'short_remediation' ? 'short' : kind === 'long_remediation' ? 'long' : undefined),
@@ -368,7 +372,7 @@ const selectedIds = ref<Set<number>>(new Set())
 const busyItemKeys = ref<Set<string>>(new Set())
 
 const jiraModalOpen = ref(false)
-const singleJiraTodo = ref<Todo | null>(null)
+const singleJiraTodo = ref<JiraTodo | null>(null)
 const jiraModalRemediation = ref<RemediationModalContext | undefined>(undefined)
 const importModalOpen = ref(false)
 
@@ -797,6 +801,7 @@ function matchesBaseFormFilters(item: EnrichedWorkItem): boolean {
       ...(item.project_names ?? [item.project_name]),
       item.title,
       item.milestone_title,
+      !isOrdinaryTodo(item) ? item.system : undefined,
       item.description,
       item.progress,
       item.outcome,
@@ -1545,14 +1550,20 @@ function openSingleJira(item: EnrichedWorkItem) {
     singleJiraTodo.value = item
   } else {
     if (!item.event_id) return
+    const eventSystem = normalizeEventSystemText(item.system)
     jiraModalRemediation.value = {
       projectId: item.project_id,
       eventId: item.event_id,
       taskId: item.id,
       version: item.version,
-      canRetry: Boolean(item.can_create_jira)
+      canRetry: Boolean(item.can_create_jira),
+      eventSystem
     }
-    singleJiraTodo.value = { ...item, end_date: effectiveDueDate(item) }
+    singleJiraTodo.value = {
+      ...item,
+      end_date: effectiveDueDate(item),
+      system: eventSystem || undefined
+    }
   }
   jiraModalOpen.value = true
 }
@@ -2166,301 +2177,309 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <!-- 事项类型切换条 + 在办/归档项目范围切换 -->
-    <div class="kind-bar mb-3">
-      <div class="kind-tabs" role="group" aria-label="事项类型筛选">
-        <button
-          type="button"
-          class="kind-tab"
-          :class="{ active: activeKind === 'all' }"
-          :aria-pressed="activeKind === 'all'"
-          @click="selectKind('all')"
-        >
-          <span>全部事项</span>
-          <span class="kind-cnt t-num">{{ kindCounts.all }}</span>
-        </button>
-        <button
-          type="button"
-          class="kind-tab"
-          :class="{ active: activeKind === 'todo' }"
-          :aria-pressed="activeKind === 'todo'"
-          @click="selectKind('todo')"
-        >
-          <span>普通待办</span>
-          <span class="kind-cnt t-num">{{ kindCounts.todo }}</span>
-        </button>
-        <button
-          type="button"
-          class="kind-tab"
-          :class="{ active: activeKind === 'short_remediation' }"
-          :aria-pressed="activeKind === 'short_remediation'"
-          @click="selectKind('short_remediation')"
-        >
-          <span>短期整改</span>
-          <span class="kind-cnt t-num">{{ kindCounts.short_remediation }}</span>
-        </button>
-        <button
-          type="button"
-          class="kind-tab"
-          :class="{ active: activeKind === 'long_remediation' }"
-          :aria-pressed="activeKind === 'long_remediation'"
-          @click="selectKind('long_remediation')"
-        >
-          <span>长期整改</span>
-          <span class="kind-cnt t-num">{{ kindCounts.long_remediation }}</span>
-        </button>
-      </div>
-
-      <div class="kind-bar-right">
-        <span v-if="activeScope === 'all'" class="tag tag-processing">
-          全站事项
-        </span>
-        <div class="tabs-pill archive-scope-pill" role="group" aria-label="项目归档状态">
+    <!-- 统一筛选与快捷视图工具栏 -->
+    <section class="todo-toolbar-surface mb-3" aria-label="待办筛选工具栏">
+      <!-- 事项类型切换条 + 在办/归档项目范围切换 -->
+      <div class="kind-bar">
+        <div class="kind-tabs" role="group" aria-label="事项类型筛选">
           <button
             type="button"
-            class="tab team-pill-btn"
-            :class="{ active: !archivedOnly }"
-            :aria-pressed="!archivedOnly"
-            @click="setArchivedMode(false)"
+            class="kind-tab"
+            :class="{ active: activeKind === 'all' }"
+            :aria-pressed="activeKind === 'all'"
+            @click="selectKind('all')"
           >
-            在办项目
+            <span>全部事项</span>
+            <span class="kind-cnt t-num">{{ kindCounts.all }}</span>
           </button>
           <button
             type="button"
-            class="tab team-pill-btn"
-            :class="{ active: archivedOnly }"
-            :aria-pressed="archivedOnly"
-            @click="setArchivedMode(true)"
+            class="kind-tab"
+            :class="{ active: activeKind === 'todo' }"
+            :aria-pressed="activeKind === 'todo'"
+            @click="selectKind('todo')"
           >
-            仅看归档项目
+            <span>普通待办</span>
+            <span class="kind-cnt t-num">{{ kindCounts.todo }}</span>
+          </button>
+          <button
+            type="button"
+            class="kind-tab"
+            :class="{ active: activeKind === 'short_remediation' }"
+            :aria-pressed="activeKind === 'short_remediation'"
+            @click="selectKind('short_remediation')"
+          >
+            <span>短期整改</span>
+            <span class="kind-cnt t-num">{{ kindCounts.short_remediation }}</span>
+          </button>
+          <button
+            type="button"
+            class="kind-tab"
+            :class="{ active: activeKind === 'long_remediation' }"
+            :aria-pressed="activeKind === 'long_remediation'"
+            @click="selectKind('long_remediation')"
+          >
+            <span>长期整改</span>
+            <span class="kind-cnt t-num">{{ kindCounts.long_remediation }}</span>
           </button>
         </div>
+
+        <div class="kind-bar-right">
+          <span v-if="activeScope === 'all'" class="tag tag-processing">
+            全站事项
+          </span>
+          <div class="tabs-pill archive-scope-pill" role="group" aria-label="项目归档状态">
+            <button
+              type="button"
+              class="tab team-pill-btn"
+              :class="{ active: !archivedOnly }"
+              :aria-pressed="!archivedOnly"
+              @click="setArchivedMode(false)"
+            >
+              在办项目
+            </button>
+            <button
+              type="button"
+              class="tab team-pill-btn"
+              :class="{ active: archivedOnly }"
+              :aria-pressed="archivedOnly"
+              @click="setArchivedMode(true)"
+            >
+              仅看归档项目
+            </button>
+          </div>
+        </div>
       </div>
-    </div>
 
-    <!-- 状态 / 紧迫度快捷筛选胶囊 -->
-    <div class="chip-group mb-3" role="group" aria-label="快捷状态筛选">
-      <button
-        type="button"
-        class="chip"
-        :class="{ active: quickFilter === 'all' }"
-        :aria-pressed="quickFilter === 'all'"
-        @click="selectQuickFilter('all')"
-      >
-        <span>全部</span>
-        <span class="cnt">{{ capsuleCounts.all }}</span>
-      </button>
-
-      <button
-        type="button"
-        class="chip"
-        :class="{ active: quickFilter === 'pending' }"
-        :aria-pressed="quickFilter === 'pending'"
-        @click="selectQuickFilter('pending')"
-      >
-        <span>待处理</span>
-        <span class="cnt">{{ capsuleCounts.pending }}</span>
-      </button>
-
-      <button
-        v-if="quickFilter === 'today' || capsuleCounts.today > 0"
-        type="button"
-        class="chip"
-        :class="{ active: quickFilter === 'today' }"
-        :aria-pressed="quickFilter === 'today'"
-        @click="selectQuickFilter('today')"
-      >
-        <span>今天到期</span>
-        <span class="cnt">{{ capsuleCounts.today }}</span>
-      </button>
-
-      <button
-        type="button"
-        class="chip"
-        :class="{ active: quickFilter === 'due_soon' }"
-        :aria-pressed="quickFilter === 'due_soon'"
-        title="今天及未来 3 天内到期且未完成的事项"
-        @click="selectQuickFilter('due_soon')"
-      >
-        <span>即将到期</span>
-        <span class="cnt">{{ capsuleCounts.due_soon }}</span>
-      </button>
-
-      <button
-        type="button"
-        class="chip"
-        :class="{ active: quickFilter === 'overdue' }"
-        :aria-pressed="quickFilter === 'overdue'"
-        @click="selectQuickFilter('overdue')"
-      >
-        <span>已逾期</span>
-        <span class="cnt">{{ capsuleCounts.overdue }}</span>
-      </button>
-
-      <button
-        type="button"
-        class="chip"
-        :class="{ active: quickFilter === 'blocked' }"
-        :aria-pressed="quickFilter === 'blocked'"
-        @click="selectQuickFilter('blocked')"
-      >
-        <span>阻塞</span>
-        <span class="cnt">{{ capsuleCounts.blocked }}</span>
-      </button>
-
-      <button
-        v-if="quickFilter === 'jira_error' || capsuleCounts.jira_error > 0"
-        type="button"
-        class="chip"
-        :class="{ active: quickFilter === 'jira_error' }"
-        :aria-pressed="quickFilter === 'jira_error'"
-        @click="selectQuickFilter('jira_error')"
-      >
-        <span>Jira 异常</span>
-        <span class="cnt">{{ capsuleCounts.jira_error }}</span>
-      </button>
-
-      <button
-        type="button"
-        class="chip"
-        :class="{ active: quickFilter === 'done' }"
-        :aria-pressed="quickFilter === 'done'"
-        @click="selectQuickFilter('done')"
-      >
-        <span>已完成</span>
-        <span class="cnt">{{ capsuleCounts.done }}</span>
-      </button>
-
-      <template v-if="savedViews.length > 0">
-        <span class="t-xs t-3 saved-views-label">个人视图：</span>
-        <span
-          v-for="v in savedViews"
-          :key="v.id"
-          class="chip saved-view-chip"
-          role="button"
-          tabindex="0"
-          @click="applySavedView(v)"
-          @keydown.enter.prevent="applySavedView(v)"
-          @keydown.space.prevent="applySavedView(v)"
-        >
-          <span>{{ v.name }}</span>
+      <!-- 状态 / 紧迫度快捷筛选胶囊 + 收起式任务日期筛选 -->
+      <div class="quick-filter-row">
+        <div class="chip-group" role="group" aria-label="快捷状态筛选">
           <button
             type="button"
-            class="saved-view-del"
-            :aria-label="`删除视图 ${v.name}`"
-            title="删除该视图"
-            @click.stop="removeSavedView(v.id)"
+            class="chip"
+            :class="{ active: quickFilter === 'all' }"
+            :aria-pressed="quickFilter === 'all'"
+            @click="selectQuickFilter('all')"
           >
-            ✕
+            <span>全部</span>
+            <span class="cnt">{{ capsuleCounts.all }}</span>
           </button>
-        </span>
-      </template>
-    </div>
 
-    <!-- 统一多口径日期筛选条 -->
-    <UnifiedDateFilterBar
-      :model-value="dateFilter"
-      compact
-      class="mb-3"
-      @update:model-value="onDateFilterChange"
-    />
+          <button
+            type="button"
+            class="chip"
+            :class="{ active: quickFilter === 'pending' }"
+            :aria-pressed="quickFilter === 'pending'"
+            @click="selectQuickFilter('pending')"
+          >
+            <span>待处理</span>
+            <span class="cnt">{{ capsuleCounts.pending }}</span>
+          </button>
 
-    <!-- 筛选栏 -->
-    <form class="filter-bar compact-filter-bar" @submit.prevent="applySearch()">
-      <input
-        v-model="draftFilter.keyword"
-        type="search"
-        class="input filter-kw"
-        placeholder="搜索任务 / 事件 / 里程碑 / 项目 / 工单号"
-        aria-label="搜索事项关键字"
-        @input="applySearch(false)"
-      />
+          <button
+            v-if="quickFilter === 'today' || capsuleCounts.today > 0"
+            type="button"
+            class="chip"
+            :class="{ active: quickFilter === 'today' }"
+            :aria-pressed="quickFilter === 'today'"
+            @click="selectQuickFilter('today')"
+          >
+            <span>今天到期</span>
+            <span class="cnt">{{ capsuleCounts.today }}</span>
+          </button>
 
-      <div
-        v-if="activeScope === 'team'"
-        class="tabs-pill team-member-pill"
-        role="group"
-        aria-label="成员范围"
-      >
-        <button
-          type="button"
-          class="tab team-pill-btn"
-          :class="{ active: teamMemberMode === 'all' }"
-          @click="setTeamMemberMode('all')"
-        >
-          全部成员
-        </button>
-        <button
-          type="button"
-          class="tab team-pill-btn"
-          :class="{ active: teamMemberMode === 'others' }"
-          @click="setTeamMemberMode('others')"
-        >
-          仅看他人
-        </button>
+          <button
+            type="button"
+            class="chip"
+            :class="{ active: quickFilter === 'due_soon' }"
+            :aria-pressed="quickFilter === 'due_soon'"
+            title="今天及未来 3 天内到期且未完成的事项"
+            @click="selectQuickFilter('due_soon')"
+          >
+            <span>即将到期</span>
+            <span class="cnt">{{ capsuleCounts.due_soon }}</span>
+          </button>
+
+          <button
+            type="button"
+            class="chip"
+            :class="{ active: quickFilter === 'overdue' }"
+            :aria-pressed="quickFilter === 'overdue'"
+            @click="selectQuickFilter('overdue')"
+          >
+            <span>已逾期</span>
+            <span class="cnt">{{ capsuleCounts.overdue }}</span>
+          </button>
+
+          <button
+            type="button"
+            class="chip"
+            :class="{ active: quickFilter === 'blocked' }"
+            :aria-pressed="quickFilter === 'blocked'"
+            @click="selectQuickFilter('blocked')"
+          >
+            <span>阻塞</span>
+            <span class="cnt">{{ capsuleCounts.blocked }}</span>
+          </button>
+
+          <button
+            v-if="quickFilter === 'jira_error' || capsuleCounts.jira_error > 0"
+            type="button"
+            class="chip"
+            :class="{ active: quickFilter === 'jira_error' }"
+            :aria-pressed="quickFilter === 'jira_error'"
+            @click="selectQuickFilter('jira_error')"
+          >
+            <span>Jira 异常</span>
+            <span class="cnt">{{ capsuleCounts.jira_error }}</span>
+          </button>
+
+          <button
+            type="button"
+            class="chip"
+            :class="{ active: quickFilter === 'done' }"
+            :aria-pressed="quickFilter === 'done'"
+            @click="selectQuickFilter('done')"
+          >
+            <span>已完成</span>
+            <span class="cnt">{{ capsuleCounts.done }}</span>
+          </button>
+
+          <template v-if="savedViews.length > 0">
+            <span class="t-xs t-3 saved-views-label">个人视图：</span>
+            <span
+              v-for="v in savedViews"
+              :key="v.id"
+              class="chip saved-view-chip"
+              role="button"
+              tabindex="0"
+              @click="applySavedView(v)"
+              @keydown.enter.prevent="applySavedView(v)"
+              @keydown.space.prevent="applySavedView(v)"
+            >
+              <span>{{ v.name }}</span>
+              <button
+                type="button"
+                class="saved-view-del"
+                :aria-label="`删除视图 ${v.name}`"
+                title="删除该视图"
+                @click.stop="removeSavedView(v.id)"
+              >
+                ✕
+              </button>
+            </span>
+          </template>
+        </div>
+
+        <div class="todo-date-filter-slot">
+          <UnifiedDateFilterBar
+            :model-value="dateFilter"
+            label="任务日期"
+            hover-popover
+            popover-align="right"
+            compact
+            @update:model-value="onDateFilterChange"
+          />
+        </div>
       </div>
 
-      <select
-        v-if="activeScope !== 'mine'"
-        v-model="draftFilter.assignee"
-        class="select filter-assignee"
-        aria-label="按跟进人筛选"
-        @change="applySearch()"
-      >
-        <option value="">全部跟进人</option>
-        <option
-          v-if="draftFilter.assignee && !store.selectableBusinessPeople.value.some((p) => p.id === draftFilter.assignee)"
-          :value="draftFilter.assignee"
-          disabled
+      <!-- 筛选栏 -->
+      <form class="filter-bar compact-filter-bar" @submit.prevent="applySearch()">
+        <input
+          v-model="draftFilter.keyword"
+          type="search"
+          class="input filter-kw"
+          placeholder="搜索任务 / 事件 / 系统 / 里程碑 / 项目 / 工单号"
+          aria-label="搜索事项关键字"
+          @input="applySearch(false)"
+        />
+
+        <div
+          v-if="activeScope === 'team'"
+          class="tabs-pill team-member-pill"
+          role="group"
+          aria-label="成员范围"
         >
-          {{ store.personName(draftFilter.assignee) }}
-        </option>
-        <option v-for="p in store.selectableBusinessPeople.value" :key="p.id" :value="p.id">
-          {{ p.name }}
-        </option>
-      </select>
+          <button
+            type="button"
+            class="tab team-pill-btn"
+            :class="{ active: teamMemberMode === 'all' }"
+            @click="setTeamMemberMode('all')"
+          >
+            全部成员
+          </button>
+          <button
+            type="button"
+            class="tab team-pill-btn"
+            :class="{ active: teamMemberMode === 'others' }"
+            @click="setTeamMemberMode('others')"
+          >
+            仅看他人
+          </button>
+        </div>
 
-      <select
-        v-model="draftFilter.project_id"
-        class="select filter-project"
-        aria-label="按所属项目筛选"
-        @change="applySearch()"
-      >
-        <option value="">{{ activeScope === 'team' ? '全部相关项目' : '全部项目' }}</option>
-        <option v-for="p in filterProjectOptions" :key="p.id" :value="p.id">
-          {{ p.name }}
-        </option>
-      </select>
+        <select
+          v-if="activeScope !== 'mine'"
+          v-model="draftFilter.assignee"
+          class="select filter-assignee"
+          aria-label="按跟进人筛选"
+          @change="applySearch()"
+        >
+          <option value="">全部跟进人</option>
+          <option
+            v-if="draftFilter.assignee && !store.selectableBusinessPeople.value.some((p) => p.id === draftFilter.assignee)"
+            :value="draftFilter.assignee"
+            disabled
+          >
+            {{ store.personName(draftFilter.assignee) }}
+          </option>
+          <option v-for="p in store.selectableBusinessPeople.value" :key="p.id" :value="p.id">
+            {{ p.name }}
+          </option>
+        </select>
 
-      <select
-        v-model="draftFilter.status"
-        class="select filter-status"
-        aria-label="按具体状态筛选"
-        @change="applySearch()"
-      >
-        <option value="">细分状态</option>
-        <option value="open">未开始</option>
-        <option value="doing">进行中</option>
-        <option value="done">已完成</option>
-      </select>
+        <select
+          v-model="draftFilter.project_id"
+          class="select filter-project"
+          aria-label="按所属项目筛选"
+          @change="applySearch()"
+        >
+          <option value="">{{ activeScope === 'team' ? '全部相关项目' : '全部项目' }}</option>
+          <option v-for="p in filterProjectOptions" :key="p.id" :value="p.id">
+            {{ p.name }}
+          </option>
+        </select>
 
-      <select
-        v-model="draftFilter.priority"
-        class="select filter-priority"
-        aria-label="按优先级筛选"
-        @change="applySearch()"
-      >
-        <option value="">全部优先级</option>
-        <option value="urgent">紧急</option>
-        <option value="high">高</option>
-        <option value="medium">中</option>
-        <option value="low">低</option>
-      </select>
+        <select
+          v-model="draftFilter.status"
+          class="select filter-status"
+          aria-label="按具体状态筛选"
+          @change="applySearch()"
+        >
+          <option value="">细分状态</option>
+          <option value="open">未开始</option>
+          <option value="doing">进行中</option>
+          <option value="done">已完成</option>
+        </select>
 
-      <button type="submit" class="btn btn-primary">查询</button>
-      <button type="button" class="btn" @click="resetFilters">重置</button>
-      <span class="t-xs t-3 filter-total t-num">共 {{ filteredTotal }} 条</span>
-    </form>
+        <select
+          v-model="draftFilter.priority"
+          class="select filter-priority"
+          aria-label="按优先级筛选"
+          @change="applySearch()"
+        >
+          <option value="">全部优先级</option>
+          <option value="urgent">紧急</option>
+          <option value="high">高</option>
+          <option value="medium">中</option>
+          <option value="low">低</option>
+        </select>
+
+        <button type="submit" class="btn btn-primary">查询</button>
+        <button type="button" class="btn" @click="resetFilters">重置</button>
+        <span class="t-xs t-3 filter-total t-num">共 {{ filteredTotal }} 条</span>
+      </form>
+    </section>
 
     <!-- 同身份刷新失败提示条（保留上次成功结果） -->
     <div v-if="refreshError && !initialLoadError" class="refresh-warn-banner mb-3" role="alert">
@@ -2575,6 +2594,13 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="todo-sub">
                   <span>{{ itemSubTitle(t) }}</span>
+                  <span
+                    v-if="!isOrdinaryTodo(t) && t.system?.trim()"
+                    class="tag tag-default todo-sys-tag"
+                    :title="`所属系统：${t.system.trim()}`"
+                  >
+                    {{ t.system.trim() }}
+                  </span>
                   <span
                     v-if="t.priority !== 'urgent' && t.priority !== 'high'"
                     class="todo-prio-text"
@@ -3243,6 +3269,18 @@ onBeforeUnmount(() => {
   color: var(--error-text);
 }
 
+/* 统一筛选与快捷视图工具栏（与项目页风格一致） */
+.todo-toolbar-surface {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: var(--sp-3) var(--sp-4);
+  box-shadow: var(--shadow-1);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+
 /* 事项类型切换条 */
 .kind-bar {
   display: flex;
@@ -3256,10 +3294,10 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
   align-items: center;
   gap: 4px;
-  padding: 4px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--bg-card);
+  padding: 3px;
+  border: 1px solid var(--border-2);
+  border-radius: var(--radius);
+  background: var(--bg-page);
 }
 .kind-tab {
   display: inline-flex;
@@ -3334,10 +3372,30 @@ onBeforeUnmount(() => {
   color: var(--error);
 }
 
+/* 状态快捷筛选 + 收起式日期筛选对齐行 */
+.quick-filter-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-2) var(--sp-3);
+}
+.quick-filter-row .chip-group {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.todo-date-filter-slot {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  min-height: clamp(30px, 1.65rem + 0.3vw, 42px);
+}
+
 /* 紧凑筛选工具栏 */
 .compact-filter-bar {
   gap: var(--sp-2);
-  margin-bottom: var(--sp-3);
+  margin-bottom: 0;
+  padding-top: var(--sp-2);
+  border-top: 1px solid var(--border-2);
 }
 .team-member-pill {
   flex-shrink: 0;
@@ -3357,19 +3415,19 @@ onBeforeUnmount(() => {
   font-weight: 500;
   box-shadow: var(--shadow-1);
 }
-.filter-kw {
-  width: clamp(185px, 16vw, 290px);
+.compact-filter-bar .filter-kw {
+  width: clamp(190px, 16vw, 290px);
 }
-.filter-assignee {
+.compact-filter-bar .filter-assignee {
   width: clamp(116px, 9vw, 168px);
 }
-.filter-project {
+.compact-filter-bar .filter-project {
   width: clamp(140px, 11vw, 224px);
 }
-.filter-status {
+.compact-filter-bar .filter-status {
   width: clamp(106px, 8vw, 148px);
 }
-.filter-priority {
+.compact-filter-bar .filter-priority {
   width: clamp(112px, 8.5vw, 154px);
 }
 .filter-total {
@@ -3482,11 +3540,26 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 .todo-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
   font-size: var(--fs-xs);
   color: var(--text-3);
-  margin-top: 2px;
+  margin-top: 3px;
   line-height: 1.4;
   overflow-wrap: anywhere;
+}
+.todo-sys-tag {
+  display: inline-block;
+  min-height: 0;
+  padding: 1px 6px;
+  line-height: 1.35;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .todo-prio-text {
   color: var(--text-3);
@@ -3788,6 +3861,15 @@ onBeforeUnmount(() => {
 @media (max-width: 900px) {
   .scope-cards {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 768px) {
+  .quick-filter-row {
+    flex-wrap: wrap;
+  }
+  .todo-date-filter-slot {
+    margin-left: auto;
   }
 }
 

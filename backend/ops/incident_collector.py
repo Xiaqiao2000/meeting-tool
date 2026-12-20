@@ -62,6 +62,11 @@ def source_values(row, time_field):
         "reason_type": text_field(row, "eventReasonType", limit=100),
         "detail_url": detail_url({"detail_url": row.get("url", "")}, ""),
     }
+    # A partial response for a shared incident must not erase a known system.
+    if row.get("system") is not None:
+        label = text_field(row, "system", limit=200)
+        if label:
+            values["system"] = label
     if time_field in ("time", "occurredAt"):
         raw_time = row.get("time")
         if raw_time in (None, ""):

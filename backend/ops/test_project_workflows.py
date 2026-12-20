@@ -488,6 +488,7 @@ class ProjectWorkflows(TestCase):
         self.project.save()
         row = {
             "jiraKey": "INC-TEST-1",
+            "system": "清算核心",
             "eventReason": "模拟网络告警",
             "occurredAt": "2026-12-09 01:00:00",
             "eventReasonType": "1",
@@ -509,6 +510,8 @@ class ProjectWorkflows(TestCase):
         timed = next(x for x in rows if x["jira_key"] == row["jiraKey"])
         self.assertEqual(self.client.get(path, {"q": "模拟服务"}).json(), [timed])
         self.assertEqual(timed["system_ids"], ["SYS_A", "SYS_B"])
+        self.assertEqual(timed["system"], "清算核心")
+        self.assertEqual(self.client.get(path, {"q": "清算核心"}).json(), [timed])
         self.assertIsNotNone(timed["occurred_at"])
         untimed = next(x for x in rows if not x["occurred_at"])
         edit_path = f"projects/{self.project.pk}/events/{untimed['id']}"
@@ -526,7 +529,9 @@ class ProjectWorkflows(TestCase):
             path + "/export?start_date=2026-12-09&end_date=2026-12-09"
         )
         self.assertEqual(result.status_code, 200)
-        self.assertEqual(load_workbook(BytesIO(result.content)).active.max_row, 3)
+        sheet = load_workbook(BytesIO(result.content)).active
+        self.assertEqual(sheet.max_row, 3)
+        self.assertEqual((sheet["L1"].value, sheet["L2"].value), ("事件系统", "清算核心"))
         self.assertEqual(
             self.client.get(
                 path + "/export?start_date=2025-01-01&end_date=2026-01-01"
