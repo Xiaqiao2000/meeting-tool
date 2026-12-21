@@ -80,6 +80,13 @@ interface ObjectInfo {
 }
 
 const ACTION_META: Record<string, ActionMeta> = {
+  report_save: { label: '保存事件报告', cls: 'tag-default', result: '成功', resultCls: 'tag-success' },
+  report_ai_draft: { label: '生成事件初稿', cls: 'tag-processing', result: '成功', resultCls: 'tag-success' },
+  report_sre_approve: { label: '事件人工复核', cls: 'tag-success', result: '通过', resultCls: 'tag-success' },
+  report_ai_review: { label: '事件质量评价', cls: 'tag-processing', result: '已完成', resultCls: 'tag-default' },
+  report_group_review: { label: '事件群体评审', cls: 'tag-processing', result: '已评审', resultCls: 'tag-default' },
+  report_plan_item_task: { label: '计划转整改待办', cls: 'tag-processing', result: '成功', resultCls: 'tag-success' },
+  jira_bind: { label: '绑定已有 Jira', cls: 'tag-success', result: '已绑定', resultCls: 'tag-success' },
   retention: { label: '修改保留期限', cls: 'tag-warning', result: '成功', resultCls: 'tag-success' },
   emergency_setup: { label: '初始化应急管理员', cls: 'tag-warning', result: '成功', resultCls: 'tag-success' },
   emergency_reset: { label: '重设应急管理员密码', cls: 'tag-warning', result: '成功', resultCls: 'tag-success' },
@@ -370,6 +377,8 @@ const OBJECT_FIELD_LABELS: Record<string, Record<string, string>> = {
     next_run_at: '下次推送'
   },
   EventRemediation: {
+    stage: '报告阶段', generated_by: '生成方式', model_label: '所用模型', note: '复核意见',
+    passed: '质检通过', score: '质检得分', decision: '评审决定', task_id: '整改待办编号',
     owner: '事件负责人',
     recovered: '业务已恢复',
     recovered_at: '恢复时间',
@@ -937,7 +946,17 @@ function formatFieldValue(objectType: string, key: string, val: unknown): string
   if (key === 'pinned' && objectType === 'ProjectNote') {
     return val ? '已置顶' : '未置顶'
   }
-  if (key === 'plan' && (objectType === 'RemediationTask' || objectType === 'EventRemediationTask')) {
+  if (objectType === 'EventRemediation') {
+    if (key === 'passed') return val ? '是' : '否'
+    if (key === 'stage' || key === 'generated_by' || key === 'decision') {
+      const values: Record<string, string> = {
+        draft: '草稿', sre_approved: '人工复核通过', ai_checked: '质检通过', published: '已发布',
+        ai: 'AI 生成', template: '模板生成', manual: '手工填写', approve: '通过', reject: '退回'
+      }
+      return values[String(val)] || String(val)
+    }
+  }
+  if (key === 'plan' && ['EventRemediation', 'RemediationTask', 'EventRemediationTask'].includes(objectType)) {
     return val === 'short' ? '短期方案' : val === 'long' ? '长期方案' : String(val)
   }
   if (key === 'weekdays' && objectType === 'SummaryPushRule' && Array.isArray(val)) {

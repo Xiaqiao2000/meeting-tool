@@ -177,7 +177,7 @@ function buildProjectTabQuery(tab: DetailTab, eventId: number | null = null): Re
     }
     const remParsed = parseDateFilterFromQuery(route.query as Record<string, unknown>, 'rem_')
     Object.assign(query, serializeDateFilterToQuery(remParsed, 'rem_'))
-  } else if (tab === 'milestones') {
+  } else {
     Object.assign(query, serializeDateFilterToQuery(todoDateFilter.value))
   }
   return query
@@ -367,16 +367,11 @@ function isTodoExtraExpanded(todoId: number): boolean {
 
 const todoExportHref = computed(() => {
   if (!project.value) return '#'
-  if (isTodoDateActive.value) {
-    return api.workItemsExportUrl({
-      scope: 'all',
-      project_id: project.value.id,
-      archived: store.isArchivedProject(project.value) ? 1 : undefined,
-      kind: 'todo',
-      ...toWorkItemDateQuery(todoDateFilter.value)
-    })
-  }
-  return api.todosExportUrl({ project_id: project.value.id, include_done: true })
+  return api.todosExportUrl({
+    project_id: project.value.id,
+    include_done: true,
+    ...toWorkItemDateQuery(todoDateFilter.value)
+  })
 })
 
 function cancelTodoDateRequest() {
@@ -902,7 +897,7 @@ async function loadProject(silent = false) {
       selectDetailTab('milestones')
     }
     if (isDateFilterActive(todoDateFilter.value) && data.group_kind !== 'events') {
-      void loadTodoDateMatches(silent && dateMatchedWorkItems.value !== null)
+      await loadTodoDateMatches(silent && dateMatchedWorkItems.value !== null)
     }
     return true
   } catch (err) {

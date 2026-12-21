@@ -10,7 +10,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
-from .jira_client import JiraError, NoRedirect
+from .jira_client import Client, JiraError, NoRedirect
 from .runtime_log import event
 
 CONFIG_ENV = "OPS_JIRA_CREATE_CONFIG"
@@ -28,6 +28,17 @@ SUPPORT_CATEGORIES = (
     "监控告警分析",
     "特殊技术用户授权操作",
 )
+
+
+def direct_configured():
+    """Check the local adapter configuration without making any network requests."""
+    if not os.environ.get("OPS_JIRA_CONFIG"):
+        return False
+    try:
+        Client()
+    except JiraError:
+        return False
+    return True
 
 
 def gateway_enabled():

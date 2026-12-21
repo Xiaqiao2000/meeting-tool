@@ -174,6 +174,7 @@ function emitMutationSynced(updated: Meeting) {
     meetingId: props.meeting.id,
     projectId: props.project.id
   })
+  if (isEventsProject.value) store.emitLiveSync('event', { projectId: props.project.id })
   store.emitLiveSync('todo', {
     projectId: props.project.id
   })
@@ -237,6 +238,7 @@ const alreadyLinkedSet = computed(() => {
 const filteredLinkCandidates = computed(() => {
   const q = linkSearch.value.trim().toLowerCase()
   return projectWorkItems.value.filter((item) => {
+    if (isEventsProject.value === (item.item_kind === 'todo')) return false
     if (linkStatusFilter.value === 'open' && item.status === 'done') return false
     if (!q) return true
     const assigneeName = item.assignee_name || store.personName(item.assignee)

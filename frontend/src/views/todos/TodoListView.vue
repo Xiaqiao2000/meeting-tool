@@ -29,7 +29,9 @@ import type {
 import { buildProjectDetailLocation, parsePositiveIntQuery } from '@/router/navigation'
 import { useAppStore } from '@/stores/app'
 import {
+  beijingTodayIso,
   defaultDateFilterState,
+  isCompletedDateFilterActive,
   isDateFilterActive,
   normalizeIsoDay,
   parseDateFilterFromQuery,
@@ -45,7 +47,6 @@ import {
   shortDate,
   jiraFields,
   jiraReadFailed,
-  todayStr,
   todoStatusMeta
 } from '@/utils/format'
 import {
@@ -211,7 +212,7 @@ function normalizeWorkItem(
       : raw.done
         ? 'done'
         : 'open'
-  const today = todayStr()
+  const today = beijingTodayIso()
   const overdue =
     typeof raw.overdue === 'boolean'
       ? raw.overdue && status !== 'done'
@@ -308,21 +309,21 @@ function toggleTodoExt(todoId: number) {
   expandedExtTodoIds.value = next
 }
 
-function isItemOverdue(item: EnrichedWorkItem, today = todayStr()): boolean {
+function isItemOverdue(item: EnrichedWorkItem, today = beijingTodayIso()): boolean {
   if (item.status === 'done') return false
   if (item.overdue) return true
   const due = effectiveDueDate(item)
   return Boolean(due && due < today)
 }
 
-function isItemDueToday(item: EnrichedWorkItem, today = todayStr()): boolean {
+function isItemDueToday(item: EnrichedWorkItem, today = beijingTodayIso()): boolean {
   if (item.status === 'done') return false
   return effectiveDueDate(item) === today
 }
 
 function isItemDueSoon(
   item: EnrichedWorkItem,
-  today = todayStr(),
+  today = beijingTodayIso(),
   endWindow = addDaysYmd(today, 3)
 ): boolean {
   if (item.status === 'done') return false
@@ -355,7 +356,7 @@ const appliedFilter = reactive({
 })
 
 function reconcileCompletedDateConflict() {
-  if (dateFilter.value.dateBy !== 'completed') return
+  if (!isCompletedDateFilterActive(dateFilter.value)) return
   if (UNFINISHED_ONLY_QUICK_FILTERS.has(quickFilter.value)) {
     quickFilter.value = 'all'
   }
@@ -733,7 +734,7 @@ const filterProjectOptions = computed(() => {
 
 // Summary card stats for top dual cards (unified across todo + short + long remediation)
 const mineStats = computed(() => {
-  const today = todayStr()
+  const today = beijingTodayIso()
   let open = 0
   let overdue = 0
   let blocked = 0
@@ -753,7 +754,7 @@ const mineStats = computed(() => {
 })
 
 const teamStats = computed(() => {
-  const today = todayStr()
+  const today = beijingTodayIso()
   let open = 0
   let overdue = 0
   let blocked = 0
@@ -849,7 +850,7 @@ function matchesQuickAndStatus(
 
 // Counts for the 4 item-kind tabs (respecting current quickFilter & form filters)
 const kindCounts = computed(() => {
-  const today = todayStr()
+  const today = beijingTodayIso()
   const dueSoonEnd = addDaysYmd(today, 3)
   let all = 0
   let todo = 0
@@ -875,7 +876,7 @@ const kindCounts = computed(() => {
 
 // Counts for quick filter capsules (respecting current activeKind & base form filters)
 const capsuleCounts = computed(() => {
-  const today = todayStr()
+  const today = beijingTodayIso()
   const dueSoonEnd = addDaysYmd(today, 3)
   let all = 0
   let pending = 0
@@ -1147,7 +1148,7 @@ function setArchivedMode(nextArchived: boolean) {
     !nextArchived &&
     quickFilter.value === 'all' &&
     !appliedFilter.status &&
-    dateFilter.value.dateBy !== 'completed'
+    !isCompletedDateFilterActive(dateFilter.value)
   ) {
     quickFilter.value = 'pending'
   }
@@ -1435,7 +1436,7 @@ const aiTodosFilters = computed<Record<string, string>>(() => {
 })
 
 const filteredTodos = computed<EnrichedWorkItem[]>(() => {
-  const today = todayStr()
+  const today = beijingTodayIso()
   const dueSoonEnd = addDaysYmd(today, 3)
 
   const list = activeItems.value.filter((item) => {

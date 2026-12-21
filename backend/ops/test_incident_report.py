@@ -1,11 +1,13 @@
 from datetime import timedelta
 from io import BytesIO
+from unittest.mock import patch
 
 from docx import Document
 from django.test import TestCase
 from django.utils import timezone
 
 from .incident_collector import store_incident
+from .test_jira_fixture import with_local_jira
 from .models import Milestone, Person, Project, ProjectGroup, RemediationJira, RemediationTask, Todo
 
 
@@ -49,6 +51,105 @@ class IncidentReportLifecycleTests(TestCase):
         self.assertEqual(resp.status_code, code, resp.content[:500])
         return resp.json() if resp.content else None
 
+    def checked_report(self):
+        self.client.force_login(self.sre)
+        data = self.client.get(f"{self.base}/remediation").json()
+        with patch("ops.incident_report.evaluate_report_quality", return_value={"passed": True, "score": 5}):
+            data = self.post_json(f"{self.base}/report/sre-approve", {"version": data["version"]})
+        self.assertEqual(data["report_stage"], "ai_checked")
+        return data
+
+    def test_scheduling_an_approved_plan_preserves_review_but_new_content_requires_review(self):
+        self.client.force_login(self.sre)
+        data = self.patch_json(f"{self.base}/report", {
+            "version": 0, "scenario": "已确认", "handling": "已恢复",
+            "short_plan_items": [{"title": "核对运行记录"}], "long_plan_items": [],
+        })
+        data = self.checked_report()
+        data = self.post_json(f"{self.base}/report/group-review", {"version": data["version"], "decision": "approve"})
+        before = data["report_published_at"]
+        item = {"title": "核对运行记录", "assignee": self.sre.username,
+                "start_date": "2026-12-23", "end_date": "2026-12-24"}
+        saved = self.patch_json(f"{self.base}/report", {"version": data["version"], "short_plan_items": [item]})
+        self.assertEqual(saved["report_stage"], "published")
+        for key in ("quality_review", "sre_group_review", "report_published_at"):
+            self.assertEqual(saved[key], data[key])
+        done = self.post_json(f"{self.base}/report/plan-item-task", {
+            "version": saved["version"], "plan": "short", "index": 0, "item": item, "create_jira": False,
+        }, 201)["detail"]
+        self.assertEqual(done["report_stage"], "published")
+        self.assertEqual(done["report_published_at"], before)
+        draft = self.patch_json(f"{self.base}/report", {"version": done["version"], "scenario": "调查结论变更"})
+        self.assertEqual(draft["report_stage"], "draft")
+        self.assertIsNone(draft["report_published_at"])
+
+    def test_only_changed_quality_answers_revoke_approval(self):
+        self.client.force_login(self.sre)
+        path = f"{self.base}/report"
+        answer = {"key": "scenario_clear", "answer": True}
+        with patch("ops.incident_report.evaluate_report_quality", return_value={
+            "passed": True, "score": 5, "items": [{**answer, "reason": "评审依据"}],
+        }):
+            data = self.post_json(path + "/sre-approve", {"version": 0})
+        data = self.post_json(path + "/group-review", {"version": data["version"], "decision": "approve"})
+        same = self.patch_json(path, {"version": data["version"], "quality_items": [answer]})
+        self.assertEqual(same["report_stage"], "published")
+        self.assertEqual(same["quality_review"]["items"][0]["reason"], "评审依据")
+        self.patch_json(path, {"version": same["version"], "quality_items": [{"key": [], "answer": True}]}, 400)
+        updated = self.patch_json(path, {"version": same["version"], "quality_items": [{**answer, "answer": False}]})
+        self.assertEqual(updated["report_stage"], "draft")
+        self.assertIsNone(updated["report_published_at"])
+        self.assertFalse(updated["quality_review"].get("passed"))
+        self.assertFalse(updated["quality_review"]["items"][0]["answer"])
+        self.assertFalse(updated["quality_review"]["items"][0]["reason"])
+
+    def test_rejection_and_edits_cannot_reuse_a_passing_review(self):
+        data = self.checked_report()
+        review = f"{self.base}/report/group-review"
+        rejected = self.post_json(review, {"version": data["version"], "decision": "reject", "comment": "核实"})
+        self.post_json(review, {"version": rejected["version"], "decision": "approve"}, 400)
+        self.assertFalse(rejected["quality_review"].get("passed"))
+        data = self.checked_report()
+        edited = self.patch_json(f"{self.base}/report", {"version": data["version"], "scenario": "改动后的事实"})
+        self.assertEqual(edited["report_stage"], "draft")
+        self.assertFalse(edited["quality_review"].get("passed"))
+        self.assertFalse(edited["report_data"].get("sre_reviewed_at"))
+        self.post_json(review, {"version": edited["version"], "decision": "approve"}, 400)
+        self.post_json(f"{self.base}/report/ai-review", {"version": edited["version"]}, 400)
+
+    def test_publication_is_bound_to_the_reviewed_revision(self):
+        data = self.checked_report()
+        review = f"{self.base}/report/group-review"
+        data = self.post_json(review, {"version": data["version"], "decision": "approve"})
+        self.post_json(review, {"version": data["version"], "decision": "approve"}, 400)
+        data = self.patch_json(f"{self.base}/remediation", {"version": data["version"], "long_plan": "变更长期计划"})
+        self.assertEqual(data["report_stage"], "draft")
+        self.assertIsNone(data["report_published_at"])
+        self.assertFalse(data["quality_review"].get("passed"))
+        self.assertFalse(data["sre_group_review"].get("status") == "approved")
+        self.assertEqual(data["sre_group_review"]["history"][0]["decision"], "approve")
+        self.post_json(review, {"version": data["version"], "decision": "approve"}, 400)
+        data = self.checked_report()
+        data = self.post_json(review, {"version": data["version"], "decision": "approve"})
+        data = self.post_json(f"{self.base}/report/ai-draft", {"version": data["version"], "model_id": "local"})
+        self.assertEqual(data["report_stage"], "draft")
+        self.assertIsNone(data["report_published_at"])
+        self.assertEqual(len(data["sre_group_review"]["history"]), 2)
+
+    def test_quality_requires_manual_review_and_concurrent_draft_is_rejected(self):
+        self.client.force_login(self.sre)
+        data = self.client.get(f"{self.base}/remediation").json()
+        self.post_json(f"{self.base}/report/ai-review", {"version": data["version"]}, 400)
+        for route in ("ai-draft", "ai-review"):
+            self.post_json(f"{self.base}/report/{route}", {}, 409)
+        def generate(*args, **kwargs):
+            self.patch_json(f"{self.base}/report", {"version": data["version"], "scenario": "其他人的版本"})
+            return {"scenario": "旧内容"}
+        with patch("ops.incident_report.generate_report_draft", side_effect=generate):
+            self.post_json(f"{self.base}/report/ai-draft", {"version": data["version"]}, 409)
+        self.assertEqual(self.client.get(f"{self.base}/remediation").json()["report_data"]["scenario"], "其他人的版本")
+
+    @with_local_jira
     def test_auto_seed_and_full_report_lifecycle_and_auto_tasks(self):
         self.client.force_login(self.sre)
 
@@ -143,6 +244,9 @@ class IncidentReportLifecycleTests(TestCase):
         self.assertEqual(detail["sre_group_review"]["status"], "rejected")
 
         self.client.force_login(self.sre)
+        self.post_json(f"{self.base}/report/ai-review", {"version": detail["version"], "model_id": "local"}, 400)
+        detail = self.post_json(f"{self.base}/report/sre-approve", {"version": detail["version"], "auto_ai_review": False})
+        self.assertEqual(detail["report_stage"], "sre_approved")
         detail = self.post_json(f"{self.base}/report/ai-review", {"version": detail["version"], "model_id": "local"})
         self.assertEqual(detail["report_stage"], "ai_checked")
 
@@ -172,6 +276,15 @@ class IncidentReportLifecycleTests(TestCase):
         joined = "\n".join(p.text for p in word_doc.paragraphs)
         self.assertIn("一、场景描述", joined)
         self.assertIn("四、改进计划", joined)
+        self.assertIn("# " + word_doc.paragraphs[0].text, md_text)
+        self.assertIn("> " + word_doc.paragraphs[1].text, md_text)
+        self.assertIn("报告发布：", word_doc.paragraphs[1].text)
+        self.assertNotIn("未正式发布", word_doc.paragraphs[1].text)
+        for table in word_doc.tables[1:3]:
+            self.assertEqual(table.rows[0].cells[5].text, "优先级")
+            for row in table.rows[1:]:
+                self.assertIn(row.cells[5].text, ("紧急", "高", "中", "低"))
+                self.assertIn(" | ".join(c.text for c in row.cells), md_text)
 
         # 7. AI extract tasks preserves assignee, start_date & due_date and batch-creates tasks + Jira queue
         self.client.force_login(self.sre)
@@ -197,7 +310,9 @@ class IncidentReportLifecycleTests(TestCase):
             }
             for t in extracted["tasks"][:3]
         ]
-        batch_res = self.post_json(f"{self.base}/report/batch-tasks", {"tasks": batch_payload}, code=201)
+        self.post_json(f"{self.base}/report/batch-tasks", {"tasks": batch_payload}, code=400)
+        batch_res = self.post_json(f"{self.base}/report/batch-tasks",
+                                   {"version": detail["version"], "tasks": batch_payload}, code=201)
         self.assertEqual(batch_res["created"], 3)
         self.assertEqual(RemediationTask.objects.count(), 3)
         self.assertEqual(RemediationJira.objects.count(), 3)
@@ -211,6 +326,7 @@ class IncidentReportLifecycleTests(TestCase):
         self.assertTrue(rows[0]["quality_passed"])
         self.assertEqual(rows[0]["total"], 3)
 
+    @with_local_jira
     def test_idea_only_plan_save_optional_jira_and_single_item_generation(self):
         self.client.force_login(self.sre)
         detail = self.client.get(f"{self.base}/remediation").json()

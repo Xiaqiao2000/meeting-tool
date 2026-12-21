@@ -120,6 +120,9 @@ export type JiraTodo = Pick<Todo,
 export type JiraStatusRecord = Pick<Todo, 'id' | 'jira_key' | 'jira_status' | 'sync_state' | 'sync_error'>
 
 export interface TodoListQuery {
+  date_by?: DateFilterBy
+  date_from?: string
+  date_to?: string
   others_only?: boolean
   project_id?: number
   scope?: TodoScope
@@ -299,6 +302,7 @@ export interface IncidentGroupReview {
 }
 
 export interface IncidentAiTaskDraft {
+  plan_index?: number
   plan: EventRemediationPlanType
   title: string
   assignee: string

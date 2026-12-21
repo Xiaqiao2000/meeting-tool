@@ -496,7 +496,7 @@ def meeting_facts(doc, opt, lines, outline, user, reviews=None):
         return
     projects = detail["projects"]
     if opt.get("project_id"):
-        projects = [p for p in projects if p["id"] == opt["project_id"]]
+        projects = [p for p in projects if str(p["id"]) == str(opt["project_id"])]
         require(projects, "该项目不在本次议程", 404)
     overall = None
     if reviews is not None and detail["status"] != "ended":

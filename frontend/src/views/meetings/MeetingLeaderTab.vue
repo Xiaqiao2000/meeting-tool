@@ -485,7 +485,7 @@ function selectActiveProject(nextPid: number, selectEl?: HTMLSelectElement) {
 
 function onApplyConclusionSummary(doc: WritingGenerateResponse, done: () => void) {
   const draft = activeReportDraft.value
-  if (!draft || !canEditCurrentReport.value || isEnded.value) return
+  if (!draft || !activeProject.value || !canEditCurrentReport.value || isEnded.value) return
   const parts: string[] = []
   const plans = doc.sections?.find((s) => s.key === 'plans')?.text?.trim()
   if (plans && !['—', '暂无可核实记录。', '暂无可核实记录'].includes(plans)) {
@@ -501,6 +501,7 @@ function onApplyConclusionSummary(doc: WritingGenerateResponse, done: () => void
   const existing = (draft.conclusion || '').trim()
   if (existing && !window.confirm('是否将提炼结果追加到当前会议结论？')) return
   draft.conclusion = existing ? `${existing}\n${text}` : text
+  markProjectDirty(activeProject.value.id)
   done()
   store.toast('已填入会议结论，核对后请保存', 'success')
 }
@@ -724,6 +725,8 @@ async function saveProjectConclusion(p: MeetingProject, explicitSubmitted?: bool
     store.toast(`「${p.name}」后续计划不能超过 ${REPORT_TEXT_MAX_LEN} 字`, 'error')
     return
   }
+  const mid = props.meeting.id
+  const sent = { ...draft }
   lastSubmittedMap[p.id] = explicitSubmitted
   savingConclusionId.value = p.id
   try {
@@ -738,15 +741,18 @@ async function saveProjectConclusion(p: MeetingProject, explicitSubmitted?: bool
       version: meetingBaseVersions[p.id] ?? props.meeting.version,
       report_version: baseVer
     })
+    if (isUnmounted || props.meeting.id !== mid) return
     const updatedProj = (updated.projects || []).find((x) => x.id === p.id)
     const nextSnap = updatedProj ? snapshotFromProject(updatedProj) : { ...draft, conclusion: draft.conclusion.trim() }
-    reportDrafts[p.id] = { ...nextSnap }
+    const edited = sent.progress !== draft.progress || sent.risk !== draft.risk ||
+      sent.plans !== draft.plans || sent.conclusion !== draft.conclusion
+    if (!edited) reportDrafts[p.id] = { ...nextSnap }
     reportBaseSnapshots[p.id] = { ...nextSnap }
     conclusionBasePeriods[p.id] = meetingPeriodKey(updated)
     conclusionBaseMeetingIds[p.id] = updated.id
     conclusionBaseVersions[p.id] = updatedProj?.report?.version ?? baseVer + 1
     meetingBaseVersions[p.id] = updated.version
-    dirtyMap[p.id] = false
+    dirtyMap[p.id] = edited
     delete conflictMap[p.id]
     emit('meeting-updated', updated)
     store.emitLiveSync('meeting', {
@@ -762,6 +768,7 @@ async function saveProjectConclusion(p: MeetingProject, explicitSubmitted?: bool
       'success'
     )
   } catch (err) {
+    if (isUnmounted || props.meeting.id !== mid) return
     if (err instanceof ApiError && err.status === 409) {
       if (err.message && err.message.includes('解除执行任务关联')) {
         dirtyMap[p.id] = true
@@ -781,7 +788,8 @@ async function saveProjectConclusion(p: MeetingProject, explicitSubmitted?: bool
       let serverVersion = p.report?.version ?? 0
       let meetingVersion: number
       try {
-        const latest = await api.getMeeting(props.meeting.id)
+        const latest = await api.getMeeting(mid)
+        if (isUnmounted || props.meeting.id !== mid) return
         meetingVersion = latest.version
         if (latest.status === 'ended') {
           captureUnsavedConclusionDrafts()
@@ -812,7 +820,7 @@ async function saveProjectConclusion(p: MeetingProject, explicitSubmitted?: bool
     }
     store.notifyError(err, '保存项目汇报与结论失败')
   } finally {
-    savingConclusionId.value = null
+    if (savingConclusionId.value === p.id) savingConclusionId.value = null
   }
 }
 

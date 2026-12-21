@@ -10,6 +10,7 @@ from django.utils import timezone
 
 from .incident_collector import store_incident
 from .jira import refresh_gateway_statuses, refresh_statuses
+from .test_jira_fixture import with_local_jira
 from .models import (
     Audit, Incident, JiraJob, Meeting, Milestone, Person, Project, ProjectGroup,
     RemediationJira, RemediationTask, Todo,
@@ -305,6 +306,7 @@ class CrossModuleTests(TestCase):
         self.write(f"/api/todos/{t.pk}", {"version": 2, "status": "open"}, method="patch", expected=400)
         self.write(f"{self.tasks}/{task_id}", {"version": 2, "done": False}, method="patch", expected=409)
 
+    @with_local_jira
     def test_batch_rechecks_role_between_rows(self):
         from .projects import queue_job
         items = [Todo.objects.create(milestone=self.stage, title=title, assignee=self.member)

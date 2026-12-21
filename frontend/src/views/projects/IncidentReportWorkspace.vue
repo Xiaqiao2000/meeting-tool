@@ -67,6 +67,10 @@ const busyAction = ref<'' | 'draft' | 'save' | 'sre_approve' | 'ai_review' | 'gr
 const busyPlanItemKey = ref('')
 const dirty = ref(false)
 const conflictMsg = ref('')
+const formVersion = ref(props.detail.version)
+let syncedForm: ReturnType<typeof buildSavePayload> | null = null
+const staleForm = computed(() => dirty.value && formVersion.value !== props.detail.version)
+const writing = computed(() => Boolean(busyAction.value || busyPlanItemKey.value))
 
 // Single plan-item gateway Jira confirmation modal state (reuses shared composable)
 const planJiraOpts = useJiraGatewayOptions()
@@ -303,6 +307,7 @@ function addPlanItem(kind: 'short' | 'long') {
 }
 
 function removePlanItem(kind: 'short' | 'long', idx: number) {
+  if (form[kind === 'short' ? 'short_plan_items' : 'long_plan_items'][idx]?.task_id) return
   if (kind === 'short') form.short_plan_items.splice(idx, 1)
   else form.long_plan_items.splice(idx, 1)
   markDirty()
@@ -359,7 +364,7 @@ async function submitPlanItemTask(
   idx: number,
   opts: { createJira: boolean; jiraOptions?: JiraCreateOptions; unconfiguredHint?: boolean }
 ): Promise<boolean> {
-  if (!canEdit.value || busyAction.value || busyPlanItemKey.value) return false
+  if (!canEdit.value || writing.value || staleForm.value) return false
   const list = kind === 'short' ? form.short_plan_items : form.long_plan_items
   const item = list[idx]
   if (!item || item.task_id) return false
@@ -369,7 +374,7 @@ async function submitPlanItemTask(
   conflictMsg.value = ''
   try {
     const reqPayload: Parameters<typeof api.createIncidentPlanItemTask>[2] = {
-      version: props.detail.version,
+      version: formVersion.value,
       plan: kind,
       index: idx,
       item: {
@@ -385,16 +390,21 @@ async function submitPlanItemTask(
     }
     const res = await api.createIncidentPlanItemTask(props.projectId, props.detail.event.id, reqPayload)
 
-    // Sync generated task binding back onto this row without discarding other unsaved idea rows
+    if (res.detail.event.id !== props.detail.event.id || props.detail.version > res.detail.version) {
+      conflictMsg.value = '其他窗口已更新，请刷新后核对建单结果。'
+      emit('refresh')
+      return false
+    }
+    // The single-item endpoint atomically saved this row's tracking fields.
+    if (dirty.value && onlySchedulingChanged(kind, idx)) dirty.value = false
+    formVersion.value = res.detail.version
     item.task_id = res.task.id
     item.assignee_name = res.task.assignee_name || planAssigneeLabel(item)
     if (res.task.jira_key) item.jira_key = res.task.jira_key
     item.sync_state = res.task.sync_state || (res.jira_queued ? 'queued' : 'unlinked')
     item.jira_status = res.task.jira_status || ''
 
-    if (isFormMatchingDetail(res.detail)) {
-      dirty.value = false
-    }
+    // The updated detail prop refreshes clean forms. Keep any unsaved draft intact.
     emit('updated', res.detail)
 
     if (res.jira_bound && res.task.jira_key) {
@@ -425,13 +435,31 @@ async function submitPlanItemTask(
 }
 
 async function handleConfirmPlanItem(kind: 'short' | 'long', idx: number) {
-  if (!canEdit.value || busyAction.value || busyPlanItemKey.value) return
+  if (!canEdit.value || writing.value || staleForm.value) return
   const list = kind === 'short' ? form.short_plan_items : form.long_plan_items
   const item = list[idx]
   if (!item || item.task_id) return
   if (!canConfirmPlanItem(item)) {
     store.toast(planItemConfirmHint(item), 'info')
     return
+  }
+
+  if (dirty.value && !onlySchedulingChanged(kind, idx)) {
+    // Saving normalizes away blank rows. Use the persisted index for this exact row.
+    const savedIndex = list.slice(0, idx).filter(row => row.title.trim()).length
+    const saved = await handleSaveReport(true)
+    if (!saved || saved.event.id !== props.detail.event.id) return
+    await nextTick()
+    if (saved.version !== props.detail.version) {
+      conflictMsg.value = '报告版本已变化，请刷新核对后再建单。'
+      return
+    }
+    const row = saved.report_data?.[kind === 'short' ? 'short_plan_items' : 'long_plan_items']?.[savedIndex]
+    if (!row || row.task_id || row.title !== item.title.trim()) {
+      conflictMsg.value = '计划事项已更新，请刷新核对后再建单。'
+      return
+    }
+    idx = savedIndex
   }
 
   // 已填 Jira 单号：保持原绑定逻辑不变，不传 jira_options
@@ -527,37 +555,9 @@ const reviewComment = ref('')
 const reviewParticipantsText = ref('')
 const showGroupReviewBox = ref(false)
 
-function isFormMatchingDetail(d: EventRemediationDetail): boolean {
-  const r = d.report_data
-  if (!r) return false
-  if (
-    form.scenario !== (r.scenario || d.event.description || '') ||
-    form.conclusion !== (r.conclusion || '') ||
-    form.handling !== (r.handling || d.event.handle_process || '') ||
-    form.impact_scope !== (r.impact_scope || d.event.affected_service || '') ||
-    form.analysis_path !== (r.analysis_path || '')
-  ) {
-    return false
-  }
-  const normItems = (arr: IncidentPlanItem[] | undefined) =>
-    (arr || [])
-      .filter((it) => (it.title || '').trim())
-      .map((it) => ({
-        title: (it.title || '').trim(),
-        assignee: (it.assignee || '').trim(),
-        start_date: it.start_date || '',
-        end_date: it.end_date || '',
-        priority: it.priority || 'medium',
-        jira_key: (it.jira_key || '').trim()
-      }))
-  return (
-    JSON.stringify(normItems(form.short_plan_items)) === JSON.stringify(normItems(r.short_plan_items)) &&
-    JSON.stringify(normItems(form.long_plan_items)) === JSON.stringify(normItems(r.long_plan_items))
-  )
-}
-
 function syncFromDetail(d: EventRemediationDetail, force = false, resetViewMode = false) {
   if (dirty.value && !force) return
+  formVersion.value = d.version
   const r = d.report_data
   form.scenario = r?.scenario || d.event.description || ''
   form.conclusion = r?.conclusion || ''
@@ -588,11 +588,13 @@ function syncFromDetail(d: EventRemediationDetail, force = false, resetViewMode 
     reviewParticipantsText.value = sres.length ? sres.join('、') : store.state.user.name
   }
   if (resetViewMode) {
+    reviewComment.value = ''
     viewMode.value = d.report_stage === 'published' ? 'preview' : 'edit'
     planJiraSession++
     planJiraModal.open = false
   }
   showGroupReviewBox.value = d.report_stage === 'ai_checked'
+  syncedForm = buildSavePayload(d.version)
   dirty.value = false
   conflictMsg.value = ''
 }
@@ -602,6 +604,9 @@ watch(
   (next, prev) => {
     const switchedEvent = !prev || prev.event.id !== next.event.id
     syncFromDetail(next, switchedEvent || !dirty.value, switchedEvent)
+    if (staleForm.value) {
+      conflictMsg.value = '事件报告已在其他窗口更新。本地修改已保留，请复制需要的内容后刷新核对。'
+    }
     if (planJiraModal.open && !busyPlanItemKey.value && prev && next.version !== prev.version) {
       closePlanJiraModal()
       conflictMsg.value = '事件报告已更新，请核对最新改进计划后再确认建单。'
@@ -765,23 +770,46 @@ function buildSavePayload(versionNum: number) {
     short_plan_items: cleanPlan(form.short_plan_items),
     long_plan_items: cleanPlan(form.long_plan_items),
     impact_scope: form.impact_scope,
-    timeline: form.timeline.filter((r) => r.time.trim() || r.actor.trim() || r.action.trim()),
+    timeline: form.timeline
+      .filter((r) => r.time.trim() || r.actor.trim() || r.action.trim())
+      .map((row) => ({ ...row })),
     analysis_path: form.analysis_path,
     ...(quality_items.length ? { quality_items } : {})
   }
 }
 
+function onlySchedulingChanged(kind: 'short' | 'long', idx: number): boolean {
+  // Completing one saved idea's tracking fields needs no independent save.
+  // Canceling the confirmation must leave the reviewed version untouched.
+  if (!syncedForm || syncedForm.version !== formVersion.value) return false
+  const key = kind === 'short' ? 'short_plan_items' : 'long_plan_items'
+  const next = buildSavePayload(formVersion.value)
+  const original = syncedForm[key][idx]
+  if (!original || original.task_id || original.title !== next[key][idx]?.title ||
+      (original.jira_key && original.jira_key !== next[key][idx]?.jira_key) ||
+      form.short_plan_items.length !== next.short_plan_items.length ||
+      form.long_plan_items.length !== next.long_plan_items.length) return false
+  next[key][idx] = original
+  return JSON.stringify(next) === JSON.stringify(syncedForm)
+}
+
 async function handleSaveReport(silent = false): Promise<EventRemediationDetail | null> {
-  if (!canEdit.value || busyAction.value) return null
+  if (!canEdit.value || writing.value || staleForm.value) return null
   busyAction.value = 'save'
   conflictMsg.value = ''
   try {
     const updated = await api.saveIncidentReport(
       props.projectId,
       props.detail.event.id,
-      buildSavePayload(props.detail.version)
+      buildSavePayload(formVersion.value)
     )
-    dirty.value = false
+    if (updated.event.id !== props.detail.event.id || updated.version < props.detail.version) {
+      conflictMsg.value = '报告版本已变化，请刷新核对后再操作。'
+      return null
+    }
+    // A refresh may have arrived while the draft was dirty and the watcher kept
+    // our old rows. Subsequent actions must use the saved version and row order.
+    syncFromDetail(updated, true)
     emit('updated', updated)
     if (!silent) store.toast('事件报告已保存', 'success')
     return updated
@@ -798,7 +826,7 @@ async function handleSaveReport(silent = false): Promise<EventRemediationDetail 
 }
 
 async function handleAiDraft() {
-  if (!canEdit.value || busyAction.value) return
+  if (!canEdit.value || writing.value || dirty.value) return
   busyAction.value = 'draft'
   conflictMsg.value = ''
   try {
@@ -823,8 +851,8 @@ async function handleAiDraft() {
 }
 
 async function handleSreApproveAndAiCheck() {
-  if (!canEdit.value || busyAction.value) return
-  let targetVersion = props.detail.version
+  if (!canEdit.value || writing.value || staleForm.value) return
+  let targetVersion = formVersion.value
   if (dirty.value) {
     const saved = await handleSaveReport(true)
     if (!saved) return
@@ -855,13 +883,9 @@ async function handleSreApproveAndAiCheck() {
 }
 
 async function handleAiQualityReview() {
-  if (!canEdit.value || busyAction.value) return
-  let targetVersion = props.detail.version
-  if (dirty.value) {
-    const saved = await handleSaveReport(true)
-    if (!saved) return
-    targetVersion = saved.version
-  }
+  if (!canEdit.value || writing.value || dirty.value || stage.value === 'published' ||
+      !props.detail.report_data?.sre_reviewed_at) return
+  const targetVersion = formVersion.value
   busyAction.value = 'ai_review'
   conflictMsg.value = ''
   try {
@@ -886,7 +910,8 @@ async function handleAiQualityReview() {
 }
 
 async function handleGroupReview(decision: 'approve' | 'reject') {
-  if (!canGroupReview.value || busyAction.value) return
+  if (!canGroupReview.value || writing.value || dirty.value || stage.value !== 'ai_checked') return
+  if (decision === 'approve' && !qualityReview.value.passed) return
   if (decision === 'reject' && !reviewComment.value.trim()) {
     store.toast('退回修改时请填写评审修改意见', 'error')
     return
@@ -922,6 +947,7 @@ async function handleGroupReview(decision: 'approve' | 'reject') {
 }
 
 async function openAiTasks() {
+  if (!canEdit.value || writing.value || staleForm.value) return
   if (dirty.value && canEdit.value) {
     const saved = await handleSaveReport(true)
     if (!saved) return
@@ -950,8 +976,12 @@ async function copyMarkdownReport() {
 
 function formatShortTime(iso: string | null | undefined): string {
   if (!iso) return ''
-  const s = formatDateTime(iso)
-  return s === '—' ? '' : s.slice(0, 16)
+  const when = new Date(iso)
+  if (Number.isNaN(when.getTime())) return formatDateTime(iso).slice(0, 16)
+  return new Intl.DateTimeFormat('sv-SE', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+  }).format(when)
 }
 </script>
 
@@ -1065,7 +1095,8 @@ function formatShortTime(iso: string | null | undefined): string {
           v-if="canEdit"
           type="button"
           class="btn btn-sm ir-ai-btn"
-          :disabled="Boolean(busyAction)"
+          :disabled="writing || dirty"
+          :title="dirty ? '请先保存当前修改' : '重新生成后需重新复核'"
           @click="handleAiDraft"
         >
           <AiMark class="ir-ai-ico" />
@@ -1076,7 +1107,7 @@ function formatShortTime(iso: string | null | undefined): string {
           v-if="canEdit && viewMode === 'edit'"
           type="button"
           class="btn btn-sm"
-          :disabled="Boolean(busyAction) || !dirty"
+          :disabled="writing || !dirty || staleForm"
           @click="handleSaveReport(false)"
         >
           {{ busyAction === 'save' ? '保存中…' : '保存草稿' }}
@@ -1084,10 +1115,10 @@ function formatShortTime(iso: string | null | undefined): string {
 
         <!-- 阶段主操作按钮 -->
         <button
-          v-if="canEdit && stage === 'draft'"
+          v-if="canEdit && (stage === 'draft' || dirty)"
           type="button"
           class="btn btn-sm btn-primary"
-          :disabled="Boolean(busyAction)"
+          :disabled="writing || staleForm"
           @click="handleSreApproveAndAiCheck"
         >
           {{ busyAction === 'sre_approve' ? '复核与 AI 质检中…' : '人工复核通过 → AI 质检' }}
@@ -1097,7 +1128,7 @@ function formatShortTime(iso: string | null | undefined): string {
           v-else-if="canEdit && stage === 'sre_approved'"
           type="button"
           class="btn btn-sm btn-primary"
-          :disabled="Boolean(busyAction)"
+          :disabled="writing || dirty"
           @click="handleAiQualityReview"
         >
           {{ busyAction === 'ai_review' ? 'AI 质检中…' : 'AI 对照质量表复核' }}
@@ -1112,7 +1143,8 @@ function formatShortTime(iso: string | null | undefined): string {
           进入 SRE 群体评审
         </button>
 
-        <template v-if="stage === 'published' || viewMode === 'preview'">
+        <span v-if="dirty && viewMode === 'preview'" class="t-xs t-3">保存修改后可复制或导出</span>
+        <template v-if="!dirty && (stage === 'published' || viewMode === 'preview')">
           <button type="button" class="btn btn-sm" @click="copyMarkdownReport">
             复制 Confluence
           </button>
@@ -1159,7 +1191,7 @@ function formatShortTime(iso: string | null | undefined): string {
           <span v-else-if="groupReview.status === 'rejected'" class="tag tag-warning">上次评审退回修改</span>
         </div>
         <button
-          v-if="stage === 'published'"
+          v-if="canEdit && stage === 'published'"
           type="button"
           class="btn btn-sm btn-primary"
           @click="openAiTasks"
@@ -1180,7 +1212,7 @@ function formatShortTime(iso: string | null | undefined): string {
         </div>
       </div>
 
-      <div v-if="canGroupReview && stage !== 'published'" class="ir-review-form">
+      <div v-if="canGroupReview && stage === 'ai_checked'" class="ir-review-form">
         <div class="ir-review-grid">
           <div class="form-item" style="margin-bottom: 0">
             <label class="form-label">参与评审 SRE 成员</label>
@@ -1202,13 +1234,13 @@ function formatShortTime(iso: string | null | undefined): string {
           </div>
         </div>
         <div class="ir-review-actions">
-          <span v-if="stage !== 'ai_checked'" class="t-xs t-3" style="margin-right: auto">
-            提示：需先通过 AI 质量评价复核，才可执行评审通过输出报告。
+          <span v-if="dirty" class="t-xs t-3" style="margin-right: auto">
+            请先保存修改并重新复核，避免发布旧稿。
           </span>
           <button
             type="button"
             class="btn btn-sm"
-            :disabled="Boolean(busyAction)"
+            :disabled="writing || dirty"
             @click="handleGroupReview('reject')"
           >
             退回修改
@@ -1216,7 +1248,7 @@ function formatShortTime(iso: string | null | undefined): string {
           <button
             type="button"
             class="btn btn-sm btn-primary"
-            :disabled="Boolean(busyAction) || (stage !== 'ai_checked' && !qualityReview.passed)"
+            :disabled="writing || dirty || !qualityReview.passed"
             @click="handleGroupReview('approve')"
           >
             {{ busyAction === 'group_review' ? '提交中…' : '评审通过 · 输出正式事件报告' }}
@@ -1241,11 +1273,16 @@ function formatShortTime(iso: string | null | undefined): string {
     </section>
 
     <!-- 7 步标准事件报告正文 -->
-    <section class="panel ir-card ir-doc-card" :class="{ 'is-preview': viewMode === 'preview' }">
+    <section :inert="writing" class="panel ir-card ir-doc-card" :class="{ 'is-preview': viewMode === 'preview' }">
       <div class="ir-doc-header" v-if="viewMode === 'preview'">
         <h2 class="ir-doc-title t-num">
-          {{ detail.event.jira_key || `INC-${detail.event.id}` }}
+          {{ detail.event.jira_key || `INC-${detail.event.id}` }} · {{ detail.event.title }}
         </h2>
+        <div class="t-xs t-2">
+          发生时间：{{ formatShortTime(detail.event.occurred_at) || '待补录' }} ｜
+          事件负责人：{{ detail.owner_name || detail.owner || '未指派' }} ｜
+          报告发布：{{ formatShortTime(detail.report_published_at) || '未正式发布' }}
+        </div>
       </div>
 
       <!-- 一、场景描述 -->
@@ -1467,7 +1504,8 @@ function formatShortTime(iso: string | null | undefined): string {
                     <button
                       type="button"
                       class="btn btn-sm btn-ghost ir-tl-del"
-                      title="删除该事项"
+                      :disabled="Boolean(item.task_id)"
+                      :title="item.task_id ? '请先在整改待办中核对关联任务' : '删除该事项'"
                       @click="removePlanItem(planGroup.kind, idx)"
                     >
                       ×
@@ -1631,16 +1669,16 @@ function formatShortTime(iso: string | null | undefined): string {
           <button
             type="button"
             class="btn btn-sm"
-            :disabled="Boolean(busyAction) || !dirty"
+            :disabled="writing || !dirty || staleForm"
             @click="handleSaveReport(false)"
           >
             {{ busyAction === 'save' ? '保存中…' : '保存修改' }}
           </button>
           <button
-            v-if="stage === 'draft'"
+            v-if="stage === 'draft' || dirty"
             type="button"
             class="btn btn-sm btn-primary"
-            :disabled="Boolean(busyAction)"
+            :disabled="writing || staleForm"
             @click="handleSreApproveAndAiCheck"
           >
             {{ busyAction === 'sre_approve' ? '复核与 AI 质检中…' : '人工复核通过并执行 AI 质检' }}
@@ -1677,10 +1715,10 @@ function formatShortTime(iso: string | null | undefined): string {
         </div>
 
         <button
-          v-if="canEdit"
+          v-if="canEdit && stage !== 'published' && detail.report_data?.sre_reviewed_at"
           type="button"
           class="btn btn-sm ir-ai-btn"
-          :disabled="Boolean(busyAction)"
+          :disabled="writing || dirty"
           @click="handleAiQualityReview"
         >
           <AiMark class="ir-ai-ico" />

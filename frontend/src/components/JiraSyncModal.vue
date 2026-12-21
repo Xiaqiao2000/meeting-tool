@@ -216,6 +216,21 @@ function buildValidationSummary(errMap: Record<number, RowFieldErrors>): string 
 
 async function loadOptions() {
   const opened = session
+  if (!gatewayBatch.value) {
+    // Direct creation has no system catalog or member options. Check readiness
+    // for every entry point, including batches opened from the global todo list.
+    loadingOptions.value = true
+    optionsError.value = ''
+    try {
+      const result = await api.getJiraCreateOptions()
+      if (opened === session) createUrlConfigured.value = result.create_url_configured
+    } catch {
+      if (opened === session) optionsError.value = '无法核对 Jira 直连配置'
+    } finally {
+      if (opened === session) loadingOptions.value = false
+    }
+    return
+  }
   const ok = await jiraOpts.loadOptions(() => opened === session)
   if (!ok || opened !== session) return
 
@@ -530,13 +545,15 @@ const selectionChanged = computed(() => {
 
 const confirmDisabledReason = computed(() => {
   if (submitting.value) return '正在提交本次请求，请稍候。'
+  if (!unsubmittedIds.value.length && !failedIds.value.length) return ''
   if (selectionChanged.value) return '部分待办已完成或不可选，请重新勾选。'
   if (isRemediationMode.value && gatewayBatch.value && (catalogState.value === 'loading' || refreshingStates.value)) {
     return '正在核对事件系统，请稍候。'
   }
   if (loadingOptions.value) return '正在读取建单选项，加载完成后即可继续。'
   if (optionsError.value) return `${optionsError.value}，请重新加载。`
-  if (props.remediation?.jiraCreateConfigured === false) {
+  if (props.remediation?.jiraCreateConfigured === false ||
+      (!gatewayBatch.value && !createUrlConfigured.value)) {
     return 'Jira 建单尚未配置，当前不可建单。请联系管理员配置后重试。'
   }
   if (gatewayBatch.value && !createUrlConfigured.value) {
@@ -807,10 +824,8 @@ watch(
       for (const t of snapshot) map[t.id] = t
       latestTodos.value = map
 
-      if (snapshot.some((t) => t.jira_gateway)) {
-        void loadSystems(session)
-        void loadOptions()
-      }
+      if (gatewayBatch.value) void loadSystems(session)
+      if (gatewayBatch.value || unsubmittedIds.value.length || failedIds.value.length) void loadOptions()
 
       if (snapshot.some((t) => isTodoInFlight(t))) {
         startPolling()
@@ -905,7 +920,8 @@ async function focusField(todoId: number, field: RowField) {
 }
 
 async function runSubmit(isRetry = false, specificIds?: number[]) {
-  if (submitting.value || authorizationExpired.value || (!isRetry && Boolean(confirmDisabledReason.value))) return
+  if (submitting.value || authorizationExpired.value ||
+      ((!isRetry || !gatewayBatch.value) && Boolean(confirmDisabledReason.value))) return
 
   let ids =
     specificIds && specificIds.length
@@ -1459,7 +1475,7 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
                   <button
                     type="button"
                     class="btn btn-sm"
-                    :disabled="submitting || isTodoInFlight(todo, res)"
+                    :disabled="submitting || isTodoInFlight(todo, res) || (!gatewayBatch && Boolean(confirmDisabledReason))"
                     @click="runSubmit(true, [todo.id])"
                   >
                     重试
@@ -1519,7 +1535,7 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
                 v-if="failedIds.includes(todo.id)"
                 type="button"
                 class="btn btn-sm"
-                :disabled="submitting || isTodoInFlight(todo, res)"
+                :disabled="submitting || isTodoInFlight(todo, res) || (!gatewayBatch && Boolean(confirmDisabledReason))"
                 @click="runSubmit(true, [todo.id])"
               >
                 重试
@@ -1547,7 +1563,7 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
 
     <template #footer>
       <span
-        v-if="confirmDisabledReason && (unsubmittedIds.length || loadingOptions || optionsError)"
+        v-if="confirmDisabledReason && (unsubmittedIds.length || (!gatewayBatch && failedIds.length) || loadingOptions || optionsError)"
         :id="confirmHintId"
         class="jira-confirm-hint t-sm t-2"
         role="status"
@@ -1562,7 +1578,7 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
         v-if="failedIds.length > 0"
         type="button"
         class="btn"
-        :disabled="submitting"
+        :disabled="submitting || (!gatewayBatch && Boolean(confirmDisabledReason))"
         @click="runSubmit(true, failedIds)"
       >
         {{ retryFailedButtonText }}

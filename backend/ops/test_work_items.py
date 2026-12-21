@@ -151,6 +151,33 @@ class WorkItemsTests(TestCase):
         self.assertEqual(len(self.get(scope="all")), 2)
         self.assertEqual(len(self.get(scope="all", archived=1)), 3)
 
+    def test_searches_work_notes_in_list_and_export(self):
+        from .models import WORK_FIELDS
+        notes = {key: "唯一检索词" + key for key in WORK_FIELDS}
+        Todo.objects.filter(pk=self.own_task.pk).update(work_notes=notes)
+        for term in notes.values():
+            self.assertEqual([r["title"] for r in self.get(q=term)], [self.own_task.title])
+            response = self.client.get("/api/work-items/export", {"q": term})
+            book = load_workbook(BytesIO(response.content), read_only=True)
+            self.assertEqual([r[3] for r in list(book.active.values)[1:]], [self.own_task.title])
+            book.close()
+
+    def test_period_matches_inverted_historical_remediation_schedule(self):
+        from .models import RemediationJira
+        RemediationJira.objects.create(task=self.long, state="synced", jira_gateway=True, jira_key="OPS-44",
+                                       payload={"start_date": "2026-01-13", "end_date": "2026-01-18"})
+        rows = self.get(kind="long_remediation", date_by="period", date_from="2026-01-10", date_to="2026-01-10")
+        self.assertEqual([row["id"] for row in rows], [self.long.id])
+        self.assertEqual(self.get(kind="long_remediation", date_by="period",
+                                  date_from="2026-01-14", date_to="2026-01-15"), [])
+
+    def test_project_list_counts_only_actionable_task_kind_for_event_projects(self):
+        point = Milestone.objects.create(project=self.event_a, title="历史普通里程碑")
+        Todo.objects.create(milestone=point, title="旧的已完成工作", status="done", assignee=self.me, end_date=self.today)
+        counts = self.get("/api/work-items/project-counts", date_by="due",
+                          date_from=self.today.isoformat(), date_to=self.today.isoformat())
+        self.assertNotIn(self.event_a.pk, [row["project_id"] for row in counts])
+
     def test_filters_and_export_match(self):
         self.assertEqual(len(self.get(filter="today")), 1)
         self.assertEqual(len(self.get(filter="due_soon")), 2)

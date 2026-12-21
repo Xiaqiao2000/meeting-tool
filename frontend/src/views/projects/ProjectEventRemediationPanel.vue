@@ -34,6 +34,8 @@ import { useClientPagination } from '@/composables/useClientPagination'
 import { useJiraStatusRefresh } from '@/composables/useJiraStatusRefresh'
 import { useAppStore } from '@/stores/app'
 import {
+  beijingTodayIso,
+  toBeijingNaturalDay,
   defaultDateFilterState,
   isCompletedDateFilterActive,
   isDateFilterActive,
@@ -48,8 +50,7 @@ import {
   isReservedAdminAccount,
   mergeJiraFields,
   priorityLabel,
-  priorityTagClass,
-  todayStr
+  priorityTagClass
 } from '@/utils/format'
 import { normalizeEventSystemText } from '@/utils/jiraActions'
 
@@ -302,16 +303,6 @@ const hasAnyFilter = computed(() =>
   )
 )
 
-function occurredLocalDate(iso: string | null | undefined): string {
-  if (!iso) return ''
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return String(iso).slice(0, 10)
-  const y = d.getFullYear()
-  const m = String(d.getMonth() + 1).padStart(2, '0')
-  const day = String(d.getDate()).padStart(2, '0')
-  return `${y}-${m}-${day}`
-}
-
 function resetAllFilters() {
   filterMode.value = 'all'
   searchKeyword.value = ''
@@ -369,7 +360,7 @@ const filteredListItems = computed(() => {
     if (mineOnly.value && (!curUid || item.recorder !== curUid)) return false
 
     if (hasDateFilter) {
-      const day = occurredLocalDate(item.occurred_at)
+      const day = toBeijingNaturalDay(item.occurred_at)
       if (!day) return false
       if (startDateFilter.value && day < startDateFilter.value) return false
       if (endDateFilter.value && day > endDateFilter.value) return false
@@ -599,6 +590,7 @@ async function loadDetail(silent = false) {
     ) {
       return null
     }
+    if (detail.value?.event.id === eventId && data.version < detail.value.version) return detail.value
     detail.value = data
     detailError.value = ''
     return data
@@ -748,7 +740,7 @@ function peopleOptionsWithCurrent(currentId: string | null | undefined, currentN
 }
 
 function isTaskOverdue(task: EventRemediationTask): boolean {
-  return !task.done && Boolean(task.due_date) && task.due_date! < todayStr()
+  return !task.done && Boolean(task.due_date) && task.due_date! < beijingTodayIso()
 }
 
 function summarizeTaskList(tasks: EventRemediationTask[]) {
@@ -797,8 +789,11 @@ function reportStageBadge(
 }
 
 function onReportDetailUpdated(updated: EventRemediationDetail) {
+  if (unmounted || updated.event.id !== props.selectedEventId || !detail.value ||
+      updated.event.id !== detail.value.event.id || updated.version < detail.value.version) return
   detail.value = updated
   void loadList(true)
+  if (isRemDateActive.value) void loadRemDateHits(true)
   props.refreshProject?.()
   store.emitLiveSync('event', { projectId: props.project.id })
 }
@@ -1436,6 +1431,7 @@ function jumpToLinkedProject(refItem: EventRemediationProjectRef) {
 
 async function handleRecordSaved() {
   const tasks: Promise<unknown>[] = [loadList(true)]
+  if (isRemDateActive.value) tasks.push(loadRemDateHits(true))
   if (props.selectedEventId) tasks.push(loadDetail(true))
   const projRefresh = props.refreshProject?.()
   if (projRefresh) tasks.push(Promise.resolve(projRefresh))
@@ -1447,12 +1443,19 @@ async function handleRecordDeleted(deletedId: number) {
     backToList()
   }
   const tasks: Promise<unknown>[] = [loadList(true)]
+  if (isRemDateActive.value) tasks.push(loadRemDateHits(true))
   const projRefresh = props.refreshProject?.()
   if (projRefresh) tasks.push(Promise.resolve(projRefresh))
   await Promise.all(tasks)
 }
 
+function refreshDetail() {
+  void loadDetail(true)
+  if (isRemDateActive.value) void loadRemDateHits(true)
+}
+
 function refreshListAndProject(silent = false) {
+  if (isRemDateActive.value) void loadRemDateHits(silent)
   void loadList(silent)
   props.refreshProject?.()
 }
@@ -1806,7 +1809,7 @@ onBeforeUnmount(() => {
                 type="button"
                 class="btn btn-sm"
                 :disabled="detailReloading"
-                @click="loadDetail(true)"
+                @click="refreshDetail"
               >
                 {{ detailReloading ? '刷新中…' : '刷新' }}
               </button>
@@ -1943,18 +1946,19 @@ onBeforeUnmount(() => {
 
         <!-- 工作区一：7 步事件报告 + 5 项质量评价 + SRE 群体评审 -->
         <IncidentReportWorkspace
-          v-if="detailWorkspaceTab === 'report'"
+          v-show="detailWorkspaceTab === 'report'"
+          :key="detail.event.id"
           :project-id="project.id"
           :detail="detail"
           :total-tasks="detailOverallSummary.total"
           :done-tasks="detailOverallSummary.done"
           @updated="onReportDetailUpdated"
           @go-tasks="detailWorkspaceTab = 'tasks'"
-          @refresh="loadDetail(true)"
+          @refresh="refreshDetail"
         />
 
         <!-- 工作区二：短期 / 长期整改待办与 Jira 跟进 -->
-        <template v-else>
+        <template v-if="detailWorkspaceTab === 'tasks'">
         <!-- 统一 AI 辅助入口 + 悬浮显示整改周期按钮 -->
         <div v-if="selectedEventId && selectedEventId > 0" class="rem-ai-unified">
           <div class="rem-ai-mode-row">
@@ -3002,7 +3006,7 @@ onBeforeUnmount(() => {
       :default-assignee="detail.owner"
       @close="quickAiTasksOpen = false"
       @created="onReportDetailUpdated"
-      @refresh="loadDetail(true)"
+      @refresh="refreshDetail"
     />
   </div>
 </template>

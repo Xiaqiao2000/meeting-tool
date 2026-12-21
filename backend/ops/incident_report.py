@@ -15,11 +15,12 @@ from django.utils.http import content_disposition_header
 from . import model_selection, model_transport
 from .assistant_failures import GatewayFailure
 from .http import Problem, audit, boolean, choice, date_field, endpoint, permit, require, stamp, text_field
-from .jira_create_api import create_url_configured, gateway_enabled
+from .jira_create_api import create_url_configured, direct_configured, gateway_enabled
 from .models import EventRemediation, Incident, Person, Project, ProjectEvent, RemediationJira, RemediationTask
 from .remediation import assignee, can_manage, changed, detail_json, new_case, owner_of, source_and_case, task_json
 from .remediation_jira import event_create_fields
 from .runtime_log import event as log_event, request_id
+from .todo_excel import PRIORITIES
 
 REPORT_STAGES = ("draft", "sre_approved", "ai_checked", "published")
 
@@ -186,7 +187,7 @@ def parse_plan_text_to_items(raw_text, *, default_assignee="", default_assignee_
         cleaned = _NUMBERED_PREFIX_RE.sub("", line.strip()).strip().rstrip("；;。")
         if len(cleaned) < 2:
             continue
-        if "｜" in cleaned or "|" in cleaned:
+        if "｜" in cleaned or "|" in cleaned or re.match(r"^(?:事项|内容|任务)[：:]", cleaned):
             parts = [p.strip() for p in re.split(r"[｜|]+", cleaned) if p.strip()]
             title = ""
             who = ""
@@ -236,6 +237,38 @@ def parse_plan_text_to_items(raw_text, *, default_assignee="", default_assignee_
         default_end=default_end,
         default_priority=default_priority,
     )
+
+
+def revise_plan_text(report, key, value):
+    """Retain server-only identifiers when the legacy plain text editor saves a plan."""
+    items_key = key + "_items"
+    items = parse_plan_text_to_items(value, default_priority="high" if key == "short_plan" else "medium")
+    remaining = list(items)
+    previous = report.get(items_key) or []
+
+    def identity(row):
+        return tuple(row.get(field, "") for field in ("title", "assignee", "start_date", "end_date"))
+
+    # A title that was duplicated before the edit is still ambiguous even if
+    # just one candidate remains. Resolve bound records before unbound ideas.
+    for saved in sorted(previous, key=lambda item: not item.get("task_id")):
+        siblings = [row for row in previous if row.get("title") == saved.get("title")]
+        matches = [row for row in remaining if row["title"] == saved.get("title")]
+        if len(siblings) > 1 or len(matches) > 1:
+            matches = [row for row in matches if identity(row) == identity(saved)]
+            if len(matches) > 1 or sum(identity(row) == identity(saved) for row in siblings) > 1:
+                matches = [row for row in matches if saved.get("jira_key") and row["jira_key"] == saved["jira_key"]]
+        if saved.get("task_id"):
+            require(len(matches) == 1 and (not matches[0]["jira_key"] or
+                    matches[0]["jira_key"] == saved.get("jira_key")),
+                    "方案说明无法保留已生成的待办，请在事件报告中编辑对应事项", 409)
+            matches[0]["task_id"] = saved["task_id"]
+            matches[0]["jira_key"] = saved.get("jira_key", "")
+        if len(matches) == 1:
+            matches[0]["priority"] = saved.get("priority", matches[0]["priority"])
+            remaining.remove(matches[0])
+    report[key] = value
+    report[items_key] = items
 
 
 def _normalize_timeline(raw):
@@ -311,7 +344,7 @@ def _extract_initial_timeline(event):
     return rows[:20]
 
 
-def seed_report_from_event(event, existing_short="", existing_long=""):
+def seed_report_from_event(event, existing_short="", existing_long="", *, case=None):
     """Build structured first-draft 7-section report from pulled/manual event facts."""
     incident = event.incident
     desc = _clean_str((incident.reason if incident else event.description) or event.title, 4000)
@@ -326,7 +359,7 @@ def seed_report_from_event(event, existing_short="", existing_long=""):
     today_iso = today.isoformat()
     short_end_iso = (today + timedelta(days=7)).isoformat()
     long_end_iso = (today + timedelta(days=30)).isoformat()
-    def_user, def_name = _default_owner_pair(event)
+    def_user, def_name = _default_owner_pair(event, case)
 
     scenario_bits = []
     if occurred_str:
@@ -483,8 +516,10 @@ def normalized_report(event, case, *, tasks=None):
     long_val = (case.long_plan if case else "") or raw.get("long_plan") or ""
 
     if not raw or not any(raw.get(k) for k in ("scenario", "conclusion", "handling", "impact_scope")):
-        seeded = seed_report_from_event(event, existing_short=short_val, existing_long=long_val)
-        return {**seeded, **{k: v for k, v in raw.items() if v not in (None, "", [])}}
+        seeded = seed_report_from_event(event, existing_short=short_val, existing_long=long_val, case=case)
+        raw = {**seeded, **raw}
+        short_val = raw.get("short_plan") or short_val
+        long_val = raw.get("long_plan") or long_val
 
     if tasks is None and case and case.pk:
         tasks = list(case.tasks.select_related("jira"))
@@ -611,7 +646,7 @@ def _event_facts_text(event, report=None):
 def generate_report_draft(user, event, case, *, model_id=""):
     """Generate v1 7-step incident report using LLM if configured, falling back to structured template."""
     base = seed_report_from_event(
-        event,
+        event, case=case,
         existing_short=case.short_plan if case else "",
         existing_long=case.long_plan if case else "",
     )
@@ -661,9 +696,6 @@ def generate_report_draft(user, event, case, *, model_id=""):
                 default_end=short_end_iso,
                 default_priority="high",
             )
-        if not short_items:
-            short_items = base["short_plan_items"]
-
         long_items = normalize_plan_items(
             parsed.get("long_plan_items"),
             default_assignee=def_user,
@@ -681,8 +713,13 @@ def generate_report_draft(user, event, case, *, model_id=""):
                 default_end=long_end_iso,
                 default_priority="medium",
             )
-        if not long_items:
-            long_items = base["long_plan_items"]
+        # Model output cannot establish local or external issue links. Only user
+        # confirmation and the saved report are authoritative for those fields.
+        for item in short_items + long_items:
+            item.pop("task_id", None)
+            item["jira_key"] = ""
+        short_items = short_items or base["short_plan_items"]
+        long_items = long_items or base["long_plan_items"]
 
         return {
             "scenario": _clean_str(parsed.get("scenario"), 4000) or base["scenario"],
@@ -893,6 +930,22 @@ def evaluate_report_quality(user, event, report, *, model_id=""):
         return fallback
 
 
+def _unbound_suggestions(items, saved):
+    """Only a saved, unbound report row may carry a plan_index into a batch."""
+    available = []
+    for i, item in enumerate(items):
+        if item.get("task_id") or item.get("jira_key"):
+            continue
+        matches = [n for n, row in enumerate(saved) if row.get("title") == item.get("title")]
+        if matches:
+            index = i if i in matches else matches[0]
+            if saved[index].get("task_id") or saved[index].get("jira_key"):
+                continue
+            item = {**item, "plan_index": index}
+        available.append(item)
+    return available
+
+
 def _tasks_from_structured_items(short_items, long_items, default_assignee, today):
     tasks = []
     for plan_type, items, default_days, default_prio in (
@@ -900,7 +953,7 @@ def _tasks_from_structured_items(short_items, long_items, default_assignee, toda
         ("long", long_items or [], 30, "medium"),
     ):
         for item in items:
-            title = _clean_str(item.get("title"), 180)
+            title = _clean_str(item.get("title"), 200)
             if not title:
                 continue
             sd = _safe_iso_date(item.get("start_date")) or today.isoformat()
@@ -909,6 +962,7 @@ def _tasks_from_structured_items(short_items, long_items, default_assignee, toda
                 ed = sd
             tasks.append({
                 "plan": plan_type,
+                **({"plan_index": item["plan_index"]} if "plan_index" in item else {}),
                 "title": title,
                 "assignee": _clean_str(item.get("assignee"), 150) or default_assignee,
                 "priority": item.get("priority") if item.get("priority") in ("urgent", "high", "medium", "low") else default_prio,
@@ -976,12 +1030,12 @@ def extract_tasks_from_plans(
         )
     )
 
+    s_items = _unbound_suggestions(s_items, report.get("short_plan_items") or [])
+    l_items = _unbound_suggestions(l_items, report.get("long_plan_items") or [])
     structured_tasks = _tasks_from_structured_items(s_items, l_items, def_user, today)
-    sp_text = format_plan_items_text(s_items) or _clean_str(short_plan, 4000) or report.get("short_plan", "")
-    lp_text = format_plan_items_text(l_items) or _clean_str(long_plan, 4000) or report.get("long_plan", "")
-
-    if not structured_tasks and not sp_text and not lp_text:
-        return {"tasks": [], "generated_by": "template", "model_label": "", "notice": "请先在「四、改进计划」中填写短期或长期解决方案。"}
+    if not structured_tasks:
+        return {"tasks": [], "generated_by": "template", "model_label": "",
+                "notice": "没有待生成的计划项。已生成待办或已有 Jira 单号的事项会自动跳过。"}
 
     cfg = _resolve_llm(user, model_id, action="event_extract_tasks")
     if not cfg:
@@ -995,55 +1049,45 @@ def extract_tasks_from_plans(
     system_prompt = (
         "你是 SRE 整改任务规划专家。请将事件报告中「四、改进计划」的短期解决方案与长期解决方案整理为可直接转 Jira 的待办清单。\n"
         f"今天是 {today_iso}。保留原文已明确的跟进人、开始时间与结束时间；若未写明日期，短期建议 7 天内结束，长期建议 30 天内结束。\n"
-        "只输出合法 JSON 对象：{\"tasks\": [{\"plan\": \"short\"|\"long\", \"title\": \"简洁明确的待办事项(<=80字)\", "
-        "\"assignee\": \"跟进人账号或姓名\", \"priority\": \"urgent\"|\"high\"|\"medium\"|\"low\", "
-        "\"start_date\": \"YYYY-MM-DD\", \"due_date\": \"YYYY-MM-DD\", \"rationale\": \"拆解依据\"}]}"
+        '每个事项最多输出一条，保留对应的 source 序号，不合并、不增加事项。'
+        '只输出 {"tasks":[{"source":0,"title":"简洁明确的事项","assignee":"跟进人账号或姓名",'
+        '"priority":"urgent|high|medium|low","start_date":"YYYY-MM-DD","due_date":"YYYY-MM-DD","rationale":"拆解依据"}]}'
     )
-    user_prompt = (
-        f"事件标题：{event.title}\n"
-        f"短期解决方案：\n{sp_text or '无'}\n\n"
-        f"长期解决方案：\n{lp_text or '无'}\n\n"
-        "请输出整改待办清单 JSON（不超过 12 条，去重且保留原始排期与跟进人）："
-    )
+    sources = [{**task, "source": i} for i, task in enumerate(structured_tasks)]
+    user_prompt = f"事件标题：{event.title}\n待生成事项：{json.dumps(sources, ensure_ascii=False)}"
     try:
         parsed = _run_llm_json(cfg, system_prompt, user_prompt)
         by_user, by_name = _people_lookup()
-        out = []
-        for row in (parsed.get("tasks") or [])[:12]:
+        suggestions = {}
+        for row in (parsed.get("tasks") or [])[:len(structured_tasks)]:
             if not isinstance(row, dict):
                 continue
-            plan_type = row.get("plan") if row.get("plan") in ("short", "long") else "long"
+            source = row.get("source")
+            if type(source) is not int or not 0 <= source < len(structured_tasks) or source in suggestions:
+                continue
+            original = structured_tasks[source]
             title = _clean_str(row.get("title"), 180)
             if not title:
                 continue
-            prio = row.get("priority") if row.get("priority") in ("urgent", "high", "medium", "low") else (
-                "high" if plan_type == "short" else "medium"
-            )
+            # Retain explicit plan choices even when a model reorders its output,
+            # omits a field or suggests a different person or date.
+            saved = (report[original["plan"] + "_plan_items"][original["plan_index"]]
+                     if "plan_index" in original else {})
+            prio = saved.get("priority") or row.get("priority")
+            if prio not in ("urgent", "high", "medium", "low"):
+                prio = original["priority"]
             raw_who = _clean_str(row.get("assignee"), 150)
-            if raw_who in by_user:
-                who = raw_who
-            elif raw_who in by_name:
-                who = by_name[raw_who][0]
-            else:
-                who = def_user
-            sd = _safe_iso_date(row.get("start_date")) or today_iso
-            ed = _safe_iso_date(row.get("due_date") or row.get("end_date")) or (
-                today + timedelta(days=7 if plan_type == "short" else 30)
-            ).isoformat()
+            who = saved.get("assignee") or (raw_who if raw_who in by_user else
+                                           by_name[raw_who][0] if raw_who in by_name else original["assignee"])
+            sd = saved.get("start_date") or _safe_iso_date(row.get("start_date")) or original["start_date"]
+            ed = saved.get("end_date") or _safe_iso_date(row.get("due_date") or row.get("end_date")) or original["due_date"]
             if sd > ed:
-                ed = sd
-            out.append({
-                "plan": plan_type,
-                "title": title,
-                "assignee": who,
-                "priority": prio,
-                "start_date": sd,
-                "due_date": ed,
-                "create_jira": True,
-                "rationale": _clean_str(row.get("rationale"), 120),
-            })
-        if not out:
-            out = structured_tasks
+                sd, ed = original["start_date"], original["due_date"]
+            suggestions[source] = {
+                **original, "title": title, "assignee": who, "priority": prio,
+                "start_date": sd, "due_date": ed, "rationale": _clean_str(row.get("rationale"), 120),
+            }
+        out = [suggestions.get(i, original) for i, original in enumerate(structured_tasks)]
         label = model_selection.identity(cfg).get("model_label") or "AI 大模型"
         return {"tasks": out, "generated_by": "ai", "model_label": label, "notice": ""}
     except (HTTPException, OSError, ValueError, TypeError, KeyError, Problem, GatewayFailure) as exc:
@@ -1056,21 +1100,40 @@ def extract_tasks_from_plans(
         }
 
 
+_PRIORITY_LABELS = {value: label for label, value in PRIORITIES.items()}
+_PLAN_COLUMNS = ("序号", "事项", "跟进人", "开始时间", "结束时间", "优先级", "Jira 任务")
+
+
+def _report_heading(event, case):
+    code = event.incident.jira_key if event.incident_id and event.incident.jira_key else f"INC-{event.pk}"
+    owner = owner_of(event, case)
+    owner_name = (owner.first_name or owner.username) if owner else "未指派"
+    occurred = timezone.localtime(event.occurred_at).strftime("%Y-%m-%d %H:%M") if event.occurred_at else "待补录"
+    published = (timezone.localtime(case.report_published_at).strftime("%Y-%m-%d %H:%M")
+                 if case and case.report_published_at else "未正式发布")
+    return f"{code} · {event.title}", f"发生时间：{occurred} ｜ 事件负责人：{owner_name} ｜ 报告发布：{published}"
+
+
+def _plan_cells(idx, item):
+    return (
+        str(idx),
+        _clean_str(item.get("title"), 200),
+        _clean_str(item.get("assignee_name") or item.get("assignee"), 80) or "待指派",
+        _clean_str(item.get("start_date"), 20) or "—",
+        _clean_str(item.get("end_date"), 20) or "—",
+        _PRIORITY_LABELS.get(item.get("priority"), "—"),
+        _clean_str(item.get("jira_key"), 100) or ("同步中…" if item.get("sync_state") == "queued" else "—"),
+    )
+
+
 def _md_plan_table(items, fallback_text):
     valid = [it for it in (items or []) if _clean_str(it.get("title"), 200)]
     if not valid:
         return [fallback_text or "（暂未填写）"]
-    rows = [
-        "| 序号 | 事项 | 跟进人 | 开始时间 | 结束时间 | Jira 任务 |",
-        "| :---: | --- | --- | :---: | :---: | --- |",
-    ]
+    rows = ["| " + " | ".join(_PLAN_COLUMNS) + " |", "| :---: | --- | --- | :---: | :---: | :---: | --- |"]
     for idx, it in enumerate(valid, start=1):
-        t = _clean_str(it.get("title"), 200).replace("|", "｜").replace("\n", " ")
-        who = (_clean_str(it.get("assignee_name") or it.get("assignee"), 80) or "—").replace("|", "｜")
-        sd = _clean_str(it.get("start_date"), 20) or "—"
-        ed = _clean_str(it.get("end_date"), 20) or "—"
-        jk = (_clean_str(it.get("jira_key"), 100) or "—").replace("|", "｜")
-        rows.append(f"| {idx} | {t} | {who} | {sd} | {ed} | {jk} |")
+        cells = [value.replace("|", "｜").replace("\n", " ") for value in _plan_cells(idx, it)]
+        rows.append("| " + " | ".join(cells) + " |")
     return rows
 
 
@@ -1079,16 +1142,12 @@ def render_report_markdown(event, case):
     report = normalized_report(event, case)
     qr = case.quality_review if (case and isinstance(case.quality_review, dict)) else {}
     gr = case.sre_group_review if (case and isinstance(case.sre_group_review, dict)) else {}
-    code = event.incident.jira_key if event.incident_id and event.incident.jira_key else f"INC-{event.pk}"
-    owner = owner_of(event, case)
-    owner_name = (owner.first_name or owner.username) if owner else "未指派"
-    occurred = timezone.localtime(event.occurred_at).strftime("%Y-%m-%d %H:%M") if event.occurred_at else "待补录"
-    published = stamp(case.report_published_at) if (case and case.report_published_at) else "未正式发布"
+    title, metadata = _report_heading(event, case)
 
     lines = [
-        f"# {code} · {event.title}",
+        f"# {title}",
         "",
-        f"> 发生时间：{occurred} ｜ 事件负责人：{owner_name} ｜ 报告发布：{published}",
+        f"> {metadata}",
         "",
         "## 质量测评表单",
         "",
@@ -1172,19 +1231,12 @@ def _add_docx_plan_table(doc, items, fallback_text):
     if not valid:
         doc.add_paragraph(fallback_text or "（暂未填写）")
         return
-    tbl = doc.add_table(rows=1, cols=6)
-    hdr = tbl.rows[0].cells
-    hdr[0].text, hdr[1].text, hdr[2].text, hdr[3].text, hdr[4].text, hdr[5].text = (
-        "序号", "事项", "跟进人", "开始时间", "结束时间", "Jira 任务"
-    )
+    tbl = doc.add_table(rows=1, cols=len(_PLAN_COLUMNS))
+    for cell, label in zip(tbl.rows[0].cells, _PLAN_COLUMNS):
+        cell.text = label
     for idx, it in enumerate(valid, start=1):
-        rc = tbl.add_row().cells
-        rc[0].text = str(idx)
-        rc[1].text = _clean_str(it.get("title"), 200)
-        rc[2].text = _clean_str(it.get("assignee_name") or it.get("assignee"), 80) or "—"
-        rc[3].text = _clean_str(it.get("start_date"), 20) or "—"
-        rc[4].text = _clean_str(it.get("end_date"), 20) or "—"
-        rc[5].text = _clean_str(it.get("jira_key"), 100) or "—"
+        for cell, value in zip(tbl.add_row().cells, _plan_cells(idx, it)):
+            cell.text = value
 
 
 def render_report_docx(event, case):
@@ -1192,14 +1244,11 @@ def render_report_docx(event, case):
     report = normalized_report(event, case)
     qr = case.quality_review if (case and isinstance(case.quality_review, dict)) else {}
     gr = case.sre_group_review if (case and isinstance(case.sre_group_review, dict)) else {}
-    code = event.incident.jira_key if event.incident_id and event.incident.jira_key else f"INC-{event.pk}"
-    owner = owner_of(event, case)
-    owner_name = (owner.first_name or owner.username) if owner else "未指派"
-    occurred = timezone.localtime(event.occurred_at).strftime("%Y-%m-%d %H:%M") if event.occurred_at else "待补录"
+    title, metadata = _report_heading(event, case)
 
     doc = Document()
-    doc.add_heading(f"{code} · {event.title}", level=0)
-    doc.add_paragraph(f"发生时间：{occurred}    事件负责人：{owner_name}")
+    doc.add_heading(title, level=0)
+    doc.add_paragraph(metadata)
 
     doc.add_heading("质量测评表单", level=1)
     table = doc.add_table(rows=1, cols=4)
@@ -1289,7 +1338,8 @@ def auto_draft_new_incidents(incident_ids, user=None):
                     locked = EventRemediation.objects.select_for_update().filter(pk=case.pk, version=0).first()
                     if locked and (locked.report_data or {}).get("generated_by") != "ai":
                         locked.report_data = draft
-                        locked.save(update_fields=["report_data"])
+                        locked.version += 1
+                        locked.save(update_fields=["report_data", "version"])
         except Exception as exc:
             log_event("worker", "incident_report.auto_draft_error", "WARNING", error_type=type(exc).__name__)
 
@@ -1298,7 +1348,30 @@ def can_group_review_user(user, event, case):
     return can_manage(user, event, case) or user.effective_role in ("sre", "admin")
 
 
+def invalidate_review(case):
+    """A revised report needs fresh approvals. Retain the reviewers' decision history."""
+    case.report_stage = "draft"
+    case.report_published_at = None
+    case.quality_review = {}
+    if isinstance(case.report_data, dict):
+        for field in ("sre_reviewed_by", "sre_reviewed_by_name", "sre_reviewed_at", "sre_review_note"):
+            case.report_data.pop(field, None)
+    group = case.sre_group_review or {}
+    if group.get("status") == "approved":
+        case.sre_group_review = {"history": group.get("history", [])}
+
+
 # ==================== HTTP Endpoints ====================
+
+
+def _reviewed_content(report):
+    # Assigning an owner, dates, priority or a Jira key is follow-up tracking.
+    # The ordered short/long measures and all other report sections are reviewed.
+    return (
+        *(report.get(key) for key in ("scenario", "conclusion", "handling", "impact_scope", "timeline", "analysis_path")),
+        *(tuple((row["title"], row.get("task_id")) for row in report[key])
+          for key in ("short_plan_items", "long_plan_items")),
+    )
 
 
 @endpoint("PATCH")
@@ -1319,7 +1392,10 @@ def save_report(request, data, project_id, pk):
 
     case = case or new_case(event)
     report = normalized_report(event, case)
-    valid_task_ids = set(case.tasks.values_list("pk", flat=True)) if case.pk else set()
+    original_content = _reviewed_content(report)
+    bindings = {kind: {item["task_id"] for item in report[kind + "_items"] if item.get("task_id")}
+                for kind in ("short_plan", "long_plan")}
+    valid_task_ids = bindings["short_plan"] | bindings["long_plan"]
 
     for key, limit in (
         ("scenario", 4000),
@@ -1334,6 +1410,7 @@ def save_report(request, data, project_id, pk):
     # Structured short_plan_items & long_plan_items take priority when supplied; preserve blank assignee/dates (idea-only).
     if "short_plan_items" in data:
         require(isinstance(data["short_plan_items"], list), "短期解决方案格式无效")
+        require(len(data["short_plan_items"]) <= 30, "短期解决方案最多 30 项")
         for row in data["short_plan_items"]:
             if isinstance(row, dict):
                 sd = _safe_iso_date(row.get("start_date"))
@@ -1346,14 +1423,11 @@ def save_report(request, data, project_id, pk):
         )
         report["short_plan"] = format_plan_items_text(report["short_plan_items"])
     elif "short_plan" in data:
-        report["short_plan"] = text_field(data, "short_plan", report.get("short_plan", ""), 4000)
-        report["short_plan_items"] = parse_plan_text_to_items(
-            report["short_plan"],
-            default_priority="high",
-        )
+        revise_plan_text(report, "short_plan", text_field(data, "short_plan", limit=4000))
 
     if "long_plan_items" in data:
         require(isinstance(data["long_plan_items"], list), "长期解决方案格式无效")
+        require(len(data["long_plan_items"]) <= 30, "长期解决方案最多 30 项")
         for row in data["long_plan_items"]:
             if isinstance(row, dict):
                 sd = _safe_iso_date(row.get("start_date"))
@@ -1366,12 +1440,12 @@ def save_report(request, data, project_id, pk):
         )
         report["long_plan"] = format_plan_items_text(report["long_plan_items"])
     elif "long_plan" in data:
-        report["long_plan"] = text_field(data, "long_plan", report.get("long_plan", ""), 4000)
-        report["long_plan_items"] = parse_plan_text_to_items(
-            report["long_plan"],
-            default_priority="medium",
-        )
+        revise_plan_text(report, "long_plan", text_field(data, "long_plan", limit=4000))
 
+    for key, bound in bindings.items():
+        links = [item["task_id"] for item in report[key + "_items"] if item.get("task_id")]
+        require(len(set(links)) == len(links) and set(links) == bound,
+                "已关联待办不可移除或重复绑定，请在整改待办中核对", 409)
     if "timeline" in data:
         require(isinstance(data["timeline"], list), "事件发生过程格式无效")
         report["timeline"] = _normalize_timeline(data["timeline"])
@@ -1379,28 +1453,29 @@ def save_report(request, data, project_id, pk):
     case.short_plan = report["short_plan"]
     case.long_plan = report["long_plan"]
     case.report_data = report
-
-    if "quality_items" in data and isinstance(data["quality_items"], list):
-        qr = dict(case.quality_review or {})
-        existing = {row.get("key"): dict(row) for row in (qr.get("items") or []) if isinstance(row, dict)}
+    answers = {}
+    if "quality_items" in data:
+        require(isinstance(data["quality_items"], list), "质量测评格式无效")
+        criteria = {key for key, _, _ in QUALITY_CRITERIA}
         for item in data["quality_items"]:
-            if not isinstance(item, dict) or item.get("key") not in {k for k, _, _ in QUALITY_CRITERIA}:
-                continue
-            k = item["key"]
-            cur = existing.get(k) or {"key": k, "reason": "", "suggestion": "", "passed": True}
-            if "answer" in item:
-                cur["answer"] = boolean(item["answer"], "answer")
-            existing[k] = cur
-        rebuilt = []
-        for k, idx, label in QUALITY_CRITERIA:
-            if k in existing:
-                rebuilt.append({**existing[k], "key": k, "index": idx, "label": label})
-        if rebuilt:
-            qr["items"] = rebuilt
-            case.quality_review = qr
+            require(isinstance(item, dict) and isinstance(item.get("key"), str), "质量测评项格式无效")
+            key = item["key"]
+            if key in criteria and "answer" in item:
+                answers[key] = boolean(item["answer"], "answer")
+    existing = {row["key"]: dict(row) for row in ((case.quality_review or {}).get("items") or [])
+                if isinstance(row, dict) and isinstance(row.get("key"), str)}
+    if (original_content != _reviewed_content(report)
+            or any(existing.get(key, {}).get("answer") != answer for key, answer in answers.items())):
+        invalidate_review(case)
+        existing = {}
 
-    if case.report_stage in ("sre_approved", "ai_checked"):
-        case.report_stage = "draft"
+    if answers:
+        qr = dict(case.quality_review or {})
+        for key, answer in answers.items():
+            existing.setdefault(key, {"reason": "", "suggestion": ""})["answer"] = answer
+        qr["items"] = [{**existing[k], "key": k, "index": idx, "label": label}
+                       for k, idx, label in QUALITY_CRITERIA if k in existing]
+        case.quality_review = qr
 
     case.version = cur_version + 1
     case.save()
@@ -1419,9 +1494,8 @@ def ai_draft(request, data, project_id, pk):
     permit(can_manage(request.user, event, case))
     expected_version = data.get("version")
     cur_version = case.version if case else 0
-    if expected_version is not None:
-        require(type(expected_version) is int and expected_version == cur_version,
-                "事件资料已变更，请刷新后再生成初稿", 409)
+    require(type(expected_version) is int and expected_version == cur_version,
+            "事件资料已变更，请刷新后再生成初稿", 409)
 
     draft = generate_report_draft(request.user, event, case, model_id=model_id)
 
@@ -1429,16 +1503,20 @@ def ai_draft(request, data, project_id, pk):
         event, case = source_and_case(project_id, pk, write=True)
         permit(can_manage(request.user, event, case))
         actual_version = case.version if case else 0
-        if expected_version is not None:
-            require(actual_version == expected_version, "事件资料已被其他人修改，请刷新后再生成", 409)
+        require(actual_version == expected_version, "事件资料已被其他人修改，请刷新后再生成", 409)
         case = case or new_case(event)
+        previous = normalized_report(event, case)
+        for field in ("short_plan", "long_plan"):
+            # Regeneration must not detach tasks already sent to Jira.
+            if getattr(case, field) or any(item.get("task_id") for item in previous[field + "_items"]):
+                draft[field] = previous[field]
+                draft[field + "_items"] = previous[field + "_items"]
         case.report_data = draft
         if not case.short_plan and draft.get("short_plan"):
             case.short_plan = draft["short_plan"]
         if not case.long_plan and draft.get("long_plan"):
             case.long_plan = draft["long_plan"]
-        if case.report_stage != "published":
-            case.report_stage = "draft"
+        invalidate_review(case)
         case.version = actual_version + 1
         case.save()
         changed(case)
@@ -1463,6 +1541,7 @@ def sre_approve(request, data, project_id, pk):
         require(type(data.get("version")) is int and data["version"] == cur_version,
                 "事件报告版本已变化，请刷新后再提交复核", 409)
         case = case or new_case(event)
+        require(case.report_stage != "published", "正式报告有变化时，请先保存修改再重新复核")
         report = normalized_report(event, case)
         require(bool(report["scenario"].strip()), "请先填写「一、场景描述」后再提交人工复核")
         require(bool(report["handling"].strip()), "请先填写「三、处置方式」后再提交人工复核")
@@ -1474,6 +1553,7 @@ def sre_approve(request, data, project_id, pk):
         case.long_plan = report["long_plan"]
         case.report_data = report
         case.report_stage = "sre_approved"
+        case.quality_review = {}
         case.version = cur_version + 1
         case.save()
         changed(case)
@@ -1484,20 +1564,20 @@ def sre_approve(request, data, project_id, pk):
         event, case = source_and_case(project_id, pk, write=False)
         return detail_json(request.user, event, case)
 
-    event, case = source_and_case(project_id, pk, write=False)
-    review_result = evaluate_report_quality(request.user, event, normalized_report(event, case), model_id=model_id)
+    review_result = evaluate_report_quality(request.user, event, report, model_id=model_id)
 
     with transaction.atomic():
         event, case = source_and_case(project_id, pk, write=True)
-        if case and case.version == approved_version:
-            case.quality_review = review_result
-            case.report_stage = "ai_checked" if review_result["passed"] else "draft"
-            case.version += 1
-            case.save()
-            changed(case)
-            audit(request.user, "report_ai_review", case, after={
-                "project_id": project_id, "passed": review_result["passed"], "score": review_result["score"]
-            })
+        permit(can_manage(request.user, event, case))
+        require(case and case.version == approved_version, "质检期间报告已被修改，请刷新核对", 409)
+        case.quality_review = review_result
+        case.report_stage = "ai_checked" if review_result["passed"] else "draft"
+        case.version += 1
+        case.save()
+        changed(case)
+        audit(request.user, "report_ai_review", case, after={
+            "project_id": project_id, "passed": review_result["passed"], "score": review_result["score"]
+        })
         return detail_json(request.user, event, case)
 
 
@@ -1510,23 +1590,21 @@ def ai_review(request, data, project_id, pk):
     event, case = source_and_case(project_id, pk, write=False)
     permit(can_manage(request.user, event, case))
     cur_version = case.version if case else 0
-    if data.get("version") is not None:
-        require(type(data["version"]) is int and data["version"] == cur_version,
-                "事件报告已更新，请刷新后再执行 AI 复核", 409)
+    require(type(data.get("version")) is int and data["version"] == cur_version,
+            "事件报告已更新，请刷新后再执行 AI 复核", 409)
     report = normalized_report(event, case)
+    require(case and case.report_stage != "published" and report.get("sre_reviewed_at"),
+            "请先对当前报告完成人工复核")
     review_result = evaluate_report_quality(request.user, event, report, model_id=model_id)
 
     with transaction.atomic():
         event, case = source_and_case(project_id, pk, write=True)
         permit(can_manage(request.user, event, case))
         actual_version = case.version if case else 0
-        if data.get("version") is not None:
-            require(actual_version == data["version"], "事件报告已被修改，请刷新后再复核", 409)
-        case = case or new_case(event)
+        require(case and actual_version == cur_version, "事件报告已被修改，请刷新后再复核", 409)
         case.report_data = report
         case.quality_review = review_result
-        if case.report_stage != "published":
-            case.report_stage = "ai_checked" if review_result["passed"] else "draft"
+        case.report_stage = "ai_checked" if review_result["passed"] else "draft"
         case.version = actual_version + 1
         case.save()
         changed(case)
@@ -1552,10 +1630,11 @@ def group_review(request, data, project_id, pk):
     require(isinstance(raw_participants, list) and len(raw_participants) <= 30, "评审成员列表格式无效")
     participants = [_clean_str(p, 60) for p in raw_participants if _clean_str(p, 60)]
 
-    case = case or new_case(event)
+    require(case and case.report_stage == "ai_checked" and (case.report_data or {}).get("sre_reviewed_at"),
+            "请先完成人工复核与 AI 质量评价，再进行群体评审")
     if decision == "approve":
         qr = case.quality_review if isinstance(case.quality_review, dict) else {}
-        require(case.report_stage == "ai_checked" or bool(qr.get("passed")),
+        require(qr.get("passed") is True,
                 "请先完成人工复核与 AI 质量评价复核通过后，再进行 SRE 群体评审通过")
     else:
         require(bool(comment.strip()), "退回修改时请填写评审修改意见")
@@ -1582,7 +1661,7 @@ def group_review(request, data, project_id, pk):
         case.report_stage = "published"
         case.report_published_at = now
     else:
-        case.report_stage = "draft"
+        invalidate_review(case)
 
     case.version = cur_version + 1
     case.save()
@@ -1650,6 +1729,8 @@ def _queue_plan_jira(user, event, task, start, due, data, gateway, source):
         payload.update(event_create_fields(event, task.assignee.username, user, data["jira_options"], start, due))
     else:
         require("jira_options" not in data, "建单接口配置已变化，请刷新")
+        if not direct_configured():
+            return "直连 Jira 未配置，已保留整改待办"
     RemediationJira.objects.create(task=task, jira_gateway=gateway, payload=payload)
     audit(user, "jira_submit", task, after={"project_id": event.project_id, "source": source})
     return ""
@@ -1698,8 +1779,10 @@ def create_plan_item_task(request, data, project_id, pk):
 
     default_prio = "high" if plan == "short" else "medium"
     prio = choice(raw_item, "priority", default_prio, ("urgent", "high", "medium", "low"))
-    manual_jira_key = _clean_str(raw_item.get("jira_key"), 100)
+    manual_jira_key = text_field(raw_item, "jira_key", limit=100) if raw_item.get("jira_key") else ""
     want_jira = boolean(data.get("create_jira", True), "create_jira")
+    if want_jira and not manual_jira_key and not gateway_enabled():
+        require(type(data.get("version")) is int, "请提供当前整改版本")
 
     if case is None:
         case = new_case(event)
@@ -1709,11 +1792,23 @@ def create_plan_item_task(request, data, project_id, pk):
     text_key = "short_plan" if plan == "short" else "long_plan"
     items = list(report.get(items_key) or [])
 
-    if raw_idx is not None and 0 <= raw_idx < len(items):
+    if raw_idx is None:
+        matching = [i for i, item in enumerate(items) if item.get("title") == title]
+        require(len(matching) <= 1, "存在同名整改事项，请先保存方案并指定事项", 409)
+        if matching:
+            raw_idx = matching[0]
+    require(raw_idx is None or raw_idx <= len(items), "改进计划行已变化，请保存后再提交", 409)
+    if raw_idx is not None and raw_idx < len(items):
         existing_tid = items[raw_idx].get("task_id")
         if existing_tid and case.tasks.filter(pk=existing_tid).exists():
             require(False, "该整改事项已生成待办，请勿重复生成")
 
+        if cur_version and items[raw_idx].get("title") != title:
+            raise Problem("改进计划行已变化，请先保存修改再生成待办", 409)
+        if items[raw_idx].get("jira_key"):
+            require(manual_jira_key == items[raw_idx]["jira_key"], "已有 Jira 单号，请先核对并保存修改", 409)
+    else:
+        require(len(items) < 30, "改进计划最多 30 项，请先核对")
     if manual_jira_key:
         require(
             not RemediationJira.objects.filter(jira_key=manual_jira_key).exists(),
@@ -1750,6 +1845,7 @@ def create_plan_item_task(request, data, project_id, pk):
     if manual_jira_key:
         payload = _plan_jira_payload(event, task, start, due)
         payload["manual_bind"] = True
+        payload["manual_gateway"] = gateway
         try:
             RemediationJira.objects.create(
                 task=task,
@@ -1784,6 +1880,11 @@ def create_plan_item_task(request, data, project_id, pk):
         "jira_key": manual_jira_key,
         "task_id": task.pk,
     }
+    # Supplying dates, a Jira link or an assignee to an existing idea is tracking
+    # work. Replacing the idea or appending a new one changes the reviewed text.
+    if raw_idx is None or raw_idx >= len(items) or items[raw_idx].get("title") != title:
+        invalidate_review(case)
+        report = normalized_report(event, case)
     if raw_idx is not None and 0 <= raw_idx < len(items):
         items[raw_idx] = updated_item
     else:
@@ -1810,6 +1911,7 @@ def create_plan_item_task(request, data, project_id, pk):
         "jira_bound": jira_bound,
         "jira_skipped_reason": jira_skipped_reason,
         "jira_gateway": gateway,
+        "jira_create_configured": create_url_configured() if gateway else direct_configured(),
         "detail": detail_json(request.user, event, case),
     }, 201
 
@@ -1824,21 +1926,19 @@ def batch_tasks(request, data, project_id, pk):
     raw_tasks = data.get("tasks")
     require(isinstance(raw_tasks, list) and 1 <= len(raw_tasks) <= 20, "请至少勾选 1 条待办（单次最多 20 条）")
 
-    # Gateway submissions can create external issues. Reject repeated confirmations
-    # under the same case lock, while accepting legacy task-only clients.
-    versioned = "version" in data or any(isinstance(t, dict) and "jira_options" in t for t in raw_tasks)
+    gateway = gateway_enabled()
+    needs_version = any(isinstance(t, dict) and (
+        "jira_options" in t or "plan_index" in t or (not gateway and t.get("create_jira"))
+    ) for t in raw_tasks)
     current = case.version if case else 0
-    if versioned:
+    if needs_version or "version" in data:
         require(type(data.get("version")) is int, "请提供当前整改版本")
         require(data["version"] == current, "整改待办已更新，请刷新核对后再提交", 409)
     if case is None:
         case = new_case(event)
         case.save()
-    elif versioned or current == 0:
-        case.version = current + 1
-        case.save(update_fields=["version"])
-
-    gateway = gateway_enabled()
+    report = normalized_report(event, case)
+    bound_plans = set()
     created_rows = []
     jira_queued = 0
     jira_skipped = []
@@ -1854,6 +1954,18 @@ def batch_tasks(request, data, project_id, pk):
         due = date_field(item.get("due_date") or item.get("end_date")) if (item.get("due_date") or item.get("end_date")) else None
         require(not (start and due and start > due), f"第 {idx} 条待办的结束时间不能早于开始时间")
         want_jira = boolean(item.get("create_jira", False), "create_jira")
+        plan_rows = report[plan + "_plan_items"]
+        index = item.get("plan_index")
+        if index is None:
+            # Older clients sent the original title without an index.
+            matches = [n for n, row in enumerate(plan_rows) if row.get("title") == title]
+            require(len(matches) < 2, "计划中有同名事项，请重新拆解核对", 409)
+            index = matches[0] if matches else None
+        if index is not None:
+            require(type(index) is int and 0 <= index < len(plan_rows), "计划事项已变化，请重新拆解", 409)
+            source = plan_rows[index]
+            require(not source.get("task_id") and not source.get("jira_key"),
+                    "计划事项已关联待办或工单，请刷新后再确认", 409)
 
         task = RemediationTask.objects.create(
             remediation=case,
@@ -1873,6 +1985,9 @@ def batch_tasks(request, data, project_id, pk):
         }
         audit(request.user, "create", task, after={**task_json(task), **context})
         created_rows.append(task)
+        if index is not None:
+            source["task_id"] = task.pk
+            bound_plans.add(plan + "_plan")
 
         if want_jira:
             reason = _queue_plan_jira(request.user, event, task, start, due, item, gateway, "ai_report_batch")
@@ -1881,6 +1996,16 @@ def batch_tasks(request, data, project_id, pk):
             else:
                 jira_queued += 1
 
+    case.version = current + 1
+    if bound_plans:
+        # A freshly collected incident may only have the generated JSON plan.
+        # Publish its text to the legacy editor at the first binding.
+        for key in bound_plans:
+            setattr(case, key, report[key])
+        case.report_data = report
+        case.save(update_fields=["version", "report_data", *bound_plans])
+    else:
+        case.save(update_fields=["version"])
     changed(case)
     detail = detail_json(request.user, event, case)
     return {
@@ -1888,7 +2013,7 @@ def batch_tasks(request, data, project_id, pk):
         "jira_queued": jira_queued,
         "jira_skipped": jira_skipped,
         "jira_gateway": gateway,
-        "jira_create_configured": create_url_configured() if gateway else True,
+        "jira_create_configured": detail["jira_create_configured"],
         "detail": detail,
     }, 201
 

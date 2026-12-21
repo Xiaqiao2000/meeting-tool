@@ -9,7 +9,7 @@ from django.utils import timezone
 
 from .http import date_field, endpoint, local_date_bounds, require
 from .models import Audit, Milestone, Project, ProjectEvent, WorkHistory
-from .work_items import ARCHIVED, due_soon, items_for
+from .work_items import ARCHIVED, due_soon, items_for, matches
 
 
 def ratio(done, total):
@@ -115,7 +115,7 @@ def classify(project, tasks, milestones, updated, blocks, today):
     if blocked:
         age_days = max((today - blocks.get(source_key(row), today)).days for row in blocked)
         reason(3 if age_days >= 7 else 2, f"{len(blocked)} 项阻塞，最长 {age_days} 天")
-    jira_errors = sum(item["sync_state"] in ("failed", "uncertain") for item in tasks)
+    jira_errors = sum(matches(item, "jira_error", today) for item in tasks)
     if jira_errors:
         reason(2, f"{jira_errors} 项 Jira 同步异常")
     reasons.sort(key=lambda pair: -pair[0])

@@ -320,3 +320,23 @@ test('刷新事件系统时替换旧预填，未匹配则清空，并保留用�
   await vm.refreshTodoStates()
   assert.equal(vm.draft.value[1].project_key, 'PAY_CORE')
 })
+
+test('没有直连配置时，普通与整改入口均禁止提交新建单请求', async t => {
+  for (const context of [undefined, remediation]) {
+    const { vm, requests, open } = mountModal(t, { createUrlConfigured: false })
+    await open([row(1, 2, false)], context)
+    assert.match(vm.confirmDisabledReason.value, /未配置|尚未配置/)
+    await vm.runSubmit()
+    assert.deepEqual(requests, [])
+  }
+})
+
+test('已关联直连工单只展示状态，不因无需加载的建单配置隐藏汇总', async t => {
+  for (const context of [undefined, { ...remediation, jiraCreateConfigured: false }]) {
+    const { vm, open } = mountModal(t, { createUrlConfigured: false })
+    await open([row(1, 2, false, { sync_state: 'synced', jira_key: 'DEMO-12' })], context)
+    assert.equal(vm.confirmDisabledReason.value, '')
+    assert.equal(vm.unsubmittedIds.value.length, 0)
+    assert.equal(vm.failedIds.value.length, 0)
+  }
+})

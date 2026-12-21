@@ -2,7 +2,7 @@
 
 项目主线（ops-meetings）用于项目跟进和会议协作。按里程碑查看待办与 Jira 状态，在会议中跟进议程、纪要和结论，整理工作总结、季度总结与经验知识库。工具助手可查询授权范围内的记录，写作功能可生成供人工核对的草稿。
 
-[操作手册](frontend/src/content/使用手册.md) · [Jira 网关配置示例](backend/config/jira-gateway.example.json) · [2026-12-20 更新清单](docs/2026-12-20-update.md)
+[操作手册](frontend/src/content/使用手册.md) · [Jira 网关配置示例](backend/config/jira-gateway.example.json) · [r22 修复清单](docs/2026-12-21-r22.md) · [2026-12-20 更新清单](docs/2026-12-20-update.md)
 
 ## 本机开发
 
@@ -50,7 +50,7 @@ npm run build
 
 ## 部署提示
 
-- 本次事件系统字段升级需要迁移到 `ops.0026_incident_system`。请先备份数据库，再按[升级提示](docs/2026-12-20-update.md#升级提示)执行迁移并同步更新前后端。
+- r22 修复沿用 `ops.0026_incident_system`。已应用 0026 的源码实例无需重复迁移。旧版请先备份数据库，再按[升级提示](docs/2026-12-20-update.md#升级提示)核对迁移并同步更新前后端。
 - 业务站需显式配置 `OPS_PUBLIC_ORIGIN` 和 `OPS_FRONTEND_DIST`。构建产物位于 `frontend/dist`，部署时保留整个目录，包括助手检索用的 `assets/usage.md`。反向代理路径须与 `OPS_BASE_PATH` 匹配。新站点示例使用 `/ops-meetings`，已有站点沿用自己的路径。
 - 留言附件每个最多 10 MiB，每帖最多 10 个。代理应允许保存接口接收 101 MiB 的表单，并能写入请求体临时目录。使用 `OPS_NOTE_ATTACHMENT_DIR` 指定受访问控制的持久目录。
 - 数据表关联由应用维护。升级前备份数据库、附件、站点密钥、模型和规则配置。请勿提交本地 `.env`、`.local/` 或实际网关配置。

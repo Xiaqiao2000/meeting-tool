@@ -9,7 +9,7 @@ from django.utils import timezone
 
 from .excel_output import workbook_response
 from .http import choice, date_field, endpoint, local_date_bounds, manager, positive_query_int, require, stamp
-from .models import Project, ProjectEvent, RemediationTask, WorkHistory
+from .models import WORK_FIELDS, Project, ProjectEvent, RemediationTask, WorkHistory
 from .read import todo_json, todos_query
 from .remediation import task_view
 from .todo_excel import PRIORITIES, STATES
@@ -30,7 +30,7 @@ def matches(row, flag, today):
     if not flag:
         return True
     if flag == "jira_error":
-        return row["sync_state"] in ("failed", "uncertain") or bool(
+        return row["sync_state"] in ("failed", "uncertain") or row.get("jira_read_failed", False) or bool(
             row["sync_state"] == "synced" and row.get("jira_key") and row.get("sync_error")
         )
     if row["status"] == "done":
@@ -108,7 +108,10 @@ def scheduled_fix(row, window):
     if key == "unscheduled":
         return not (left or right)
     if key == "period":
-        return bool((left or right) and (left or right) <= end.isoformat() and (right or left) >= start.isoformat())
+        if not (left or right):
+            return False
+        low, high = sorted((left or right, right or left))
+        return low <= end.isoformat() and high >= start.isoformat()
     return True
 
 
@@ -123,14 +126,15 @@ def ordinary_items(user, projects, following, mine, today, stats_only, window, k
     tasks = dated_todos(tasks, window)
     if stats_only:
         # The dashboard needs counts and dates, never task text, Jira payloads or person objects.
-        for pk, pid, mid, status, due, block, sync, login, name in tasks.values_list(
+        for pk, pid, mid, status, due, block, sync, login, name, read_failed in tasks.values_list(
             "pk", "milestone__project_id", "milestone_id", "status", "end_date", "block_reason", "sync_state",
             "assignee__username", "assignee__first_name",
+            Q(sync_state="synced", jira_key__isnull=False) & ~Q(jira_key="") & ~Q(sync_error=""),
         ).iterator(chunk_size=1000):
             yield {
                 "id": pk, "project_ids": [pid], "item_kind": "todo", "milestone_id": mid, "status": status,
                 "end_date": stamp(due), "overdue": bool(due and due < today and status != "done"),
-                "block_reason": block, "sync_state": sync, "assignee": login, "assignee_name": name,
+                "block_reason": block, "sync_state": sync, "jira_read_failed": read_failed, "assignee": login, "assignee_name": name,
             }
         return
     for task in tasks:
@@ -257,7 +261,7 @@ def filtered_items(user, params):
         if scope == "team" and others_only and row["assignee"] == user.username:
             continue
         if term:
-            keys = ("title", "milestone_title", "description", "assignee", "assignee_name", "jira_key", "system")
+            keys = ("title", "milestone_title", "description", "assignee", "assignee_name", "jira_key", "system", *WORK_FIELDS)
             candidates = [*row["project_names"], *(row.get(key) for key in keys)]
             if not any(term in (value or "").casefold() for value in candidates):
                 continue
@@ -273,7 +277,9 @@ def project_counts(request, data):
     window = date_range(request.GET)
     require(window[0], "请选择日期范围")
     active = Project.objects.exclude(ARCHIVED)
-    tasks = todos_query().filter(milestone__project_id__in=active.values("pk"), milestone__deleted=False)
+    # The project page only renders remediation tasks after a group is switched to events.
+    standard = active.exclude(group__kind="events")
+    tasks = todos_query().filter(milestone__project_id__in=standard.values("pk"), milestone__deleted=False)
     counts = dict(dated_todos(tasks, window).values_list("milestone__project_id").annotate(total=Count("pk")))
     projects = {p.pk: p for p in active.filter(group__kind="events").select_related("group")}
     fixes = remediation_items(request.user, projects, set(), False, timezone.localdate(), True, window, "all", "")

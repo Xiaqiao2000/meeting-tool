@@ -294,7 +294,8 @@ function mountWorkspace(t, opts = {}) {
         detail: { ...props.detail, version: (props.detail.version ?? 0) + 1 }
       }
     }),
-    incidentReportExportUrl: () => '/mock-export'
+    incidentReportExportUrl: () => '/mock-export',
+    ...opts.reportApi
   }
 
   const modules = buildModules(api, store)
@@ -802,6 +803,91 @@ test('另一窗口更新版本后，批量与单项弹窗均不能沿用原确�
   assert.equal(single.calls.length, 0)
 })
 
+test('单条建单先保存草稿，移除空行后按新索引和新版本提交', async t => {
+  const saved = []
+  const { vm, props, calls } = mountWorkspace(t, { reportApi: {
+    saveIncidentReport: async (project, event, payload) => {
+      saved.push(payload)
+      props.detail = makeDetail({ version: payload.version + 1, short_plan_items: payload.short_plan_items })
+      return props.detail
+    }
+  } })
+  const first = vm.form.short_plan_items[0]
+  vm.form.short_plan_items.push({ ...first, title: '  ' }, { ...first, title: '  新增的第二项  ' })
+  vm.markDirty()
+  await vm.handleConfirmPlanItem('short', 2)
+  assert.equal(saved.length, 1)
+  assert.equal(saved[0].short_plan_items.length, 2)
+  assert.equal(vm.planJiraModal.open, true)
+  assert.equal(calls.length, 0)
+  await vm.confirmPlanJiraLocalOnly()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].payload.version, 1)
+  assert.equal(calls[0].payload.index, 1)
+  assert.equal(calls[0].payload.item.title, '新增的第二项')
+})
+
+test('批量确认保留原始方案序号，跳过未勾选事项后仍绑定原行', async t => {
+  const seed = { plan: 'short', assignee: 'u_pm', priority: 'high', start_date: '2026-06-01',
+    due_date: '2026-06-05', create_jira: false }
+  const { vm, calls, open } = mountAiModal(t, {
+    detailVersion: 6,
+    extractedTasks: [{ ...seed, title: '甲', plan_index: 0 }, { ...seed, title: '乙', plan_index: 3 }]
+  })
+  await open()
+  vm.rows.value[0].selected = false
+  await vm.submitBatch()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].version, 6)
+  assert.equal(calls[0].tasks.length, 1)
+  assert.equal(calls[0].tasks[0].plan_index, 3)
+  assert.equal(calls[0].tasks[0].title, '乙')
+})
+
+test('报告有草稿时后台更新不可借用新版本覆盖，也不可拿旧计划建单', async t => {
+  const writes = []
+  const { vm, props, calls } = mountWorkspace(t, { reportApi: {
+    saveIncidentReport: async (project, event, payload) => {
+      writes.push(payload.version)
+      return makeDetail({ version: payload.version + 1 })
+    }
+  } })
+  vm.form.scenario = '本页草稿'
+  vm.markDirty()
+  props.detail = makeDetail({ version: 1 })
+  await flush()
+  assert.equal(vm.form.scenario, '本页草稿')
+  await vm.handleSaveReport()
+  assert.deepEqual(writes, [])
+  assert.equal(vm.dirty.value, true)
+  assert.match(vm.conflictMsg.value, /更新|变化/)
+  await vm.handleConfirmPlanItem('short', 0)
+  assert.equal(vm.planJiraModal.open, false)
+  assert.equal(calls.length, 0)
+})
+
+test('报告只允许对没有本地未保存修改的当前质检通过版本做群体评审', async t => {
+  const decisions = []
+  const { vm, props } = mountWorkspace(t, { reportApi: {
+    groupReviewIncidentReport: async (project, event, payload) => {
+      decisions.push(payload.decision)
+      return makeDetail({ version: payload.version + 1 })
+    }
+  } })
+  props.detail = { ...makeDetail(), can_group_review: true, quality_review: { passed: true } }
+  await flush()
+  await vm.handleGroupReview('approve')
+  assert.deepEqual(decisions, [])
+  props.detail = { ...props.detail, report_stage: 'ai_checked', version: 2 }
+  await flush()
+  vm.markDirty()
+  await vm.handleGroupReview('approve')
+  assert.deepEqual(decisions, [])
+  vm.dirty.value = false
+  await vm.handleGroupReview('approve')
+  assert.deepEqual(decisions, ['approve'])
+})
+
 test('目录恢复后，批量和单项需清除失效的系统预填并保留人工选择', async t => {
   const batch = mountAiModal(t, { detailVersion: 0, systems: [], eventSystem: 'UNKNOWN' })
   await batch.open()
@@ -823,4 +909,77 @@ test('目录恢复后，批量和单项需清除失效的系统预填并保留�
   single.vm.planJiraOpts.catalogState.value = 'ready'
   single.vm.applyPlanJiraDefaultSystem()
   assert.equal(single.vm.planJiraModal.project_key, '')
+})
+
+test('已发布报告只补排期时，打开或取消建单都不预先保存或撤销评审', async t => {
+  const saves = []
+  const { vm, props, calls } = mountWorkspace(t, { reportApi: { saveIncidentReport: async (...args) => { saves.push(args) } } })
+  const detail = makeDetail({ version: 7 })
+  detail.report_stage = 'published'
+  detail.report_data.short_plan_items[0].end_date = ''
+  props.detail = detail
+  await flush()
+  vm.form.short_plan_items[0].end_date = '2026-06-09'
+  vm.markDirty()
+  await vm.handleConfirmPlanItem('short', 0)
+  assert.equal(vm.planJiraModal.open, true)
+  vm.closePlanJiraModal()
+  assert.deepEqual(saves, [])
+  assert.equal(calls.length, 0)
+  assert.equal(vm.dirty.value, true)
+  await vm.handleConfirmPlanItem('short', 0)
+  await vm.confirmPlanJiraLocalOnly()
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].payload.version, 7)
+  assert.equal(calls[0].payload.item.end_date, '2026-06-09')
+  assert.equal(vm.dirty.value, false)
+  assert.deepEqual(saves, [])
+})
+
+test('已有时间线的文字改动和排期同时保存，不能误判成只补排期', async t => {
+  const saves = []
+  const { vm, props } = mountWorkspace(t, { reportApi: {
+    saveIncidentReport: async (project, event, payload) => {
+      saves.push(payload)
+      const saved = makeDetail({ version: payload.version + 1, short_plan_items: payload.short_plan_items })
+      saved.report_data.timeline = payload.timeline
+      props.detail = saved
+      return saved
+    }
+  } })
+  const initial = makeDetail({ version: 3 })
+  initial.report_data.timeline = [{ time: '10:00', actor: '值班同学', action: '原时间线' }]
+  props.detail = initial
+  await flush()
+  vm.form.timeline[0].action = '已核对恢复结果'
+  vm.form.short_plan_items[0].end_date = '2026-06-09'
+  vm.markDirty()
+  await vm.handleConfirmPlanItem('short', 0)
+  assert.equal(saves.length, 1)
+  assert.equal(saves[0].timeline[0].action, '已核对恢复结果')
+  assert.equal(vm.planJiraModal.open, true)
+})
+
+test('更正已有工单号时先保存新号，再按最新版本绑定', async t => {
+  const saves = []
+  const { vm, props, calls } = mountWorkspace(t, { reportApi: {
+    saveIncidentReport: async (project, event, payload) => {
+      saves.push(payload)
+      const saved = makeDetail({ version: payload.version + 1, short_plan_items: payload.short_plan_items })
+      props.detail = saved
+      return saved
+    }
+  } })
+  const initial = makeDetail({ version: 3 })
+  initial.report_data.short_plan_items[0].jira_key = 'DEMO-12'
+  props.detail = initial
+  await flush()
+  vm.form.short_plan_items[0].jira_key = 'DEMO-13'
+  vm.markDirty()
+  await vm.handleConfirmPlanItem('short', 0)
+  assert.equal(saves.length, 1)
+  assert.equal(saves[0].short_plan_items[0].jira_key, 'DEMO-13')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].payload.version, 4)
+  assert.equal(calls[0].payload.item.jira_key, 'DEMO-13')
 })

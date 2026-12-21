@@ -10,6 +10,7 @@ from .incident_collector import store_incident, store_rows
 from .jira import next_job, refresh_statuses
 from .jira_client import JiraError
 from .jira_permissions import can_manage_jira
+from .test_jira_fixture import with_local_jira
 from .models import (
     Audit, Incident, JiraJob, Meeting, Milestone, Person, Project, ProjectGroup, RemediationJira, RemediationTask, Todo,
 )
@@ -177,6 +178,7 @@ class SecondReviewTests(TestCase):
         mock.read.return_value = {"summary": todo.title, "assignee": {"name": "owner"}, "status": {"name": "处理中"}}
         return todo, job, mock
 
+    @with_local_jira
     def test_create_followed_by_failed_transition_never_recreates_a_confirmed_issue(self):
         todo, job, client = self.sdk_task(transition="done")
         client.transition.side_effect = JiraError("转换失败")
@@ -219,6 +221,7 @@ class SecondReviewTests(TestCase):
         self.assertEqual((job.state, todo.sync_state, todo.jira_key), ("uncertain", "uncertain", None))
         self.assertEqual(Todo.objects.filter(jira_key="SDK-9").count(), 1)
 
+    @with_local_jira
     def test_remediation_readback_failure_is_not_proof_that_no_issue_exists(self):
         store_incident("PAY", [self.events.pk], "PAY-47", {"reason": "核对回执"})
         event = self.events.events.get()

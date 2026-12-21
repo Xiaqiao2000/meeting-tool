@@ -42,9 +42,10 @@ const panelStyle = ref<Record<string, string>>({})
 const hoveredOpen = ref(false)
 const pinnedOpen = ref(false)
 const focusLocked = ref(false)
+const pickerOpen = ref(false)
 let closeTimer: ReturnType<typeof setTimeout> | null = null
 
-const popoverVisible = computed(() => hoveredOpen.value || pinnedOpen.value || focusLocked.value)
+const popoverVisible = computed(() => hoveredOpen.value || pinnedOpen.value || focusLocked.value || pickerOpen.value)
 
 function repositionPopover() {
   if (!props.hoverPopover || typeof window === 'undefined') return
@@ -63,11 +64,28 @@ function repositionPopover() {
   }
 }
 
-watch(popoverVisible, (open) => {
-  if (open) {
-    void nextTick(() => repositionPopover())
+watch(popoverVisible, (open, _, cleanup) => {
+  if (!open || !props.hoverPopover || typeof window === 'undefined') return
+  const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(repositionPopover) : null
+  if (panelRef.value) observer?.observe(panelRef.value)
+  if (hostRef.value) observer?.observe(hostRef.value)
+  function dismissOutside(event: PointerEvent) {
+    if (!pickerOpen.value && !hostRef.value?.contains(event.target as Node | null)) closePopover()
   }
-})
+  function dismissOnEscape(event: KeyboardEvent) {
+    if (event.key === 'Escape' && !pickerOpen.value) closePopover()
+  }
+  window.addEventListener('keydown', dismissOnEscape)
+  window.addEventListener('pointerdown', dismissOutside, true)
+  window.addEventListener('resize', repositionPopover)
+  cleanup(() => {
+    observer?.disconnect()
+    window.removeEventListener('resize', repositionPopover)
+    window.removeEventListener('keydown', dismissOnEscape)
+    window.removeEventListener('pointerdown', dismissOutside, true)
+  })
+  void nextTick(repositionPopover)
+}, { flush: 'post' })
 
 function clearCloseTimer() {
   if (closeTimer) {
@@ -90,14 +108,33 @@ function onHostLeave() {
   }, 220)
 }
 
-function onHostFocusIn() {
-  if (!props.hoverPopover) return
-  clearCloseTimer()
-  focusLocked.value = true
+function onHostFocusIn(e: FocusEvent) {
+  // Pointer focus from a preset click or a restored dialog trigger must not pin
+  // a hover popover. Tab and keyboard navigation still keep the controls open.
+  if (!props.hoverPopover || pickerOpen.value) return
+  focusLocked.value = (e.target as HTMLElement | null)?.matches(':focus-visible') ?? false
+}
+
+function onHostKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') {
+    hostRef.value?.querySelector<HTMLButtonElement>('.udb-trigger-btn')?.focus({ preventScroll: true })
+    closePopover()
+  } else {
+    focusLocked.value = true
+  }
+}
+
+function onPickerChange(open: boolean) {
+  pickerOpen.value = open
+  if (open) return
+  const host = hostRef.value
+  if (!host?.contains(document.activeElement)) focusLocked.value = false
+  if (host && !host.matches(':hover')) onHostLeave()
 }
 
 function onHostFocusOut(e: FocusEvent) {
-  if (!props.hoverPopover) return
+  // The date dialog is teleported outside the host and makes the rest of the page inert.
+  if (!props.hoverPopover || pickerOpen.value) return
   const next = e.relatedTarget as Node | null
   if (next && hostRef.value?.contains(next)) return
   focusLocked.value = false
@@ -221,6 +258,7 @@ function onCustomToChange(val: string) {
 }
 
 function resetFilter() {
+  closePopover()
   update(defaultDateFilterState())
 }
 </script>
@@ -234,7 +272,8 @@ function resetFilter() {
     @mouseleave="onHostLeave"
     @focusin="onHostFocusIn"
     @focusout="onHostFocusOut"
-    @keydown.escape="closePopover"
+    @pointerdown="focusLocked = false"
+    @keydown.capture="onHostKeydown"
   >
     <button
       type="button"
@@ -311,6 +350,7 @@ function resetFilter() {
 
         <div v-if="modelValue.dateBy !== 'unscheduled' && modelValue.preset === 'custom'" class="udb-custom">
           <ConfirmedDateTime
+            @open-change="onPickerChange"
             class="input input-sm udb-date-input"
             type="date"
             aria-label="开始日期"
@@ -321,6 +361,7 @@ function resetFilter() {
           />
           <span class="t-xs t-3">至</span>
           <ConfirmedDateTime
+            @open-change="onPickerChange"
             class="input input-sm udb-date-input"
             type="date"
             aria-label="结束日期"

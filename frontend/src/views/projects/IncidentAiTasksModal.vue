@@ -427,6 +427,7 @@ async function submitBatch() {
       const createJira = jiraCreateAllowed.value ? Boolean(r.create_jira) : false
       const item: IncidentBatchTaskItem = {
         plan: r.plan,
+        ...(r.plan_index !== undefined ? { plan_index: r.plan_index } : {}),
         title: r.title.trim(),
         assignee: r.assignee.trim(),
         priority: r.priority as TodoPriority,
@@ -659,7 +660,8 @@ onBeforeUnmount(() => {
         >
           <div class="ai-task-row-top">
             <input v-model="row.selected" type="checkbox" class="ai-row-check" />
-            <select v-model="row.plan" class="select select-compact ai-plan-sel" aria-label="方案类型">
+            <select v-model="row.plan" :disabled="row.plan_index !== undefined"
+              :title="row.plan_index !== undefined ? '关联报告中的原方案类型' : undefined" class="select select-compact ai-plan-sel" aria-label="方案类型">
               <option value="short">短期解决方案</option>
               <option value="long">长期解决方案</option>
             </select>

@@ -812,7 +812,10 @@ export const api = {
             q: query.q?.trim() || undefined,
             overdue: query.overdue ? 1 : undefined,
             blocked: query.blocked ? 1 : undefined,
-            include_done: query.include_done ? 1 : undefined
+            include_done: query.include_done ? 1 : undefined,
+            date_by: query.date_by,
+            date_from: query.date_from,
+            date_to: query.date_to
           }
         : undefined
     )
@@ -1287,11 +1290,11 @@ export const api = {
   aiDraftIncidentReport(
     projectId: number,
     eventId: number,
-    payload?: { version?: number; model_id?: string }
+    payload: { version: number; model_id?: string }
   ) {
     return apiRequest<EventRemediationDetail>(
       `/api/projects/${Number(projectId)}/events/${Number(eventId)}/report/ai-draft`,
-      { method: 'POST', body: payload || {} }
+      { method: 'POST', body: payload }
     )
   },
   sreApproveIncidentReport(
@@ -1307,11 +1310,11 @@ export const api = {
   aiReviewIncidentReport(
     projectId: number,
     eventId: number,
-    payload?: { version?: number; model_id?: string }
+    payload: { version: number; model_id?: string }
   ) {
     return apiRequest<EventRemediationDetail>(
       `/api/projects/${Number(projectId)}/events/${Number(eventId)}/report/ai-review`,
-      { method: 'POST', body: payload || {} }
+      { method: 'POST', body: payload }
     )
   },
   groupReviewIncidentReport(

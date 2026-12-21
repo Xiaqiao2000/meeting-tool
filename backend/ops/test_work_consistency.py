@@ -9,6 +9,7 @@ from openpyxl import load_workbook
 
 from .jira import next_job, refresh_gateway_statuses, refresh_statuses
 from .jira_client import JiraError
+from .test_jira_fixture import with_local_jira
 from .models import (
     EventRemediation, Incident, JiraJob, Meeting, Milestone, Person, Project, ProjectEvent,
     ProjectGroup, RemediationJira, RemediationTask, Todo, WorkHistory,
@@ -127,6 +128,7 @@ class WorkConsistencyTests(TestCase):
             query.assert_called_once()
             client.read.assert_called_once()
 
+    @with_local_jira
     def test_legacy_task_keeps_daily_jira_access_but_not_live_host_override(self):
         first = self.task(status="done", completed_at=self.now)
         second = Todo.objects.create(milestone=self.stage, title="成员完成", assignee=self.other,
@@ -286,6 +288,7 @@ class WorkConsistencyTests(TestCase):
         self.assertEqual(self.health()[self.p.pk]["days_since_update"], 0)
         self.assertEqual([r["title"] for r in self.board()["pending"]], ["整改"])
 
+    @with_local_jira
     def test_ordinary_and_remediation_jira_errors_clear_after_worker_retry(self):
         ordinary = self.task(pk=3001, end_date=self.today)
         queue_job(ordinary, "create")

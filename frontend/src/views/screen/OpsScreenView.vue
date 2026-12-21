@@ -62,7 +62,8 @@ import {
 } from '@/utils/format'
 import {
   canRetryJiraTodo,
-  formatJiraActionLabel
+  formatJiraActionLabel,
+  normalizeEventSystemText
 } from '@/utils/jiraActions'
 
 const store = useAppStore()
@@ -2917,6 +2918,28 @@ async function handleUnavailableMeeting(error: unknown, mid: number | null) {
   meetingLoadError.value = formatScreenErrorReason(error, '登录状态已变更或权限不足，请重新加载')
 }
 
+const presentationBlocked = computed(() =>
+  reportModalOpen.value || blockModalOpen.value || createTodoOpen.value || createMsOpen.value ||
+  jiraModalOpen.value || eventTimeModalOpen.value || editingTitleTodo.value !== null ||
+  deleteTargetTodo.value !== null
+)
+let pendingPresentation: number | null = null
+
+// A refresh with the same presenter selection must preserve a viewer's local navigation.
+watch([() => selectedMeeting.value?.id, () => selectedMeeting.value?.current_project_id, presentationBlocked],
+  ([id, next, blocked], [previousId, previous]) => {
+    if (id !== previousId || !next || scopeType.value !== 'meeting' ||
+        selectedMeeting.value?.status === 'ended') {
+      pendingPresentation = null
+      return
+    }
+    if (next !== previous) pendingPresentation = next
+    if (!blocked && pendingPresentation === next && selectedMeeting.value?.projects?.some(p => p.id === next)) {
+      currentProjectId.value = next
+      pendingPresentation = null
+    }
+  })
+
 const pendingMeetingRead = ref(0)
 useLiveMeetingRefresh(
   () => !pendingMeetingRead.value && scopeType.value === 'meeting' &&
@@ -3048,6 +3071,11 @@ async function reloadAfterMutation(kind: 'todo' | 'milestone' | 'project' | 'eve
       todoRefreshQueued = true
       return todoRefreshInFlight
     }
+    const seq = scopeReqSeq
+    const scope = scopeType.value
+    const range = rangeKey.value
+    const current = () => !unmounted && seq === scopeReqSeq && scopeType.value === scope &&
+      rangeKey.value === range && (store.state.user?.id || '') === reqUserId
     const run = (async () => {
       try {
         const [todoList, workList, analyticsRes] = await Promise.all([
@@ -3055,7 +3083,7 @@ async function reloadAfterMutation(kind: 'todo' | 'milestone' | 'project' | 'eve
           api.listWorkItems({ scope: 'all' }),
           api.getAnalyticsOverview(eventDateQuery())
         ])
-        if (unmounted || (store.state.user?.id || '') !== reqUserId) return
+        if (!current()) return
         if (
           !Array.isArray(workList) ||
           !analyticsRes ||
@@ -3071,7 +3099,7 @@ async function reloadAfterMutation(kind: 'todo' | 'milestone' | 'project' | 'eve
         generalLoadError.value = ''
         generalStaleError.value = ''
       } catch (err) {
-        handleGeneralRefreshFailure(err, reqUserId)
+        if (current()) handleGeneralRefreshFailure(err, reqUserId)
       }
     })()
     todoRefreshInFlight = run
@@ -3332,9 +3360,7 @@ onMounted(async () => {
           }
         }
         // A presentation change must not move an open editor onto another project.
-        if (reportModalOpen.value || blockModalOpen.value || createTodoOpen.value ||
-            createMsOpen.value || jiraModalOpen.value || eventTimeModalOpen.value ||
-            editingTitleTodo.value !== null) return
+        if (presentationBlocked.value) return
         if (ev.projectId !== currentProjectId.value) {
           currentProjectId.value = ev.projectId
         }
@@ -5033,12 +5059,9 @@ onBeforeUnmount(() => {
                                 {{ ev.title }}
                               </a>
                               <span v-else class="ev-title-text">{{ ev.title }}</span>
-                              <span v-if="ev.system" class="badge event-system" :title="ev.system">
-                                {{ ev.system }}
+                              <span v-if="normalizeEventSystemText(ev.system)" class="badge event-system" :title="normalizeEventSystemText(ev.system)">
+                                {{ normalizeEventSystemText(ev.system) }}
                               </span>
-                            </div>
-                            <div v-if="ev.system_ids?.length" class="ev-sub-meta t-xs t-3">
-                              采集系统 ID：{{ ev.system_ids.join(' / ') }}
                             </div>
                             <div
                               v-if="ev.affected_service || ev.event_reason_type"
@@ -5869,11 +5892,8 @@ onBeforeUnmount(() => {
             <span v-if="eventTimeTarget.jira_key" class="tag tag-success t-num">
               {{ eventTimeTarget.jira_key }}
             </span>
-            <span v-if="eventTimeTarget.system" class="badge event-system" :title="eventTimeTarget.system">
-              {{ eventTimeTarget.system }}
-            </span>
-            <span v-if="eventTimeTarget.system_ids?.length" class="t-xs t-3">
-              采集系统 ID：{{ eventTimeTarget.system_ids.join(' / ') }}
+            <span v-if="normalizeEventSystemText(eventTimeTarget.system)" class="badge event-system" :title="normalizeEventSystemText(eventTimeTarget.system)">
+              {{ normalizeEventSystemText(eventTimeTarget.system) }}
             </span>
           </div>
           <div class="t-body t-1" style="font-weight: 500; word-break: break-word">

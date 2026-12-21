@@ -11,6 +11,7 @@ from .incident_collector import store_incident
 from .jira import refresh_gateway_statuses
 from .jira_client import JiraError
 from .jira_create_api import SUPPORT_CATEGORIES
+from .test_jira_fixture import with_local_jira
 from .models import Audit, Incident, Meeting, Person, Project, ProjectEvent, ProjectGroup, RemediationJira, RemediationTask
 from .remediation import meeting_events
 from .remediation_jira import next_remediation_job
@@ -87,6 +88,7 @@ class RemediationJiraTests(TestCase):
             job.detail = ""
             job.save(update_fields=["detail"])
 
+    @with_local_jira
     @patch("ops.remediation_jira.gateway_enabled", return_value=False)
     def test_sdk_custom_description_accepts_no_gateway_options(self, gateway):
         for opts in ({"project_key": "PAY"}, {"description": "x" * 10001}, {"description": None}):
@@ -261,6 +263,7 @@ class RemediationJiraTests(TestCase):
         self.assertEqual(resp.status_code, 409)
         self.assertIn("Jira",resp.json()["error"])
 
+    @with_local_jira
     @patch("ops.remediation_jira.gateway_enabled", return_value=False)
     def test_private_event_sdk_and_deletion_guard(self, gateway):
         project = self.projects[0]
@@ -378,6 +381,7 @@ class ConcurrentRemediationJiraTests(TransactionTestCase):
         second.refresh_from_db()
         self.assertEqual(second.group_id, group.pk)
 
+    @with_local_jira
     def test_two_project_links_submit_the_same_task(self):
         owner = Person.objects.create(username="owner", role="sre")
         group, _ = ProjectGroup.objects.get_or_create(name="事件维护", defaults={"kind":"events"})
@@ -406,6 +410,7 @@ class ConcurrentRemediationJiraTests(TransactionTestCase):
             self.assertEqual(list(pool.map(submit, paths)), [(202, "queued"), (202, "queued")])
         self.assertEqual(RemediationJira.objects.filter(task_id=task_id).count(), 1)
 
+    @with_local_jira
     def test_delete_sees_a_submission_committed_after_its_read_snapshot(self):
         owner = Person.objects.create(username="owner", role="sre")
         group, _ = ProjectGroup.objects.get_or_create(name="事件维护", defaults={"kind": "events"})

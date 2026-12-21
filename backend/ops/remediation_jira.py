@@ -17,7 +17,7 @@ from .jira import (
     refresh_gateway_issue,
 )
 from .jira_client import Client, JiraError
-from .jira_create_api import create_issue, create_url_configured, gateway_enabled
+from .jira_create_api import create_issue, create_url_configured, direct_configured, gateway_enabled
 from .models import Project, RemediationJira
 from .remediation import assignee, can_manage, changed, source_and_case
 from .runtime_log import event, request_id
@@ -74,6 +74,7 @@ def _submit(request, data, project_id, pk, task_id, retrying, options, origin_id
                     project_assignee(job.payload.get("jira_assignee"), origin, request.user)
                 else:
                     assignee(request.user, job.payload.get("assignee"), None)
+            require(job.jira_gateway or direct_configured(), "Jira 直连尚未配置，请联系管理员配置后重试")
             job.verify_only = job.verify_only or job.state == "uncertain"
             job.state, job.detail = "queued", ""
             job.save()
@@ -101,6 +102,7 @@ def _submit(request, data, project_id, pk, task_id, retrying, options, origin_id
                       after={"due_date": end.isoformat(), "project_id": project_id})
         else:
             require(set(options) <= {"description"}, "建单接口配置已变化，请刷新")
+            require(direct_configured(), "Jira 直连尚未配置，请联系管理员配置后重试")
             description = optional_description(options)
             if description is not None:
                 payload["description"] = description

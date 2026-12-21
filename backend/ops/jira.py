@@ -20,6 +20,7 @@ from .jira_create_api import (
     SUPPORT_CATEGORIES,
     create_issue,
     create_url_configured,
+    direct_configured,
     gateway_enabled,
     issue_status,
 )
@@ -35,7 +36,7 @@ def create_options(request, data):
     return {
         "categories": SUPPORT_CATEGORIES,
         "default_project_key": DEFAULT_PROJECT_KEY,
-        "create_url_configured": create_url_configured(),
+        "create_url_configured": create_url_configured() if gateway_enabled() else direct_configured(),
     }
 
 
@@ -139,7 +140,7 @@ def operate(request, data, retrying):
         "建单选项与所选待办不符",
     )
     gateway = gateway_enabled()
-    can_create = gateway and create_url_configured()
+    can_create = create_url_configured() if gateway else direct_configured()
     results = []
     jobs = {}
     project_ids = dict(Todo.objects.filter(pk__in=ids, deleted=False).values_list("pk", "milestone__project_id"))
@@ -195,6 +196,9 @@ def operate(request, data, retrying):
                     except Problem as exc:
                         results.append({"todo_id": i, "state": "failed", "error": str(exc)})
                         continue
+                if not t.jira_gateway and not (direct_configured() if gateway else can_create):
+                    results.append({"todo_id": i, "state": "failed", "error": "Jira 直连尚未配置，请联系管理员配置后重试"})
+                    continue
                 job.verify_only = job.verify_only or (job.state == "uncertain")
                 job.state = "queued"
                 if request_id.get():
@@ -220,6 +224,7 @@ def operate(request, data, retrying):
                     else:
                         row_options = options.get(str(i), {})
                         require(set(row_options) <= {"description"}, "建单接口配置已变化，请刷新")
+                        require(can_create, "Jira 直连尚未配置，请联系管理员配置后重试")
                         project_assignee(t.assignee.username, project, request.user)
                         desc = optional_description(row_options)
                         if desc is not None:
@@ -496,7 +501,8 @@ def apply_gateway_result(targets, report, fields, failure):
             changes[error_field] = ""
         else:
             original[error_field] = previous_error
-        updated = rows.filter(jira_gateway=True, jira_key=t.jira_key, **original).update(**changes)
+        updated = rows.filter(jira_gateway=t.jira_gateway if remediation else True,
+                              jira_key=t.jira_key, **original).update(**changes)
         if updated and not failure:
             report.changed += 1
 
@@ -519,8 +525,9 @@ def linked_todos(*, gateway=None):
 def gateway_links():
     linked = linked_todos(gateway=True).only("jira_key", "sync_state", "sync_error", *GATEWAY_FIELDS)
     remediations = RemediationJira.objects.filter(
-        task__in=visible_tasks(), state="synced", jira_gateway=True, jira_key__isnull=False
-    ).only("jira_key", "detail", *GATEWAY_FIELDS)
+        Q(jira_gateway=True) | Q(payload__manual_gateway=True),
+        task__in=visible_tasks(), state="synced", jira_key__isnull=False
+    ).only("jira_key", "detail", "jira_gateway", *GATEWAY_FIELDS)
     return linked, remediations
 
 
@@ -569,6 +576,8 @@ def refresh_statuses(client=None):
     report = RefreshSummary("local")
     linked = linked_todos(gateway=False)
     remediations = RemediationJira.objects.filter(
+        # A manually entered key has no SDK-generated association label.
+        Q(payload__manual_bind__isnull=True) | Q(payload__manual_bind=False),
         task__in=visible_tasks(), state="synced", jira_gateway=False, jira_key__isnull=False
     )
     for t in chain(linked.iterator(), remediations.iterator()):

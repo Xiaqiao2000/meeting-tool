@@ -274,6 +274,7 @@ const reportBaseProjectName = ref('')
 const meetingBaseVersion = ref(props.meeting.version)
 const reportDirty = ref(false)
 const savingReport = ref(false)
+let reportSaveSeq = 0
 const lastSubmittedFlag = ref(false)
 const conflictServerReport = ref<MeetingReport | null>(null)
 const conflictMeetingVersion = ref(0)
@@ -367,6 +368,9 @@ function clearDraftState() {
 }
 
 function closeAllWriteModals() {
+  ++reportSaveSeq
+  savingReport.value = false
+  loadingConflict.value = false
   ++summaryImportReqSeq
   summaryImportOpen.value = false
   summaryImportLoading.value = false
@@ -526,6 +530,7 @@ function onApplyConclusionSummary(doc: WritingGenerateResponse, done: () => void
   const existing = (reportForm.conclusion || '').trim()
   if (existing && !window.confirm('是否将提炼结果追加到当前会议结论？')) return
   reportForm.conclusion = existing ? `${existing}\n${text}` : text
+  reportDirty.value = true
   done()
   store.toast('已填入会议结论，核对后请保存', 'success')
 }
@@ -592,6 +597,11 @@ async function saveReport(submitted: boolean) {
     store.toast(`后续计划不能超过 ${REPORT_TEXT_MAX_LEN} 字`, 'error')
     return
   }
+  const seq = ++reportSaveSeq
+  const mid = props.meeting.id
+  const current = () => !isUnmounted && seq === reportSaveSeq &&
+    props.meeting.id === mid && currentProject.value?.id === proj.id
+  const sent = { ...reportForm }
   lastSubmittedFlag.value = submitted
   savingReport.value = true
   try {
@@ -605,6 +615,7 @@ async function saveReport(submitted: boolean) {
       version: meetingBaseVersion.value,
       report_version: reportBaseVersion.value
     })
+    if (!current()) return
     const updatedProj = (updated.projects || []).find((p) => p.id === proj.id)
     reportBaseSnapshot.progress = updatedProj?.report?.progress ?? reportForm.progress
     reportBaseSnapshot.risk = updatedProj?.report?.risk ?? reportForm.risk
@@ -616,7 +627,8 @@ async function saveReport(submitted: boolean) {
     reportBaseMeetingId.value = updated.id
     reportBaseProjectId.value = proj.id
     meetingBaseVersion.value = updated.version
-    reportDirty.value = false
+    reportDirty.value = sent.progress !== reportForm.progress || sent.risk !== reportForm.risk ||
+      sent.plans !== reportForm.plans || sent.conclusion !== reportForm.conclusion
     conflictServerReport.value = null
     conflictMessage.value = ''
     emit('meeting-updated', updated)
@@ -626,6 +638,7 @@ async function saveReport(submitted: boolean) {
     })
     store.toast(submitted ? '本期汇报已提交（状态：已就绪）' : '汇报草稿已保存', 'success')
   } catch (err) {
+    if (!current()) return
     if (err instanceof ApiError && err.status === 409) {
       if (err.message && err.message.includes('解除执行任务关联')) {
         reportDirty.value = true
@@ -639,6 +652,7 @@ async function saveReport(submitted: boolean) {
       loadingConflict.value = true
       try {
         const latest = await api.getMeeting(props.meeting.id)
+        if (!current()) return
         const latestProj = (latest.projects || []).find((p) => p.id === proj.id)
         if (latest.status === 'ended') {
           savePreservedDraft(
@@ -673,17 +687,18 @@ async function saveReport(submitted: boolean) {
         }
         emit('meeting-updated', latest)
       } catch (loadError) {
+        if (!current()) return
         conflictServerReport.value = null
         store.notifyError(loadError, '读取最新汇报失败，草稿已保留，请稍后重试保存')
       } finally {
-        loadingConflict.value = false
+        if (seq === reportSaveSeq) loadingConflict.value = false
       }
       store.toast('汇报版本已更新，草稿已保留，请先核对最新版', 'error', 4200)
       return
     }
     store.notifyError(err, '保存汇报失败')
   } finally {
-    savingReport.value = false
+    if (seq === reportSaveSeq) savingReport.value = false
   }
 }
 

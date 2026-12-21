@@ -10,6 +10,7 @@ from django.test import Client, TransactionTestCase
 from django.utils import timezone
 
 from .incident_collector import store_incident
+from .test_jira_fixture import with_local_jira
 from .models import Milestone, Person, Project, ProjectGroup, RemediationJira, RemediationTask, Todo
 
 
@@ -70,6 +71,7 @@ class MultiUserConcurrencyTests(TransactionTestCase):
         self.assertEqual(codes.count(409), 7, f"expected 7 clean 409 conflicts, got {codes}")
         self.assertNotIn(500, codes)
 
+    @with_local_jira
     def test_concurrent_single_plan_item_confirm_creates_exactly_one_task(self):
         today = timezone.localdate().isoformat()
         due = (timezone.localdate() + timedelta(days=5)).isoformat()

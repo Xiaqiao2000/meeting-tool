@@ -29,10 +29,13 @@ class Client:
         try:
             self.config = json.loads(Path(os.environ["OPS_JIRA_CONFIG"]).read_text())
             c = self.config
+            if not all(isinstance(c[k], str) and c[k].strip() for k in ("baseUrl", "username", "password")):
+                raise ValueError()
             parsed = urlsplit(c["baseUrl"])
             if (
                 parsed.scheme != "http"
                 or parsed.hostname not in ("localhost", LOOPBACK_V4, LOOPBACK_V6)
+                or parsed.port == 0
                 or parsed.username
                 or parsed.password
                 or parsed.query
@@ -51,7 +54,7 @@ class Client:
             self.timeout = float(c.get("timeoutSeconds", 10))
             if not 0 < self.timeout <= 30:
                 raise ValueError()
-        except (KeyError, TypeError, ValueError, OSError):
+        except (KeyError, TypeError, ValueError, OSError, OverflowError):
             raise JiraError("请配置本机测试 Jira 连接", reason="configuration") from None
         self.opener = build_opener(ProxyHandler({}), NoRedirect())
 

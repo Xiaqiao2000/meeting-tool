@@ -19,6 +19,7 @@ function compile(file) {
 }
 const screen = compile('screen/OpsScreenView')
 const reporter = compile('meetings/MeetingReporterTab')
+const leader = compile('meetings/MeetingLeaderTab')
 
 function snapshot(status = 'open', version = 1) {
   const row = { id: 1, project_id: 4, title: '标题' + version, status, version, assignee: 'demo' }
@@ -29,6 +30,7 @@ function snapshot(status = 'open', version = 1) {
 async function setup(t, code) {
   const props = vue.reactive({ meeting: snapshot(), currentProjectId: 4 })
   const writes = []
+  let liveUpdate
   const store = {
     state: { user: { id: 'demo' }, groups: [], people: [] },
     canEditTodoInProject: () => true, canEditMeetingReport: () => true, canCreateTodoJira: () => true,
@@ -43,7 +45,8 @@ async function setup(t, code) {
     vue: { ...vue, onMounted() {}, onBeforeUnmount() {} },
     'vue-router': { useRoute: () => ({ query: {} }), useRouter: () => ({}), onBeforeRouteLeave() {}, onBeforeRouteUpdate() {} },
     '@/utils/format': format, '@/utils/jiraActions': jira, '@/composables/useClientPagination': pagination,
-    '@/composables/useLiveMeetingRefresh': { useLiveMeetingRefresh() {} },
+    '@/router/navigation': { restoredPageSize: (_, options) => options[0], parsePositiveIntQuery: () => null },
+    '@/composables/useLiveMeetingRefresh': { useLiveMeetingRefresh: (_, update) => { liveUpdate = update } },
     '@/stores/app': { useAppStore: () => store }, '@/api/client': { api },
     '@/stores/jiraCompletion': { confirmLinkedCompletion: async () => true }
   }
@@ -63,7 +66,7 @@ async function setup(t, code) {
     vm.showCompletedInReport.value = true
     await refresh(props.meeting)
   }
-  return { vm, refresh, writes, row: () => props.meeting.projects[0].todos[0] }
+  return { vm, props, api, liveUpdate, refresh, writes, row: () => props.meeting.projects[0].todos[0] }
 }
 
 for (const [name, code] of [['汇报', reporter], ['大屏', screen]]) {
@@ -96,4 +99,57 @@ test('大屏标题编辑遇到远端修改，失焦不覆盖，核对后可显�
   await vm.commitEditTitle(row(), true)
   assert.deepEqual(writes, [{ id: 1, version: 2, title: '保留我的输入', meeting_id: 8 }])
   assert.equal(vm.editingTitleTodo.value, null)
+})
+
+for (const [name, code] of [['项目汇报', reporter], ['整体概览', leader]]) {
+  test(name + '通过 AI 填入的会议结论与手工编辑一样，不能被轮询覆盖', async t => {
+    const { vm, refresh } = await setup(t, code)
+    vm.onApplyConclusionSummary({ brief: '演练确认事项' }, () => {})
+    const draft = () => code === reporter ? vm.reportForm : vm.activeReportDraft.value
+    assert.equal(draft().conclusion, '演练确认事项')
+    await refresh({ ...snapshot(), version: 4 })
+    assert.equal(draft().conclusion, '演练确认事项')
+    assert.equal(code === reporter ? vm.isConclusionDraftDirty.value : vm.dirtyMap[4], true)
+  })
+}
+
+test('前一个项目提交的响应不能清空当前项目的汇报草稿', async t => {
+  const { vm, api, props } = await setup(t, reporter)
+  const original = snapshot()
+  props.meeting.projects.push({ ...original.projects[0], id: 5, name: '第二个项目' })
+  let resolve
+  api.submitReport = () => new Promise(ok => { resolve = ok })
+  const saving = vm.saveReport(true)
+  props.currentProjectId = 5
+  await vue.nextTick()
+  vm.reportForm.progress = '第二个项目草稿'
+  vm.reportDirty.value = true
+  resolve(original)
+  await saving
+  assert.equal(vm.reportBaseProjectId.value, 5)
+  assert.equal(vm.reportForm.progress, '第二个项目草稿')
+  assert.equal(vm.reportDirty.value, true)
+})
+
+test('大屏只跟随主持人切换过的项目，正在编辑时推迟切换', async t => {
+  const { vm, props, liveUpdate } = await setup(t, screen)
+  props.meeting.current_project_id = 4
+  const next = { ...snapshot(), version: 4, current_project_id: 5 }
+  next.projects.push({ ...next.projects[0], id: 5, name: '第二个项目' })
+  liveUpdate(next)
+  await vue.nextTick()
+  assert.equal(vm.currentProjectId.value, 5)
+  vm.currentProjectId.value = 4
+  await vue.nextTick()
+  liveUpdate({ ...next, version: 5 })
+  assert.equal(vm.currentProjectId.value, 4)
+  vm.currentProjectId.value = 5
+  await vue.nextTick()
+  vm.reportModalOpen.value = true
+  liveUpdate({ ...next, version: 6, current_project_id: 4 })
+  await vue.nextTick()
+  assert.equal(vm.currentProjectId.value, 5)
+  vm.reportModalOpen.value = false
+  await vue.nextTick()
+  assert.equal(vm.currentProjectId.value, 4)
 })

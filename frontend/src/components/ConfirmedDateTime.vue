@@ -15,7 +15,10 @@ const props = withDefaults(defineProps<{
   form?: string
 }>(), { type: 'date' })
 
-const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
+const emit = defineEmits<{
+  'update:modelValue': [value: string]
+  'open-change': [open: boolean]
+}>()
 const button = ref<HTMLButtonElement | null>(null)
 const dialog = ref<HTMLDialogElement | null>(null)
 const editor = ref<HTMLInputElement | null>(null)
@@ -134,6 +137,7 @@ function show() {
   panelLabel.value = button.value?.getAttribute('aria-label') || ('选择' + kind.value)
   open.value = true
   pressedOutside = false
+  emit('open-change', true)
   dialog.value.showModal()
   window.addEventListener('resize', position)
   window.addEventListener('scroll', position, true)
@@ -149,6 +153,7 @@ function close() {
   if (!open.value) return
   open.value = false
   if (dialog.value?.open) dialog.value.close()
+  emit('open-change', false)
   removeListeners()
 }
 
@@ -190,7 +195,7 @@ function outside(e: MouseEvent) {
 }
 
 watch(() => props.disabled, disabled => { if (disabled) close() })
-onBeforeUnmount(removeListeners)
+onBeforeUnmount(close)
 </script>
 
 <template>

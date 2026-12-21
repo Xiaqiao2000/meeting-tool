@@ -741,7 +741,10 @@ onMounted(async () => {
     }
     const ended = meeting.value?.status === 'ended'
     if (ended) {
-      if (ev.kind === 'meeting' && (!ev.meetingId || isSameMeeting)) {
+      // Report snapshots remain frozen. Conclusion task statuses are joined live.
+      if ((ev.kind === 'meeting' && (!ev.meetingId || isSameMeeting)) ||
+          ((ev.kind === 'event' || ev.kind === 'todo') &&
+           (!ev.projectId || meeting.value?.projects?.some(p => p.id === ev.projectId)))) {
         loadMeeting(true)
       }
       return

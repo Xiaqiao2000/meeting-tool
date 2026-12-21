@@ -625,8 +625,19 @@ const groupedProjectSections = computed<ProjectGroupSection[]>(() => {
   return sections
 })
 
+function projectDestination(projectId: number, returnPath: string) {
+  const detailLoc = buildProjectDetailLocation(projectId, { from: returnPath })
+  const project = projects.value.find((row) => row.id === projectId)
+  if (project && isTaskDateActive.value) {
+    const events = isEventsProject(project)
+    detailLoc.query.tab = events ? 'events' : 'milestones'
+    Object.assign(detailLoc.query, serializeDateFilterToQuery(taskDateFilter.value, events ? 'rem_' : ''))
+  }
+  return detailLoc
+}
+
 function detailHref(projectId: number): string {
-  return router.resolve(buildProjectDetailLocation(projectId)).href
+  return router.resolve(projectDestination(projectId, router.resolve(currentListLocation()).fullPath)).href
 }
 
 function healthCardClass(p: ProjectListItem): string {
@@ -937,18 +948,18 @@ function onWindowResize() {
   }
 }
 
+function openProjectLink(event: MouseEvent, projectId: number) {
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return
+  event.preventDefault()
+  void goDetail(projectId)
+}
+
 async function goDetail(projectId: number) {
   closeFollowersPopover(false)
   closeHealthPopover(false)
   const returnPath = router.resolve(currentListLocation()).fullPath
   if (route.fullPath !== returnPath) await router.replace(returnPath)
-  const detailLoc = buildProjectDetailLocation(projectId, { from: returnPath })
-  const project = projects.value.find((row) => row.id === projectId)
-  if (project && isTaskDateActive.value) {
-    const events = isEventsProject(project)
-    detailLoc.query.tab = events ? 'events' : 'milestones'
-    Object.assign(detailLoc.query, serializeDateFilterToQuery(taskDateFilter.value, events ? 'rem_' : ''))
-  }
+  const detailLoc = projectDestination(projectId, returnPath)
   router.push({ ...detailLoc, state: { projectListReturn: returnPath } })
 }
 
@@ -1428,7 +1439,7 @@ onBeforeUnmount(() => {
                   <a
                     class="proj-card-link"
                     :href="detailHref(p.id)"
-                    @click.prevent="goDetail(p.id)"
+                    @click="openProjectLink($event, p.id)"
                   >
                     {{ p.name }}
                   </a>

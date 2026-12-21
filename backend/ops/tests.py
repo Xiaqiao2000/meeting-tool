@@ -13,6 +13,7 @@ from docx import Document
 
 from .jira import next_job
 from .jira_client import JiraError
+from .test_jira_fixture import with_local_jira
 from .models import Audit, JiraJob, Milestone, Person, Project, Todo
 
 
@@ -282,6 +283,7 @@ class WorkflowTests(TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertNotEqual(token, c.cookies["csrftoken"].value)
 
+    @with_local_jira
     def test_jira_unknown_result_not_duplicated(self):
         body = {"todo_ids": [self.t["id"]]}
         self.write("post", "jira/submit", body)
@@ -308,6 +310,7 @@ class WorkflowTests(TestCase):
         self.assertEqual(self.get(f"todos/{self.t['id']}")["jira_key"], "OPS-23")
         self.assertEqual(jira.create.call_count, 1)
 
+    @with_local_jira
     def test_jira_delete_fail_retains_task(self):
         t = Todo.objects.get(pk=self.t["id"])
         t.jira_key = "OPS-2"

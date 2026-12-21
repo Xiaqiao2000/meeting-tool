@@ -7,6 +7,7 @@ from django.db import close_old_connections, connections, transaction
 from django.test import Client, TestCase, TransactionTestCase
 from django.utils import timezone
 
+from .test_jira_fixture import with_local_jira
 from .models import Audit, JiraJob, Meeting, MeetingDeletion, Milestone, Person, Project, Report, Todo
 from .projects import queue_job
 
@@ -123,6 +124,7 @@ class MeetingHostPermissionsTests(TestCase):
         self.assertEqual([t["id"] for t in self.meeting["projects"][0]["todos"]], [self.task.pk])
         self.assertEqual(self.meeting["stats"]["done"], 1)
 
+    @with_local_jira
     def test_checked_jira_batch_skips_concurrent_completion_but_explicit_single_still_works(self):
         self.action("lock")
         self.action("start")
@@ -165,6 +167,7 @@ class MeetingHostPermissionsTests(TestCase):
         self.client.logout()
         self.assertEqual(self.client.get(url, HTTP_IF_NONE_MATCH="*").status_code, 401)
 
+    @with_local_jira
     def test_member_meeting_host_edits_only_live_agenda_then_rights_expire(self):
         self.assertEqual(self.meeting["host"], self.host.username)
         ctx = {"meeting_id": self.meeting["id"]}
@@ -227,6 +230,7 @@ class MeetingHostPermissionsTests(TestCase):
         self.assertEqual(Report.objects.get(project=self.project).progress, "阶段验收")
         self.assertFalse(self.client.get(f"/api/{self.path}/minutes").json()["can_revise"])
 
+    @with_local_jira
     def test_jira_requires_current_host_and_live_undeleted_meeting(self):
         self.action("agenda", {"items": [{"project_id": self.project.pk, "minutes": 10}]})
         payload = {"todo_ids": [self.task.pk], "meeting_id": self.meeting["id"]}
@@ -409,6 +413,7 @@ class MeetingHostPermissionsTests(TestCase):
 
 
 class HostJiraBatchTests(TransactionTestCase):
+    @with_local_jira
     def test_meeting_ends_between_two_rows(self):
         host = Person.objects.create_user("batch-host")
         owner = Person.objects.create_user("batch-owner")

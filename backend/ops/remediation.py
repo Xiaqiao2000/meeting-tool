@@ -6,7 +6,7 @@ from django.utils import timezone
 
 from .events import event_json
 from .http import audit, boolean, choice, date_field, endpoint, local_date_bounds, permit, person, require, stamp, text_field, version
-from .jira_create_api import READBACK_FAILED, create_url_configured, gateway_enabled
+from .jira_create_api import READBACK_FAILED, create_url_configured, direct_configured, gateway_enabled
 from .models import EventRemediation, Incident, Person, Project, ProjectEvent, RemediationDay, RemediationJira, RemediationTask
 from .projects import project_manager
 
@@ -189,7 +189,7 @@ def detail_json(user, event, case):
         **state(event, case),
         "event": event_json(event),
         "jira_gateway": gateway,
-        "jira_create_configured": create_url_configured() if gateway else True,
+        "jira_create_configured": create_url_configured() if gateway else direct_configured(),
         "projects": projects,
         "can_manage": manage,
         "can_group_review": can_group_review_user(user, event, case),
@@ -222,25 +222,19 @@ def detail(request, data, project_id, pk):
                 require(recovered, "采集事件的业务已恢复，无需修改")
             elif recovered != bool(case.recovered_at):
                 case.recovered_at = timezone.now() if recovered else None
-        for key in ("short_plan", "long_plan"):
-            setattr(case, key, text_field(data, key, getattr(case, key), 4000))
-        if isinstance(case.report_data, dict) and case.report_data:
-            from .incident_report import parse_plan_text_to_items
+        incoming = {key: text_field(data, key, before[key], 4000) for key in ("short_plan", "long_plan")}
+        edits = {key: value for key, value in incoming.items() if value != before[key]}
+        if edits and case.report_data:
+            from .incident_report import invalidate_review, normalized_report, revise_plan_text
 
-            updated_report = dict(case.report_data)
-            if "short_plan" in data:
-                updated_report["short_plan"] = case.short_plan
-                updated_report["short_plan_items"] = parse_plan_text_to_items(
-                    case.short_plan,
-                    default_priority="high",
-                )
-            if "long_plan" in data:
-                updated_report["long_plan"] = case.long_plan
-                updated_report["long_plan_items"] = parse_plan_text_to_items(
-                    case.long_plan,
-                    default_priority="medium",
-                )
-            case.report_data = updated_report
+            # Resolve deleted tasks and asynchronously assigned Jira keys before
+            # matching by text, using the same plan the report editor sees.
+            case.report_data = normalized_report(event, case)
+            for key, value in edits.items():
+                revise_plan_text(case.report_data, key, value)
+            invalidate_review(case)
+        for key, value in edits.items():
+            setattr(case, key, value)
         after = state(event, case)
         if any(after[k] != before[k] for k in ("owner", "recovered_at", "short_plan", "long_plan")):
             case.version = before["version"] + 1
@@ -298,6 +292,16 @@ def write_task(request, data, project_id, pk, task_id=None):
             job.delete()
         audit(request.user, "delete", task, before={**before, "remediation_id": case.pk, "project_id": project_id})
         task.delete()
+        unbound = False
+        for field in ("short_plan_items", "long_plan_items"):
+            for row in (case.report_data or {}).get(field, []):
+                if row.get("task_id") == task_id:
+                    for key in ("task_id", "sync_state", "jira_status"):
+                        row.pop(key, None)
+                    unbound = True
+        if unbound:
+            case.version += 1
+            case.save(update_fields=["report_data", "version"])
         changed(case)
         return None, 204
     require(data.keys() <= {"version", "plan", "title", "assignee", "priority", "due_date", "block_reason", "done"},
