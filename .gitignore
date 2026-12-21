@@ -8,3 +8,10 @@ dist/
 logs/
 .venv/
 .DS_Store
+
+# Local release inputs and generated archives
+/发布包/
+ops-meetings-r*.tar.gz
+ops-meetings-r*/
+*_r22_升级.sql
+*_r22_回滚.sql

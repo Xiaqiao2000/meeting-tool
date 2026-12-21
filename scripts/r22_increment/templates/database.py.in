@@ -1,0 +1,156 @@
+"""The r22 overlay uses the deployment schema lock and the existing MySQL account."""
+from contextlib import contextmanager
+import hashlib
+import json
+from pathlib import Path
+
+import mysql.connector
+
+
+class UpgradeError(ValueError):
+    pass
+
+
+def require(ok, message):
+    if not ok:
+        raise UpgradeError(message)
+
+
+class Schema:
+    def __init__(self, connection, cursor, identity):
+        self.connection = connection
+        self.cur = cursor
+        self.identity = identity
+        pkg = Path(__file__).resolve().parent
+        self.expected = json.loads((pkg / "schema.json").read_bytes())
+        self.query = (pkg / "shape.sql").read_text()
+        self.migrations = [("ops", name) for name in self.expected["migrations"]]
+        self.target = sorted(map(tuple, self.expected["history"]))
+        self.base = [entry for entry in self.target if entry not in self.migrations]
+
+    def inspect(self):
+        c = self.cur
+        c.execute(self.query)
+        found = {name: h for name, h in c.fetchall() if name.lower().startswith("omt_")}
+        expected = dict(self.expected["tables"])
+        missing = []
+        for table, previous in self.expected["previous"].items():
+            if found.get(table) == previous:
+                expected[table] = previous
+                missing.append(table)
+        bad = {t for t in expected.keys() | found.keys() if found.get(t) != expected.get(t)}
+        require(not bad, "库表结构或可见性异常，请核对 " + "、".join(sorted(bad)))
+        c.execute("SELECT app,name FROM omt_django_migrations")
+        history = sorted(c.fetchall())
+        applied = history == self.target
+        require(history == self.base or applied, "迁移记录不匹配，要求完整的 0023 或 0026 基线")
+        require(not (missing and applied), "已登记 0026 但缺少新字段")
+        return missing, applied
+
+    def check_state(self, data):
+        missing, applied = self.inspect()
+        if data is None:
+            require(not applied, "缺少 r22 收据，数据库已登记 0026，请检查恢复记录")
+            if "omt_eventremediation" not in missing:
+                self.check_retained_plans()
+        elif data["phase"] == "active":
+            require(applied, "r22 收据与 0026 迁移不一致")
+        return missing, applied
+
+    def check_retained_plans(self):
+        # r21 can change the plain-text plan during a compatible rollback. Its
+        # writer cannot invalidate an existing r22 decision or update JSON rows.
+        # A seed or an automatic draft may contain suggested text for an empty
+        # r21 plan. A reviewed plan always has a synchronized text counterpart.
+        checks = []
+        for key in ("short_plan", "long_plan"):
+            checks.append(f"""
+                (JSON_TYPE(JSON_EXTRACT(report_data, '$.{key}')) = 'STRING'
+                 AND (OCTET_LENGTH(`{key}`)>0 OR report_stage <> 'draft'
+                      OR report_published_at IS NOT NULL
+                      OR JSON_TYPE(JSON_EXTRACT(report_data, '$.sre_reviewed_at')) = 'STRING')
+                 AND BINARY `{key}` <> BINARY JSON_UNQUOTE(JSON_EXTRACT(report_data, '$.{key}')))""")
+        self.cur.execute("SELECT id FROM omt_eventremediation WHERE " + " OR ".join(checks) + " LIMIT 1")
+        conflict = self.cur.fetchone()
+        if conflict:
+            raise UpgradeError(f"整改记录 {conflict[0]} 的 r21 计划与保留的 r22 报告不一致，请按 DBA 执行步骤核对")
+
+    def preflight(self, rollback):
+        # Exercise grants without changing any rows, before stopping services.
+        c = self.cur
+        self.connection.start_transaction()
+        try:
+            if not rollback:
+                c.execute("INSERT INTO omt_django_migrations (app, name, applied) "
+                          "SELECT app, name, applied FROM omt_django_migrations WHERE 1=0")
+                c.execute("UPDATE omt_eventremediation SET version=version WHERE 1=0")
+                c.execute("UPDATE omt_incident SET reason=reason WHERE 1=0")
+            c.execute("DELETE FROM omt_django_migrations WHERE 1=0")
+        except mysql.connector.Error as exc:
+            raise UpgradeError(f"迁移登记或业务表写入预检失败（数据库错误 {exc.errno}），请核对账号授权") from exc
+        finally:
+            self.connection.rollback()
+
+    def extend(self):
+        missing, applied = self.inspect()
+        require(not applied, "已有 r22 迁移，请核对安装收据")
+        for table in self.expected["add"]:
+            if table not in missing:
+                continue
+            try:
+                self.cur.execute(self.expected["add"][table])
+            except mysql.connector.Error as exc:
+                raise UpgradeError(
+                    f"{table} 扩展未完成（数据库错误 {exc.errno}），请按 DBA执行步骤.md 核对升级 SQL"
+                ) from exc
+            print(f"已扩展 {table}", flush=True)
+        require(self.inspect() == ([], False), "六个新增字段校验失败")
+        self.check_retained_plans()
+
+    def activate(self, enable):
+        missing, applied = self.inspect()
+        require(not (enable and missing), "新增结构尚未齐备，禁止启用 r22")
+        if applied == enable:
+            return
+        c = self.cur
+        self.connection.start_transaction()
+        try:
+            if enable:
+                # 0024 initialized old rows with empty objects. 0025 also allows
+                # NULL so r21 can keep creating rows during a compatible rollback.
+                c.execute("UPDATE omt_eventremediation SET report_data=JSON_OBJECT(), "
+                          "quality_review=JSON_OBJECT(), sre_group_review=JSON_OBJECT() "
+                          "WHERE report_stage='draft' AND report_published_at IS NULL AND report_data IS NULL "
+                          "AND quality_review IS NULL AND sre_group_review IS NULL")
+                c.executemany("INSERT INTO omt_django_migrations (app, name, applied) "
+                              "VALUES (%s, %s, UTC_TIMESTAMP(6))", self.migrations)
+            else:
+                # Only remove this release's migration records. Neither reports
+                # nor incident data may be discarded when restoring r21.
+                for entry in reversed(self.migrations):
+                    c.execute("DELETE FROM omt_django_migrations WHERE app=%s AND name=%s", entry)
+                    require(c.rowcount == 1, "迁移撤销数量异常")
+            require(self.inspect() == (missing, enable), "迁移登记复核失败")
+            self.connection.commit()
+        except BaseException:
+            self.connection.rollback()
+            raise
+
+
+@contextmanager
+def database(cfg, previous, data):
+    require(cfg.get("OPS_DB_NAME") == "__OMT_DATABASE__" and cfg.get("OPS_DB_APPLICATION_RELATIONS") == "true",
+            "本包要求 __OMT_DATABASE__ 数据库且由应用维护关联")
+    identity = hashlib.sha256(json.dumps([cfg["OPS_DB_HOST"], cfg["OPS_DB_PORT"], cfg["OPS_DB_NAME"]]).encode()).hexdigest()
+    require(previous.get("database") == identity and (not data or data["database"] == identity),
+            "目标数据库与升级收据不符")
+    with mysql.connector.connect(host=cfg["OPS_DB_HOST"], port=int(cfg["OPS_DB_PORT"]), database=cfg["OPS_DB_NAME"],
+                                 user=cfg["OPS_DB_USER"], password=cfg["OPS_DB_PASSWORD"], autocommit=True,
+                                 use_pure=True, connection_timeout=8, charset="utf8mb4") as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT GET_LOCK(%s, 5), DATABASE(), @@character_set_database, LEFT(VERSION(),4)='8.0.'",
+                        ("omt.schema." + hashlib.sha256(b"__OMT_DATABASE__").hexdigest()[:48],))
+            require(cur.fetchone() == (1, "__OMT_DATABASE__", "utf8mb4", 1), "维护锁、库名、字符集或 MySQL 8.0 版本不符")
+            cur.execute("SET SESSION group_concat_max_len=1048576, lock_wait_timeout=15, "
+                        "innodb_lock_wait_timeout=15, sql_mode='STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'")
+            yield Schema(conn, cur, identity)

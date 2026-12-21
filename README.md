@@ -48,6 +48,10 @@ node --test tests/*.test.mjs
 npm run build
 ```
 
+## 增量升级包
+
+[r21 → r22 构建与验证](scripts/r22_increment/README.md) 说明如何使用仓库源码和单独保存的 r21 原包，生成带一键升级、回退脚本及两份数据库 SQL 的 r22 增量包。常规源码开发无需准备历史安装包。
+
 ## 部署提示
 
 - r22 修复沿用 `ops.0026_incident_system`。已应用 0026 的源码实例无需重复迁移。旧版请先备份数据库，再按[升级提示](docs/2026-12-20-update.md#升级提示)核对迁移并同步更新前后端。

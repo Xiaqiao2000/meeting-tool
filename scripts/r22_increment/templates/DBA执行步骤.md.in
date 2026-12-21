@@ -1,0 +1,53 @@
+# r22 数据库操作说明
+
+适用 r21 已部署库 `__OMT_DATABASE__`，MySQL 8.0、utf8mb4、44 张 `omt_` 表、应用维护关联。**先做可恢复的数据库备份**。独立连接核对实例及备份，暂停所有应用节点和外部写入。SQL 只处理表结构。应用脚本 `一键升级.sh` 通过 `database.py` 登记或撤销本版迁移。禁止手改迁移历史。
+
+| 迁移 | 表 | 结果 |
+| --- | --- | --- |
+| 0024、0025 | omt_eventremediation | report_stage 默认为 draft，report_data、quality_review、sre_group_review 为可空 JSON，report_published_at 为可空 datetime(6) |
+| 0026 | omt_incident | system 为 varchar(200)，非空，默认空字符串 |
+
+两张表各用一条 ALTER 直接达到最终结构，原有表和索引保持不变。DDL 可能有独立提交和元数据锁，请预留空间与时间。脚本会检查库名、版本、字符集、会话锁、44 张表的结构和迁移历史。遇错停下、断开该连接并核对原因。不要在共享连接里执行，不要开启忽略错误或单独复制 ALTER 语句。权限变更由现场另行管理。
+
+## 升级
+
+应用账号具备所需 DDL 和读写权限时直接执行《现场说明.md》中的一键升级即可，跳过手工 SQL。仅有 DML 时，先用一键升级脚本检查 r21 状态。记录当前服务，按原方式停服。DBA 使用独立会话和现场批准的连接参数进入原库，在包目录下整份执行下列 SQL。示例中的 mysql 使用已配置的登录方式，请核对实际实例，勿将密码写入命令。
+
+```sh
+mysql --default-character-set=utf8mb4 --database=__OMT_DATABASE__ < __OMT_DATABASE___r22_升级.sql
+```
+
+成功返回 `R22_SCHEMA_OK` 和释放锁结果 1。重跑会跳过已核对的结构。用应用账号再查 `--status`，应为 r21、0023、保留六个 r22 字段。继续一键升级。应用账号需能读写业务表及在迁移表插入和删除记录。应用会在事务内给旧行的三个全空 JSON 填入空对象，并登记 0024、0025、0026，核对后提交，记录总数由 38 变为 41。按照原记录恢复服务。
+
+## 回滚
+
+1. **先用 r22 一键升级脚本加 --rollback**。应用恢复至 r21，迁移恢复至 0023 共 38 条，新增六列不删。已存报告、评审和系统标签会保留。一般到此结束。如只预扩了列且未升级应用，先用 r22 包核对仍是 r21、0023。
+2. **可选的物理还原**只适用于已确认无 r22 业务值的站点。确认备份、停掉所有节点及其他写入。r22 活跃时不要执行。DBA 在包目录下运行下列 SQL。
+
+```sh
+mysql --default-character-set=utf8mb4 --database=__OMT_DATABASE__ < __OMT_DATABASE___r22_回滚.sql
+```
+
+3. 只有系统为空、阶段为 draft、没有发布时间且三列 JSON 全是 SQL NULL 或空对象时才会删除新增列。两张表一起预检。有业务值时返回 `R22_STOP_KEEP_R22_DATA` 并拒绝删列，请保留兼容列，严禁清空数据强行回退。成功返回 `R21_SCHEMA_OK` 和 1。复查 r21 原包状态和服务。出现中断，重新核对备份和停写状态后用同一脚本复查。
+4. 若看到 `R22_STOP_`，是脚本的前置或后置检查未通过，可能伴随 MySQL PREPARE 报错。依提示核实库名、版本、锁、44 表、迁移或数据，断开该连接后重查。遇到未知差异不要继续执行。
+
+## 核对
+
+```sql
+SELECT DATABASE(), VERSION(), @@character_set_database;
+SELECT COUNT(*) FROM omt_django_migrations;
+SELECT app, name FROM omt_django_migrations WHERE app='ops' ORDER BY name DESC LIMIT 4;
+SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT
+FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE()
+  AND ((TABLE_NAME='omt_incident' AND COLUMN_NAME='system') OR
+       (TABLE_NAME='omt_eventremediation' AND COLUMN_NAME IN
+        ('report_stage','report_data','quality_review','sre_group_review','report_published_at')))
+ORDER BY TABLE_NAME, ORDINAL_POSITION;
+```
+
+
+## 兼容回退后再次升级
+
+r21 可以正常新增事件和整改。r21 无法更新保留的 r22 结构化计划和评审记录。回退期间请避免改动已在 r22 编写报告的计划。再次升级前，脚本会比较非空计划以及已复核、已发布计划的正文。发现不一致会提示整改记录 ID 并停止，防止旧审批覆盖新方案。
+
+如发生冲突，请在受控环境备份两版计划与关联任务，按记录 ID 核对 `omt_eventremediation` 的 `short_plan`、`long_plan` 和 `report_data`。确认保留 r22 版本时，先在 r21 界面保存一份改动副本，再将对应计划恢复到回退前的内容。用原包重新检查并升级，随后在 r22 合并改动、重新复核。无法确定版本时保留两份数据，先核对备份，勿直接删除报告或手改迁移。自动草稿可能存在有建议而旧版正文为空的情况，如回退期间清空过未复核计划，需在再次升级后核对草稿。

@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+pkg=$(cd -- "$(dirname -- "$0")" && pwd -P)
+parent=$(dirname -- "$pkg")
+app=
+action=apply
+while (( $# )); do
+    case "$1" in
+        --app) [[ $# -ge 2 && "$2" == /* ]] || { echo '请提供绝对安装路径。' >&2; exit 2; }; app=$2; shift 2 ;;
+        --rollback|--status) [[ $action == apply ]] || exit 2; action=${1#--}; shift ;;
+        --help|-h) echo 'bash 一键升级.sh [--app 绝对安装路径] [--status|--rollback]'; exit 0 ;;
+        *) echo '参数错误，请使用 --help。' >&2; exit 2 ;;
+    esac
+done
+[[ $(uname -s) == Linux && $(uname -m) == aarch64 && $(id -u) != 0 ]] || { echo '请在 ARM64 Linux 服务器用原部署账号运行。' >&2; exit 1; }
+if [[ -z "$app" ]]; then
+    for candidate in "$parent/__OMT_LEGACY_DIR__" "$parent/ops-meetings"; do
+        if [[ -f "$candidate/bin/.user-install" ]]; then
+            [[ -z "$app" ]] || { echo '检测到多个安装目录，请用 --app 指定。' >&2; exit 1; }
+            app=$candidate
+        fi
+    done
+fi
+[[ -n "$app" && -f "$app/bin/.user-install" && ! -e "$app/bin/.system-install" && -x "$app/venv/bin/python" ]] || { echo '找不到普通账号安装的应用，请用 --app 指定安装目录。' >&2; exit 1; }
+cd -- "$pkg"
+sha256sum --quiet -c SHA256SUMS
+exec "$app/venv/bin/python" -IB ./upgrade.py "$action" "$app"
