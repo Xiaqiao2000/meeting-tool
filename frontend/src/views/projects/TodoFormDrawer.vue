@@ -778,11 +778,8 @@ async function handleSave(andJira = false) {
   user-select: none;
   list-style: none;
 }
-.extended-summary::-webkit-details-marker {
-  display: none;
-}
 .extended-summary-title::before {
-  content: '▸';
+  content: var(--disclosure-closed, none);
   display: inline-block;
   margin-right: 6px;
   color: var(--text-2);

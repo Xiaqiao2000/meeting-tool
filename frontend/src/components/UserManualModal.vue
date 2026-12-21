@@ -211,7 +211,7 @@ dialog.native-dialog.user-manual-dialog[open] > .modal-bd {
   outline: 2px solid var(--primary-active);
   outline-offset: -2px;
 }
-.manual-shell :is(.compact-menu, .nav-search, .chapter-path, .manual-note, .related) svg {
+.manual-shell svg {
   width: 1.25em;
   height: 1.25em;
   fill: none;
@@ -290,6 +290,7 @@ dialog.native-dialog.user-manual-dialog[open] > .modal-bd {
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
 }
+.no-flex-gap .chapter-link span { margin-right: .85em; }
 .chapter-link:hover { background: var(--bg-card); }
 .chapter-link[aria-current], .related button:hover {
   color: var(--primary-active);

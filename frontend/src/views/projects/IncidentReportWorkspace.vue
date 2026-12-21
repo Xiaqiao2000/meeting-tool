@@ -1273,7 +1273,14 @@ function formatShortTime(iso: string | null | undefined): string {
     </section>
 
     <!-- 7 步标准事件报告正文 -->
-    <section :inert="writing" class="panel ir-card ir-doc-card" :class="{ 'is-preview': viewMode === 'preview' }">
+    <!-- Fieldset also locks the inputs while saving on browsers without inert. -->
+    <fieldset
+      :disabled="writing"
+      :inert="writing"
+      aria-label="事件报告正文"
+      class="panel ir-card ir-doc-card"
+      :class="{ 'is-preview': viewMode === 'preview' }"
+    >
       <div class="ir-doc-header" v-if="viewMode === 'preview'">
         <h2 class="ir-doc-title t-num">
           {{ detail.event.jira_key || `INC-${detail.event.id}` }} · {{ detail.event.title }}
@@ -1685,7 +1692,7 @@ function formatShortTime(iso: string | null | undefined): string {
           </button>
         </div>
       </div>
-    </section>
+    </fieldset>
 
     <!-- 质量测评表单弹窗 -->
     <AppModal
@@ -2386,6 +2393,9 @@ function formatShortTime(iso: string | null | undefined): string {
 
 /* 7-Section Report Document */
 .ir-doc-card {
+  min-width: 0;
+  margin: 0;
+  border: 0;
   display: flex;
   flex-direction: column;
   gap: 0;

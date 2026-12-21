@@ -14,7 +14,7 @@ export function writingOrigin(doc: WritingGenerateResponse) {
   const name = section && doc.sections.find((s) => s.key === section)?.label
   const subject = name ? `「${name}」` : section ? '本段' : ''
   if (doc.mode !== 'llm' || usage?.accepted === 0) {
-    const reason = usage?.failure_detail ? '本次未采用 AI 结果，已按记录保留原内容' : doc.warnings?.at(-1)
+    const reason = usage?.failure_detail ? '本次未采用 AI 结果，已按记录保留原内容' : doc.warnings?.[doc.warnings.length - 1]
     return {
       kind: 'local',
       label: section ? '保留原文' : '按记录整理',

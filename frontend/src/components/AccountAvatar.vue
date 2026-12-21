@@ -115,6 +115,15 @@ onBeforeUnmount(() => window.removeEventListener('storage', syncAvatar))
   position: relative;
   width: min(80%, 96px);
 }
+@supports not (aspect-ratio: 1) {
+  .avatar-trigger {
+    height: clamp(36px, 2rem + 0.25vw, 40px);
+  }
+  .avatar-grid .avatar {
+    width: min(18vw, 80px);
+    height: min(18vw, 80px);
+  }
+}
 .avatar-grid .avatar:checked {
   box-shadow: 0 0 0 3px var(--bg-card), 0 0 0 6px var(--primary);
 }

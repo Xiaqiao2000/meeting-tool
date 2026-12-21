@@ -520,6 +520,7 @@ async function handleLogout() {
 
 .screen-layout {
   --screen-shell-height: var(--header-h);
+  --screen-vw: calc((100vw - var(--sidebar-w)) / 100);
 }
 .screen-layout .topbar {
   position: sticky;
@@ -533,6 +534,7 @@ async function handleLogout() {
 }
 .screen-layout.is-presenting {
   --screen-shell-height: clamp(44px, 3vw, 74px);
+  --screen-vw: 1vw;
 }
 .screen-layout.is-presenting .topbar {
   min-height: var(--screen-shell-height);

@@ -408,7 +408,8 @@ async function runGenerate(
         return
       }
       if (res.mode === 'local') {
-        retained.value = { key: targetSection.key, reason: writingWarnings(res).at(-1) || '未采用 AI 改写' }
+        const warnings = writingWarnings(res)
+        retained.value = { key: targetSection.key, reason: warnings[warnings.length - 1] || '未采用 AI 改写' }
         return
       }
       const incoming =

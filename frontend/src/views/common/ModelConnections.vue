@@ -125,7 +125,7 @@ function clearFeedback() {
 
 function safeFeedback(message: string, token = detection.value?.detection_token) {
   for (const secret of [form.key, token]) {
-    if (secret) message = message.replaceAll(secret, '[已隐藏]')
+    if (secret) message = message.split(secret).join('[已隐藏]')
   }
   return message
 }

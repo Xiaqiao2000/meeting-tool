@@ -257,9 +257,9 @@ onBeforeUnmount(close)
 .date-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .date-empty .date-text, .date-icon { color: var(--text-3); }
 .date-icon { position: relative; width: 13px; height: 13px; border: 1.5px solid currentColor; border-radius: 3px; flex-shrink: 0; }
-.date-icon::before { content: ''; position: absolute; inset: 3px 0 auto; border-top: 1px solid; }
+.date-icon::before { content: ''; position: absolute; top: 3px; right: 0; left: 0; border-top: 1px solid; }
 .date-icon.clock { border-radius: 50%; }
-.date-icon.clock::before { inset: 2px auto auto 5px; width: 3px; height: 4px; border: 0; border-left: 1px solid; border-bottom: 1px solid; }
+.date-icon.clock::before { top: 2px; right: auto; left: 5px; width: 3px; height: 4px; border: 0; border-left: 1px solid; border-bottom: 1px solid; }
 .date-panel { position: fixed; inset: auto; top: 0; left: 0; box-sizing: border-box; margin: 0; padding: 14px; width: min(294px, calc(100vw - 16px)); max-height: calc(100vh - 16px); overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-lg, 10px); color: var(--text-1); background: var(--bg-card); box-shadow: var(--shadow-3); font: inherit; }
 .date-panel::backdrop { background: transparent; }
 .date-field { display: block; color: var(--text-2); font-size: var(--fs-xs); }
@@ -277,5 +277,6 @@ onBeforeUnmount(close)
 .date-panel button:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
 .date-error { margin: 8px 0 0; color: var(--error); font-size: var(--fs-xs); }
 .date-actions { justify-content: flex-end; gap: 8px; padding-top: 10px; margin-top: 10px; border-top: 1px solid var(--border); }
+.no-flex-gap .date-actions .btn + .btn { margin-left: 8px; }
 .date-clear { margin-right: auto; padding: 4px 0; color: var(--text-2); font-size: var(--fs-xs); }
 </style>

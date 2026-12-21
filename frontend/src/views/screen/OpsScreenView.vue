@@ -6656,12 +6656,14 @@ onBeforeUnmount(() => {
 .record-rows .report-select-all span { display: inline; }
 .report-dtable.record-rows td.col-check {
   position: absolute;
-  inset: var(--sp-3) auto auto var(--sp-4);
+  top: var(--sp-3);
+  left: var(--sp-4);
 }
 .report-dtable.record-rows td.col-check + td[data-field] {
   padding-inline-start: 2em;
 }
-.report-dtable.record-rows :is(.inline-select, .inline-input) {
+.report-dtable.record-rows .inline-select,
+.report-dtable.record-rows .inline-input {
   max-width: 100%;
 }
 
@@ -6870,12 +6872,8 @@ onBeforeUnmount(() => {
   padding: 0.12em 0;
 }
 
-.report-meta-details > summary::-webkit-details-marker {
-  display: none;
-}
-
 .report-meta-details > summary::before {
-  content: '▸';
+  content: var(--disclosure-closed, none);
   display: inline-block;
   color: var(--text-3);
   transition: transform 0.15s ease;
@@ -7775,6 +7773,12 @@ onBeforeUnmount(() => {
   gap: var(--ov-gap);
 }
 
+/* The overview overrides the shared screen-bd flex layout with a grid.
+   Its columns already get a native grid gap even on Chrome 80. */
+.no-flex-gap .ov-grid.screen-bd > .scol {
+  margin-right: 0;
+}
+
 .ov-panel {
   min-width: 0;
   min-height: 0;
@@ -7867,6 +7871,10 @@ onBeforeUnmount(() => {
   border-radius: var(--radius-full);
   background: var(--primary);
   flex-shrink: 0;
+}
+
+.no-flex-gap .ov-title::before {
+  margin-right: 0.45em;
 }
 
 .ov-title.is-risk::before {

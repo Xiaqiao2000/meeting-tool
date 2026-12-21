@@ -112,7 +112,11 @@ function onHostFocusIn(e: FocusEvent) {
   // Pointer focus from a preset click or a restored dialog trigger must not pin
   // a hover popover. Tab and keyboard navigation still keep the controls open.
   if (!props.hoverPopover || pickerOpen.value) return
-  focusLocked.value = (e.target as HTMLElement | null)?.matches(':focus-visible') ?? false
+  // Chrome 80 throws on matches(':focus-visible'). A pointer has already
+  // entered the host, while Tab can move focus here without hovering it.
+  focusLocked.value = CSS.supports('selector(:focus-visible)')
+    ? (e.target as HTMLElement | null)?.matches(':focus-visible') ?? false
+    : !hoveredOpen.value
 }
 
 function onHostKeydown(e: KeyboardEvent) {
@@ -517,6 +521,14 @@ function resetFilter() {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px 8px;
+}
+
+/* Separate the wrapped preset and custom date rows on pre-gap flexbox. */
+.no-flex-gap .udb-main {
+  margin-top: -6px;
+}
+.no-flex-gap .udb-main > * {
+  margin-top: 6px;
 }
 
 .udb-by-wrap {

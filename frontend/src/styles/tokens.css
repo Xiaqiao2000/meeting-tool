@@ -112,11 +112,21 @@
   --font-num:"SF Mono",Menlo,Consolas,"PingFang SC",monospace;
 }
 
+/* Chrome 80 的 summary 使用原生折叠箭头。支持标准标记后才绘制自定义箭头。 */
+@supports selector(summary::marker) {
+  :root {
+    --disclosure-closed: '▸';
+    --disclosure-open: '▾';
+  }
+}
+
 /* 普通业务界面及移到 body 的列表。投屏和打印沿用原来的配色。 */
 @media screen {
   .layout:not(.screen-layout),
   body > .drawer:not(.assistant-drawer),
-  body > :is(.followers-popover, .archive-followers-popover, .health-popover) {
+  body > .followers-popover,
+  body > .archive-followers-popover,
+  body > .health-popover {
     --border:#cbd6e3;
     --border-2:#d6dfea;
     --table-head-bg:#edf3f9;

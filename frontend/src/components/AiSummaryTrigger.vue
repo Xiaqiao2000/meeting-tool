@@ -1088,18 +1088,14 @@ function flagTagClass(flag: string): string {
   list-style: none;
 }
 
-.asm-details-summary::-webkit-details-marker {
-  display: none;
-}
-
 .asm-details-summary::before {
-  content: '▸';
+  content: var(--disclosure-closed, none);
   margin-right: 4px;
   color: var(--text-3);
 }
 
 .asm-details[open] > .asm-details-summary::before {
-  content: '▾';
+  content: var(--disclosure-open, none);
 }
 
 .asm-details-summary > span:first-child {

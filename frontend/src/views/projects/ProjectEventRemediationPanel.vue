@@ -3206,7 +3206,8 @@ onBeforeUnmount(() => {
   padding: var(--sp-5);
 }
 
-.rem-list-table :is(th, td) {
+.rem-list-table th,
+.rem-list-table td {
   padding-inline: clamp(6px, .72vw, 14px);
 }
 
@@ -3493,12 +3494,8 @@ onBeforeUnmount(() => {
   user-select: none;
 }
 
-.rem-facts-details > summary::-webkit-details-marker {
-  display: none;
-}
-
 .rem-facts-details > summary::before {
-  content: '▸';
+  content: var(--disclosure-closed, none);
   display: inline-block;
   color: var(--text-3);
   transition: transform 0.15s;

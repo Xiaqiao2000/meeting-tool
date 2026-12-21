@@ -24,6 +24,7 @@ import {
   type UnifiedDateFilterState
 } from '@/utils/dateRangeFilter'
 import { calcRate, formatDateTime, projectStatusLabel, projectStatusTagClass } from '@/utils/format'
+import { manualPopover } from '@/utils/nativePopover'
 
 const store = useAppStore()
 const route = useRoute()
@@ -1916,7 +1917,7 @@ onBeforeUnmount(() => {
         v-if="activeFollowersPopover"
         :id="followersPopoverId"
         ref="followersPopoverRef"
-        popover="manual"
+        :popover="manualPopover"
         class="followers-popover"
         role="dialog"
         :aria-labelledby="followersPopoverTitleId"
@@ -1965,7 +1966,7 @@ onBeforeUnmount(() => {
         v-if="activeHealthPopover"
         :id="healthPopoverId"
         ref="healthPopoverRef"
-        popover="manual"
+        :popover="manualPopover"
         class="health-popover"
         role="dialog"
         :aria-labelledby="healthPopoverTitleId"
@@ -2320,8 +2321,9 @@ onBeforeUnmount(() => {
     transform: none;
   }
 }
-.proj-card:has(a.proj-card-link) a:not(.proj-card-link),
-.proj-card:has(a.proj-card-link) button {
+/* Keep controls above the stretched project link even without :has(). */
+.proj-card a:not(.proj-card-link),
+.proj-card button {
   position: relative;
   z-index: 1;
 }

@@ -81,7 +81,7 @@ function parseProseLines(raw: string, statistics = false): InlineSegment[][] {
     line = []
   }
   for (const [i, part] of segments.entries()) {
-    if (part.type === 'strong' && /[。；！？　]\s*$/.test(line.at(-1)?.text ?? '') &&
+    if (part.type === 'strong' && /[。；！？　]\s*$/.test(line[line.length - 1]?.text ?? '') &&
         (/[：:]$/.test(part.text) || /^[：:　]/.test(segments[i + 1]?.text ?? ''))) {
       flush()
     }

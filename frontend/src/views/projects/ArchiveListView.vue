@@ -11,6 +11,7 @@ import { useClientPagination } from '@/composables/useClientPagination'
 import { buildProjectDetailLocation } from '@/router/navigation'
 import { useAppStore } from '@/stores/app'
 import { calcRate, formatDateTime, projectStatusLabel, projectStatusTagClass } from '@/utils/format'
+import { manualPopover } from '@/utils/nativePopover'
 
 type ArchiveViewTab = 'archived' | 'deleted'
 type ArchiveScope = 'related' | 'all' | 'reported' | 'followed'
@@ -1172,7 +1173,7 @@ onBeforeUnmount(() => {
         v-if="activeFollowersPopover"
         :id="followersPopoverId"
         ref="followersPopoverRef"
-        popover="manual"
+        :popover="manualPopover"
         class="archive-followers-popover"
         role="dialog"
         :aria-labelledby="followersPopoverTitleId"

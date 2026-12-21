@@ -84,7 +84,8 @@ table.table.record-rows > tbody {
   white-space: normal;
   overflow-wrap: anywhere;
 }
-.table.record-rows > tbody > tr > td:is([data-full], [colspan]) {
+.table.record-rows > tbody > tr > td[data-full],
+.table.record-rows > tbody > tr > td[colspan] {
   grid-column: 1 / -1;
 }
 .table.record-rows > tbody > tr > td[data-field]::before {
@@ -95,7 +96,8 @@ table.table.record-rows > tbody {
   font-weight: 500;
   color: var(--text-2);
 }
-.table.record-rows > tbody > tr > td[data-field] :is(.op-actions, .op-links) {
+.table.record-rows > tbody > tr > td[data-field] .op-actions,
+.table.record-rows > tbody > tr > td[data-field] .op-links {
   flex-wrap: wrap;
   justify-content: flex-start;
   row-gap: var(--sp-2);

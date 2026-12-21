@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, useId, useTemplateRef, watch } from 'vue'
+import { manualPopover } from '@/utils/nativePopover'
 
 defineOptions({ inheritAttrs: false })
 const props = defineProps<{
@@ -114,7 +115,7 @@ onBeforeUnmount(() => close(false, false))
     @focus="show()" @click="show()" @blur="onBlur" @input="input" @keydown="keydown" />
     <span v-if="searchable" class="system-arrow" aria-hidden="true"></span>
   </span>
-  <div v-if="open" ref="menu" popover="manual" class="system-menu" @pointerdown.stop @pointerup.stop @focusout="onBlur" @keydown="keydown">
+  <div v-if="open" ref="menu" :popover="manualPopover" class="system-menu" @pointerdown.stop @pointerup.stop @focusout="onBlur" @keydown="keydown">
     <div :id="listId" ref="list" role="listbox" tabindex="-1" aria-label="投产系统">
       <button v-for="(item, i) in matches" :id="optionId(i)" :key="item.systemId" type="button"
         tabindex="-1" role="option" :aria-selected="item.systemId === modelValue" :class="{ current: i === highlighted }"

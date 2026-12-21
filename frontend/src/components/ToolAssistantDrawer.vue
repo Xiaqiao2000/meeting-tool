@@ -724,7 +724,7 @@ function inlineResults(
       : kind === 'meetings' || kind === 'query_meetings'
         ? '/meetings'
         : ''
-  const more = listMeta?.more ?? citations.at(-1)
+  const more = listMeta?.more ?? citations[citations.length - 1]
   const rows = listMeta?.rows ?? citations.slice(0, -1)
   if (!path || !more || stripAppBase(more.route.split('?')[0] || '') !== path || !rows.length) return
   const [heading, ...lines] = answer.split('\n')
@@ -1070,7 +1070,7 @@ function handleSubmit() {
     return
   }
   if (!canSubmit.value) return
-  const last = messages.value.at(-1)
+  const last = messages.value[messages.value.length - 1]
   if (last?.stopped && !last.originContext?.brief_scene && last.retryQuestion === draft.value.trim()) {
     handleRetry(last)
     return

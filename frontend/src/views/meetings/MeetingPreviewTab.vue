@@ -1051,7 +1051,8 @@ watch(
 }
 .agenda-table.record-rows .col-seq {
   position: absolute;
-  inset: var(--sp-3) var(--sp-4) auto auto;
+  top: var(--sp-3);
+  right: var(--sp-4);
 }
 .agenda-table.record-rows td.col-seq[data-field]::before {
   display: inline;

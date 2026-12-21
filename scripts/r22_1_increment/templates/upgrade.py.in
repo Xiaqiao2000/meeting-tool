@@ -1,0 +1,310 @@
+"""Offline r22.1 frontend patch for an intact r22 ordinary-user installation."""
+from contextlib import ExitStack
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import secrets
+import shutil
+import stat
+import sys
+import tempfile
+from urllib.parse import urlsplit
+
+PKG = Path(__file__).resolve().parent
+ROOT = Path(sys.argv[2]).resolve(strict=True)
+ACTION = sys.argv[1]
+STATE = ROOT / ".omt-r22.1-upgrade"
+MARK = ROOT / ".omt-r12-workflows/maintenance"
+BASE = ROOT / ".omt-r22-upgrade/receipt.json"
+DIST = json.loads((PKG / "delta.json").read_bytes())
+OLD, NEW = DIST["old"], DIST["new"]
+WEB = ["web"]
+
+
+class PatchError(Exception):
+    pass
+
+
+def require(ok, message):
+    if not ok:
+        raise PatchError(message)
+
+
+def local(name):
+    path = ROOT / name
+    require(path.is_relative_to(ROOT) and path.resolve() == path, f"路径异常 {name}")
+    return path
+
+
+def digest(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    require(stat.S_ISREG(info.st_mode), f"需要普通文件 {path.name}")
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def verify(files, alternate=None):
+    for name, expected in files.items():
+        actual = digest(local(name))
+        require(actual == expected or (alternate is not None and actual == alternate[name]),
+                f"文件与发布清单不符 {name}")
+
+
+def sync(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic(path, content, mode=0o600, scratch=None):
+    if scratch:
+        tmp = path.parent / scratch
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    else:
+        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".r22.1-")
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+        os.replace(tmp, path)
+        sync(path.parent)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+def record(data, phase, folder=STATE):
+    data["phase"] = phase
+    atomic(folder / "receipt.json", json.dumps(data, sort_keys=True).encode())
+
+
+def prepare(web, previous):
+    tmp = Path(tempfile.mkdtemp(dir=ROOT, prefix=".omt-r22.1-prepare-"))
+    data = dict(previous=previous, release=digest(PKG / "SHA256SUMS"), web=web,
+                scratch=".omt-r22.1-" + secrets.token_hex(16), modes={})
+    try:
+        for name, old in OLD.items():
+            if old is None:
+                continue
+            src = local(name)
+            mode = stat.S_IMODE(src.stat().st_mode)
+            require(mode <= 0o777, f"权限异常 {name}")
+            data["modes"][name] = mode
+            dst = tmp / "files" / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            atomic(dst, src.read_bytes())
+            require(digest(dst) == old, f"备份不一致 {name}")
+        record(data, "prepared", tmp)
+        for folder in ("files/site/assets", "files/site", "files", "."):
+            sync(tmp / folder)
+        tmp.rename(STATE)
+        sync(ROOT)
+    finally:
+        if tmp.exists():
+            shutil.rmtree(tmp)
+    return data
+
+
+def check_saved(data, previous):
+    require(isinstance(data, dict) and data.get("previous") == previous and
+            data.get("release") == digest(PKG / "SHA256SUMS"),
+            "备份与安装记录不一致，请核对原始 r22.1 包和安装目录。")
+    require(data["phase"] in ("prepared", "switching", "active", "restoring")
+            and type(data["web"]) is bool and isinstance(data["scratch"], str)
+            and re.fullmatch(r"\.omt-r22\.1-[a-f0-9]{32}", data["scratch"]), "补丁记录异常。")
+    modes = data["modes"]
+    require(isinstance(modes, dict) and set(modes) == {p for p, h in OLD.items() if h}
+            and all(type(mode) is int and 0 <= mode <= 0o777 for mode in modes.values()),
+            "备份权限记录异常。")
+    for name in modes:
+        require(digest(local(f"{STATE.name}/files/{name}")) == OLD[name], f"备份校验失败 {name}")
+    verify(NEW, None if data["phase"] == "active" else OLD)
+
+
+def switch(wanted, source, data):
+    # Prepare hashed assets before changing the entry point. Delete obsolete
+    # files last, and never delete files absent from this exact release delta.
+    for name in sorted(wanted, key=lambda n: (wanted[n] is None, n == "site/index.html", n)):
+        dest = local(name)
+        actual = digest(dest)
+        if actual == wanted[name]:
+            continue
+        require(actual in (OLD[name], NEW[name]), f"切换期间文件被修改 {name}")
+        if wanted[name] is None:
+            dest.unlink()
+            sync(dest.parent)
+        else:
+            path = source / name
+            require(path.resolve() == path, f"源路径异常 {name}")
+            content = path.read_bytes()
+            require(hashlib.sha256(content).hexdigest() == wanted[name], f"源文件校验失败 {name}")
+            atomic(dest, content, data["modes"].get(name, 0o644), data["scratch"])
+    verify(wanted)
+
+
+def marker(data):
+    return (data["scratch"] + "\n").encode("ascii")
+
+
+def cleanup_scratch(data):
+    for parent in (ROOT / "site", ROOT / "site/assets", MARK.parent):
+        path = parent / data["scratch"]
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1,
+                "临时文件归属异常。")
+        path.unlink()
+        sync(parent)
+
+
+def change(data, control, origin, rollback):
+    # Other r22 roles share the installation lock and can continue running.
+    # The deployment and service locks serialize actions. The original launcher
+    # also refuses direct starts while the maintenance marker exists.
+    record(data, "restoring" if rollback else "switching")
+    local(".omt-r12-workflows/maintenance")
+    if MARK.exists():
+        require(MARK.read_bytes() == marker(data), "存在其他维护任务。")
+    else:
+        atomic(MARK, marker(data), scratch=data["scratch"])
+    if control["running"]("web"):
+        control["stop"](WEB)
+    require(not control["running"]("web"), "Web 尚未停止。")
+    verify(OLD, NEW if rollback else None)
+    switch(OLD if rollback else NEW, STATE / "files" if rollback else PKG / "delta", data)
+    require(MARK.read_bytes() == marker(data), "维护标志发生变化。")
+    MARK.unlink()
+    sync(MARK.parent)
+    if data["web"]:
+        control["start"](origin, WEB, ())
+    if not rollback:
+        record(data, "active")
+        return
+    archived = Path(tempfile.mkdtemp(dir=ROOT, prefix=".omt-r22.1-reverted-"))
+    STATE.replace(archived)
+    sync(ROOT)
+    print(f"已恢复 r22 前端，备份保留在 {archived.name}。")
+
+
+def run():
+    require(OLD.keys() == NEW.keys() and "site/index.html" in OLD and
+            not OLD.keys() & DIST["unchanged"].keys(), "增量清单不完整。")
+    for name in OLD:
+        require(re.fullmatch(r"site/(?:index\.html|assets/[\w.-]+-[\w-]{8}\.(?:js|css))", name)
+                and OLD[name] != NEW[name], "拒绝修改前端增量清单以外的文件。")
+    for name in ("site", "site/assets", ".omt-r12-workflows"):
+        require(local(name).is_dir(), f"缺少目录 {name}")
+    previous = digest(local(str(BASE.relative_to(ROOT))))
+    require(previous, "未找到 r22 安装记录，请先核实当前生产版本。")
+    receipt = json.loads(BASE.read_bytes())
+    require(isinstance(receipt, dict) and receipt.get("phase") == "active" and
+            receipt.get("release") in DIST["bases"], "只适用于已完成原版 r22 升级的安装。")
+    verify(DIST["unchanged"])
+    state = local(STATE.name)
+    if state.exists():
+        data = json.loads(local(STATE.name + "/receipt.json").read_bytes())
+        check_saved(data, previous)
+    else:
+        data = None
+        verify(OLD)
+    incomplete = data is not None and data["phase"] != "active"
+    local(".omt-r12-workflows/maintenance")
+    require(not MARK.exists() or (incomplete and MARK.read_bytes() == marker(data)), "存在其他维护任务。")
+    require(not incomplete or ACTION == "rollback", "上次切换中断，请用同一份 r22.1 包执行 --rollback。")
+
+    sys.path[:0] = [str(ROOT / "bin"), str(ROOT / "backend")]
+    control = runpy.run_path(str(ROOT / "bin/services"))
+    from config.site_origin import intranet_site_address
+    env_file = local("config/app.env")
+    config_before = digest(env_file)
+    env = control["read_env"]()
+    origin = urlsplit(intranet_site_address(env)[0])
+    require(Path(env["OPS_FRONTEND_DIST"]).resolve(strict=True) == ROOT / "site",
+            "Web 配置指向其他前端目录，未切换。")
+    running = control["running"]("web")
+    require(not running or control["role_pid"]("web"), "无法核实 Web 进程，请按原方式核对。")
+    if ACTION == "status" or (ACTION == "apply" and data) or (ACTION == "rollback" and not data):
+        version = "r22.1" if data else "r22"
+        print(f"前端 {version}，后端 r22，安装记录和文件已核对。Web " +
+              ("正在运行。" if running else "当前已停止。") + "本包不操作数据库。")
+        return
+
+    web = data["web"] if incomplete else running
+    for directory in (ROOT, ROOT / "site", ROOT / "site/assets", MARK.parent, ROOT / "logs"):
+        require(os.access(directory, os.W_OK | os.X_OK), "请用原安装账号检查站点和日志目录权限。")
+    if web:
+        require(os.access(local("bin/run.sh"), os.X_OK), "原 Web 启动脚本不可执行。")
+        log = local("logs/startup.log")
+        require(not log.exists() or log.is_file() and os.access(log, os.W_OK), "启动日志不可写。")
+    if not data:
+        for name, value in NEW.items():
+            if value is not None:
+                src = PKG / "delta" / name
+                require(src.resolve() == src and digest(src) == value, f"包文件校验失败 {name}")
+    print(f"安装目录 {ROOT}\n只切换前端，不修改后端、配置或数据库。")
+    print("切换时仅重启 Web。" if web else "切换后保持 Web 停止。")
+    require(sys.stdin.isatty(), "请在交互终端执行切换。")
+    question = "确认恢复 r22 前端？" if data else "确认备份并升级至 r22.1 前端？"
+    if input(question + " [y/N] ").strip().lower() not in ("y", "yes", "是"):
+        print("已取消，未切换。")
+        return
+    require(digest(BASE) == previous and digest(env_file) == config_before and
+            running == control["running"]("web"), "确认期间环境发生变化，请重新核对。")
+    verify(DIST["unchanged"])
+    if data:
+        check_saved(data, previous)
+        data["web"] = web
+        cleanup_scratch(data)
+        change(data, control, origin, True)
+    else:
+        verify(OLD)
+        data = prepare(web, previous)
+        try:
+            change(data, control, origin, False)
+        except (Exception, KeyboardInterrupt):
+            print("升级未完成，正在恢复 r22 前端。", file=sys.stderr)
+            check_saved(data, previous)
+            cleanup_scratch(data)
+            change(data, control, origin, True)
+            raise
+        print("前端已升级至 r22.1。请刷新页面并检查原业务入口。")
+
+
+def main():
+    require(ACTION in ("apply", "rollback", "status") and sys.version_info[:2] == (3, 11)
+            and Path(sys.prefix).resolve() == ROOT / "venv" and os.getuid() != 0,
+            "请用原部署账号和一键升级.sh 运行。")
+    os.umask(0o077)
+    with ExitStack() as stack:
+        for name, how in ((".deploy.lock", fcntl.LOCK_EX), (".install.lock", fcntl.LOCK_SH),
+                          ("logs/.services.lock", fcntl.LOCK_EX)):
+            flags = os.O_RDONLY | os.O_NOFOLLOW
+            if name != ".install.lock":
+                flags |= os.O_CREAT
+            fd = os.open(local(name), flags, 0o600)
+            lock = stack.enter_context(os.fdopen(fd, "rb"))
+            fcntl.flock(lock, how | fcntl.LOCK_NB)
+        run()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except PatchError as exc:
+        sys.exit(str(exc))
+    except BlockingIOError:
+        sys.exit("另一个部署或服务操作正在执行，请稍后核对。")
+    except (Exception, KeyboardInterrupt):
+        sys.exit("操作未完成，请核对目录、权限、安装记录和 Web 日志。若中断请用原包 --rollback。")

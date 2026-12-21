@@ -1077,7 +1077,8 @@ async function handleSectionAction(
       return
     }
     if (res.mode === 'local') {
-      retained.value = { key: sec.key, reason: writingWarnings(res).at(-1) || '未采用 AI 改写' }
+      const warnings = writingWarnings(res)
+      retained.value = { key: sec.key, reason: warnings[warnings.length - 1] || '未采用 AI 改写' }
       return
     }
     const incoming =
