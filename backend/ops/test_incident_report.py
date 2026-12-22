@@ -83,7 +83,7 @@ class IncidentReportLifecycleTests(TestCase):
         self.assertEqual(draft["report_stage"], "draft")
         self.assertIsNone(draft["report_published_at"])
 
-    def test_only_changed_quality_answers_revoke_approval(self):
+    def test_only_changed_quality_answers_preserve_non_blocking_review(self):
         self.client.force_login(self.sre)
         path = f"{self.base}/report"
         answer = {"key": "scenario_clear", "answer": True}
@@ -96,12 +96,15 @@ class IncidentReportLifecycleTests(TestCase):
         self.assertEqual(same["report_stage"], "published")
         self.assertEqual(same["quality_review"]["items"][0]["reason"], "评审依据")
         self.patch_json(path, {"version": same["version"], "quality_items": [{"key": [], "answer": True}]}, 400)
-        updated = self.patch_json(path, {"version": same["version"], "quality_items": [{**answer, "answer": False}]})
-        self.assertEqual(updated["report_stage"], "draft")
-        self.assertIsNone(updated["report_published_at"])
-        self.assertFalse(updated["quality_review"].get("passed"))
-        self.assertFalse(updated["quality_review"]["items"][0]["answer"])
-        self.assertFalse(updated["quality_review"]["items"][0]["reason"])
+        # Non-blocking manual quality update keeps stage while updating the answer cleanly
+        updated = self.patch_json(path, {"version": same["version"], "quality_items": [{**answer, "answer": "na"}]})
+        self.assertEqual(updated["report_stage"], "published")
+        self.assertEqual(updated["quality_review"]["items"][0]["answer"], "na")
+
+    def test_clean_str_formats_list_and_stringified_list_handling(self):
+        from .incident_report import _clean_str
+        self.assertEqual(_clean_str(["步骤1：止损", "步骤2：恢复"]), "步骤1：止损\n步骤2：恢复")
+        self.assertEqual(_clean_str("['【待SRE补充】动作1', '【待SRE补充】动作2']"), "【待SRE补充】动作1\n【待SRE补充】动作2")
 
     def test_rejection_and_edits_cannot_reuse_a_passing_review(self):
         data = self.checked_report()
@@ -463,6 +466,126 @@ class IncidentReportLifecycleTests(TestCase):
         md_text = self.client.get(f"{self.base}/report/export?format=md").content.decode("utf-8")
         self.assertIn("Jira 任务", md_text)
         self.assertIn("OPS-2026-901", md_text)
+
+    def test_three_state_quality_review_manual_override_and_non_blocking_group_review(self):
+        self.client.force_login(self.sre)
+        detail = self.client.get(f"{self.base}/remediation").json()
+        # Save a minimal report that misses one-click recovery & service-ization so AI flags warnings
+        detail = self.patch_json(
+            f"{self.base}/report",
+            {
+                "version": detail["version"],
+                "scenario": "监控告警 EOD_1 批处理卡住，影响批次耗时，无直接客户交易损失。",
+                "conclusion": "变更连线遗漏导致批次等待。",
+                "handling": "1、值班人员手动触发恢复继续执行。",
+                "short_plan_items": [{"title": "补充值班检查项", "priority": "medium"}],
+                "long_plan_items": [],
+                "impact_scope": "批次结束时间延后 10 分钟，无业务影响。",
+                "timeline": [{"time": "01:00", "actor": "值班SRE", "action": "人工恢复完成"}],
+                "analysis_path": "查看日志定位连线遗漏。",
+            },
+        )
+        # Non-blocking AI quality review: even with warnings (passed=False), stage reaches ai_checked
+        detail = self.post_json(
+            f"{self.base}/report/sre-approve",
+            {"version": detail["version"], "auto_ai_review": True, "model_id": "local"},
+        )
+        self.assertEqual(detail["report_stage"], "ai_checked")
+        self.assertFalse(detail["quality_review"]["passed"])
+
+        # Manual override to 'na' (不涉及) succeeds and updates passed & na_count
+        detail = self.post_json(
+            f"{self.base}/report/quality-review",
+            {
+                "version": detail["version"],
+                "items": [
+                    {"key": "scenario_clear", "answer": True},
+                    {"key": "business_impact", "answer": "na"},
+                    {"key": "steps_clear", "answer": True},
+                    {"key": "one_click_recovery", "answer": "na"},
+                    {"key": "service_capability", "answer": "na"},
+                ],
+            },
+        )
+        qr = detail["quality_review"]
+        self.assertTrue(qr["passed"])
+        self.assertTrue(qr["manually_adjusted"])
+        self.assertEqual(qr["na_count"], 3)
+        self.assertEqual(detail["report_stage"], "ai_checked")
+
+        # Markdown export renders 3-state 不涉及 column
+        md_text = self.client.get(f"{self.base}/report/export?format=md").content.decode("utf-8")
+        self.assertIn("不涉及", md_text)
+
+        # Even if user manually sets an item to False (not passed), group_review still allows approving
+        detail = self.post_json(
+            f"{self.base}/report/quality-review",
+            {
+                "version": detail["version"],
+                "items": [{"key": "one_click_recovery", "answer": False}],
+            },
+        )
+        self.assertFalse(detail["quality_review"]["passed"])
+
+        self.client.force_login(self.peer_sre)
+        detail = self.post_json(
+            f"{self.base}/report/group-review",
+            {
+                "version": detail["version"],
+                "decision": "approve",
+                "comment": "已人工核对，无需强制质检通过，同意输出报告",
+                "participants": ["评审SRE"],
+            },
+        )
+        self.assertEqual(detail["report_stage"], "published")
+
+    def test_meeting_selective_event_ids_pulls_only_chosen_event_and_survives_lock(self):
+        from .models import Meeting, ProjectEvent
+        ev2 = ProjectEvent.objects.create(
+            project=self.event_proj,
+            title="第二起指定过会事件",
+            description="用于验证会议按单个事件拉取",
+            recorder=self.sre,
+            occurred_at=timezone.now() - timedelta(days=40),
+        )
+        today = timezone.localdate()
+        self.client.force_login(self.sre)
+        created = self.post_json(
+            "/api/meetings",
+            {
+                "kind": "week",
+                "title": "选择单起事件测试会",
+                "start_date": str(today - timedelta(days=6)),
+                "end_date": str(today),
+                "scheduled_at": timezone.now().isoformat(),
+                "place": "2706",
+                "attendees": [self.sre.username],
+            },
+            code=201,
+        )
+        # Update agenda to select ONLY ev2 (even though ev2 occurred 40 days ago outside period!)
+        updated = self.post_json(
+            f"/api/meetings/{created['id']}/agenda",
+            {
+                "version": created["version"],
+                "items": [{"project_id": self.event_proj.pk, "minutes": 10, "event_ids": [ev2.pk]}],
+                "excluded_ids": [],
+            },
+        )
+        ev_proj_row = next(p for p in updated["projects"] if p["id"] == self.event_proj.pk)
+        self.assertEqual(ev_proj_row["selected_event_ids"], [ev2.pk])
+        self.assertEqual([e["id"] for e in ev_proj_row["meeting_events"]], [ev2.pk])
+        self.assertIn("会议指定事件", ev_proj_row["meeting_events"][0]["reasons"])
+
+        # Lock meeting preserves selected_event_ids
+        locked = self.post_json(
+            f"/api/meetings/{created['id']}/lock",
+            {"version": updated["version"]},
+        )
+        locked_proj_row = next(p for p in locked["projects"] if p["id"] == self.event_proj.pk)
+        self.assertEqual(locked_proj_row["selected_event_ids"], [ev2.pk])
+        self.assertEqual([e["id"] for e in locked_proj_row["meeting_events"]], [ev2.pk])
+        self.assertTrue(Meeting.objects.filter(pk=created["id"]).exists())
 
 
 class ProjectOneClickSummaryTests(TestCase):

@@ -173,6 +173,10 @@ def remediation_list(request, data, project_id):
     return result
 
 
+def _task_sort_key(task):
+    return (0 if task.plan == "short" else 1, task.pk)
+
+
 def detail_json(user, event, case):
     from .incident_report import can_group_review_user, normalized_report
 
@@ -182,7 +186,10 @@ def detail_json(user, event, case):
                 links.order_by("project_id").values_list("project_id", "project__name", "pk")]
     from .work_items import remediation_times
 
-    rows = list(case.tasks.select_related("assignee", "jira").order_by("pk")) if case else []
+    rows = sorted(
+        case.tasks.select_related("assignee", "jira").order_by("pk"),
+        key=_task_sort_key,
+    ) if case else []
     created, completed = remediation_times([task.pk for task in rows])
     gateway = gateway_enabled()
     return {
@@ -345,19 +352,35 @@ def meeting_event_query(project_ids, start, end):
     )
 
 
-def meeting_events(project_ids, start, end):
+def meeting_events(project_ids, start, end, selected_events=None):
     result = defaultdict(list)
     if not project_ids:
         return result
+    selected_map = {
+        int(pid): list(dict.fromkeys(int(eid) for eid in eids))
+        for pid, eids in (selected_events or {}).items()
+        if eids
+    }
     begin, until = local_date_bounds(start, end)
     active_cases = RemediationDay.objects.filter(day__range=(start, end)).values("remediation_id")
     today = timezone.localdate()
-    events = list(meeting_event_query(project_ids, start, end).order_by("-occurred_at", "pk"))
+    auto_pids = [pid for pid in project_ids if pid not in selected_map]
+    events = []
+    if auto_pids:
+        events.extend(meeting_event_query(auto_pids, start, end).order_by("-occurred_at", "pk"))
+    pinned_q = Q()
+    for pid in project_ids:
+        if pid in selected_map:
+            pinned_q |= Q(project_id=pid, pk__in=selected_map[pid])
+    if pinned_q:
+        events.extend(events_query().filter(pinned_q).order_by("-occurred_at", "pk"))
     ids = {c.pk for e in events if (c := case_of(e))}
     changed_ids = set(active_cases.filter(remediation_id__in=ids).values_list("remediation_id", flat=True))
     by_case = defaultdict(list)
     for t in RemediationTask.objects.filter(remediation_id__in=ids).select_related("assignee", "jira").order_by("pk"):
         by_case[t.remediation_id].append(t)
+    for cid in by_case:
+        by_case[cid].sort(key=_task_sort_key)
     for event in events:
         case = case_of(event)
         tasks = by_case.get(case.pk, []) if case else []
@@ -369,6 +392,8 @@ def meeting_events(project_ids, start, end):
             reasons.append("本期整改进展")
         if overdue:
             reasons.append("仍有逾期待办")
+        if event.project_id in selected_map and event.pk in selected_map[event.project_id]:
+            reasons.insert(0, "会议指定事件")
         if reasons:
             result[event.project_id].append({
                 **event_json(event), **{k: v for k, v in state(event, case).items()

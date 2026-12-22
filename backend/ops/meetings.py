@@ -28,7 +28,7 @@ from .http import (
     text_field,
     version,
 )
-from .models import Conclusion, CopiedReport, Meeting, MeetingDeletion, MinutesRevision, Project, Report
+from .models import Conclusion, CopiedReport, Meeting, MeetingDeletion, MinutesRevision, Project, ProjectEvent, Report
 from .projects import can_manage_project
 from .read import (
     meeting_detail,
@@ -178,6 +178,7 @@ def edit_agenda(m, data):
     items, excluded = data.get("items"), data.get("excluded_ids", [])
     require(isinstance(items, list) and isinstance(excluded, list), "议程应为列表")
     selected = []
+    event_checks = []
     for row in items:
         require(isinstance(row, dict), "无效议程")
         pid = integer(row.get("project_id"), "project_id")
@@ -186,7 +187,15 @@ def edit_agenda(m, data):
             5 <= minutes <= 60 and minutes % 5 == 0,
             "议程用时应为 5 到 60 分钟的 5 的倍数",
         )
-        selected.append({"project_id": pid, "minutes": minutes})
+        entry = {"project_id": pid, "minutes": minutes}
+        if "event_ids" in row and row.get("event_ids") is not None:
+            raw_ev_ids = row.get("event_ids")
+            require(isinstance(raw_ev_ids, list), "事件选择列表格式无效")
+            ev_ids = list(dict.fromkeys(integer(eid, "event_id") for eid in raw_ev_ids))
+            if ev_ids:
+                entry["event_ids"] = ev_ids
+                event_checks.append((pid, ev_ids))
+        selected.append(entry)
     ids = [r["project_id"] for r in selected] + [
         integer(x, "excluded_ids") for x in excluded
     ]
@@ -195,6 +204,9 @@ def edit_agenda(m, data):
         and len(list(Project.objects.select_for_update().filter(pk__in=ids).values_list("pk", flat=True))) == len(ids),
         "议程含无效或重复项目",
     )
+    for pid, ev_ids in event_checks:
+        found = set(ProjectEvent.objects.filter(project_id=pid, pk__in=ev_ids).values_list("pk", flat=True))
+        require(len(found) == len(ev_ids), "议程包含无效或不属于该项目的事件")
     m.agenda, m.excluded_ids = selected, excluded
 
 
@@ -284,8 +296,18 @@ def action(request, data, pk, op):
         ids = [p["id"] for p in rows]
         require(len(list(Project.objects.select_for_update().filter(pk__in=ids))) == len(ids), "项目状态已变化，请刷新", 409)
         require(rows, "议程为空，请先加入项目")
+        prev_events = {
+            row["project_id"]: row["event_ids"]
+            for row in (m.agenda or [])
+            if isinstance(row, dict) and isinstance(row.get("event_ids"), list) and row["event_ids"]
+        }
         m.agenda = [
-            {"project_id": p["id"], "minutes": p["minutes"], "locked_at": locked_at}
+            {
+                "project_id": p["id"],
+                "minutes": p["minutes"],
+                "locked_at": locked_at,
+                **({"event_ids": prev_events[p["id"]]} if p["id"] in prev_events else {}),
+            }
             for p in rows
         ]
         m.status, m.current_project_id = "locked", rows[0]["id"]

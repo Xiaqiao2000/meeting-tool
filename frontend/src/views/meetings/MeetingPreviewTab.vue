@@ -1,10 +1,14 @@
 <script setup lang="ts">
 import ResponsiveTable from '@/components/ResponsiveTable.vue'
-import { computed, ref, watch } from 'vue'
-import { RouterLink, useRoute } from 'vue-router'
+import { computed, reactive, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
 import AppDrawer from '@/components/AppDrawer.vue'
+import AppModal from '@/components/AppModal.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
+import MeetingEventList from './MeetingEventList.vue'
+import { api } from '@/api/client'
 import type {
+  EventRemediationListItem,
   Meeting,
   MeetingConclusionTask,
   MeetingProject,
@@ -14,7 +18,7 @@ import type {
 } from '@/api/types'
 import { useClientPagination } from '@/composables/useClientPagination'
 import { useAppStore } from '@/stores/app'
-import { buildMeetingPath, buildProjectDetailLocation, parsePositiveIntQuery, restoredPageSize } from '@/router/navigation'
+import { parsePositiveIntQuery, restoredPageSize } from '@/router/navigation'
 import { projectStatusLabel, shortDate } from '@/utils/format'
 
 const props = defineProps<{
@@ -28,7 +32,7 @@ const emit = defineEmits<{
   (
     e: 'update-agenda',
     payload: {
-      items: Array<{ project_id: number; minutes: number }>
+      items: Array<{ project_id: number; minutes: number; event_ids?: number[] }>
       excluded_ids: number[]
     }
   ): void
@@ -84,21 +88,71 @@ watch(
   }
 )
 
-function projectDetailLocationFor(projectId: number) {
-  return buildProjectDetailLocation(projectId, {
-    from: buildMeetingPath(props.meeting.id, {
-      view: 'preview',
-      p: projectId,
-      pg: agendaPager.page.value,
-      list: {
-        sz: agendaPager.pageSize.value === 10 ? undefined : agendaPager.pageSize.value,
-        review: reviewDrawerOpen.value ? reviewFilter.value : undefined,
-        rp: reviewDrawerOpen.value && reviewPager.page.value > 1 ? reviewPager.page.value : undefined,
-        rs: reviewDrawerOpen.value && reviewPager.pageSize.value !== 10 ? reviewPager.pageSize.value : undefined
-      }
-    }),
-    mid: props.meeting.id
-  })
+function isProjectInMeeting(projectId: number): boolean {
+  return projects.value.some((p) => p.id === projectId)
+}
+
+function selectMeetingProjectIfPresent(projectId: number) {
+  if (!isProjectInMeeting(projectId)) return
+  reviewDrawerOpen.value = false
+  emit('select-project', projectId, 'reporter')
+}
+
+// Per-event selection for event projects in draft agenda (Req 7)
+const eventCatalogByProject = reactive<Record<number, EventRemediationListItem[]>>({})
+const eventPickerProject = ref<MeetingProject | null>(null)
+const eventPickerLoading = ref(false)
+const eventPickerError = ref('')
+const eventPickerDraft = ref<number[]>([])
+const expandedEventPreviewIds = ref<Set<number>>(new Set())
+
+function toggleInlineEventPreview(projectId: number) {
+  const next = new Set(expandedEventPreviewIds.value)
+  if (next.has(projectId)) next.delete(projectId)
+  else next.add(projectId)
+  expandedEventPreviewIds.value = next
+}
+
+async function openDraftEventPicker(p: MeetingProject) {
+  if (!canEditAgenda.value || props.savingAgenda) return
+  eventPickerProject.value = p
+  eventPickerError.value = ''
+  eventPickerDraft.value = [...(p.selected_event_ids || [])]
+  if (eventCatalogByProject[p.id]) return
+  eventPickerLoading.value = true
+  try {
+    const list = await api.listProjectRemediations(p.id)
+    eventCatalogByProject[p.id] = Array.isArray(list) ? list : []
+  } catch (err) {
+    eventPickerError.value = err instanceof Error ? err.message : '加载事件列表失败'
+  } finally {
+    eventPickerLoading.value = false
+  }
+}
+
+function toggleEventPickerDraft(eventId: number) {
+  const idx = eventPickerDraft.value.indexOf(eventId)
+  if (idx >= 0) eventPickerDraft.value.splice(idx, 1)
+  else eventPickerDraft.value.push(eventId)
+}
+
+function saveDraftEventSelection() {
+  const target = eventPickerProject.value
+  if (!target || !canEditAgenda.value || props.savingAgenda) return
+  const nextIds = Array.from(new Set(eventPickerDraft.value))
+  const list = projects.value.map((p) => ({
+    project_id: p.id,
+    minutes: clampMinutes(p.minutes),
+    ...(p.id === target.id
+      ? nextIds.length > 0
+        ? { event_ids: nextIds }
+        : {}
+      : p.selected_event_ids?.length
+        ? { event_ids: p.selected_event_ids }
+        : {})
+  }))
+  eventPickerProject.value = null
+  emitAgendaItems(list, props.meeting.excluded_ids || [])
 }
 
 const minuteOptions = [5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60]
@@ -208,17 +262,6 @@ function formatConclusionExecution(task: MeetingConclusionTask): string {
   return base
 }
 
-function conclusionTaskLocationFor(task: MeetingConclusionTask) {
-  const baseLoc = projectDetailLocationFor(task.project_id)
-  if (task.item_kind !== 'todo' && task.event_id) {
-    return {
-      ...baseLoc,
-      query: { ...baseLoc.query, tab: 'events', event: String(task.event_id) }
-    }
-  }
-  return baseLoc
-}
-
 const reviewSummary = computed(() => {
   const items = reviewItems.value
   let done = 0
@@ -294,7 +337,7 @@ function clampMinutes(v: number): number {
 }
 
 function emitAgendaItems(
-  nextItems: Array<{ project_id: number; minutes: number }>,
+  nextItems: Array<{ project_id: number; minutes: number; event_ids?: number[] }>,
   nextExcluded: number[]
 ) {
   const itemSet = new Set(nextItems.map((x) => x.project_id))
@@ -305,14 +348,19 @@ function emitAgendaItems(
   })
 }
 
+function agendaItemOf(p: MeetingProject, overrideMinutes?: number) {
+  return {
+    project_id: p.id,
+    minutes: overrideMinutes ?? clampMinutes(p.minutes),
+    ...(p.selected_event_ids?.length ? { event_ids: p.selected_event_ids } : {})
+  }
+}
+
 function moveItem(realIndex: number, delta: -1 | 1) {
   if (!canEditAgenda.value || props.savingAgenda) return
   const target = realIndex + delta
   if (target < 0 || target >= projects.value.length) return
-  const list = projects.value.map((p) => ({
-    project_id: p.id,
-    minutes: clampMinutes(p.minutes)
-  }))
+  const list = projects.value.map((p) => agendaItemOf(p))
   const tmp = list[realIndex]!
   list[realIndex] = list[target]!
   list[target] = tmp
@@ -323,10 +371,9 @@ function moveItem(realIndex: number, delta: -1 | 1) {
 function changeMinutes(projectId: number, rawMinutes: number) {
   if (!canEditAgenda.value || props.savingAgenda) return
   const mins = clampMinutes(rawMinutes)
-  const list = projects.value.map((p) => ({
-    project_id: p.id,
-    minutes: p.id === projectId ? mins : clampMinutes(p.minutes)
-  }))
+  const list = projects.value.map((p) =>
+    agendaItemOf(p, p.id === projectId ? mins : undefined)
+  )
   emitAgendaItems(list, props.meeting.excluded_ids || [])
 }
 
@@ -334,10 +381,7 @@ function excludeProject(projectId: number) {
   if (!canEditAgenda.value || props.savingAgenda) return
   const list = projects.value
     .filter((p) => p.id !== projectId)
-    .map((p) => ({
-      project_id: p.id,
-      minutes: clampMinutes(p.minutes)
-    }))
+    .map((p) => agendaItemOf(p))
   const nextExcluded = [...(props.meeting.excluded_ids || []), projectId]
   emitAgendaItems(list, nextExcluded)
 }
@@ -345,10 +389,7 @@ function excludeProject(projectId: number) {
 function includeProject(projectId: number) {
   if (!canEditAgenda.value || props.savingAgenda) return
   const list = [
-    ...projects.value.map((p) => ({
-      project_id: p.id,
-      minutes: clampMinutes(p.minutes)
-    })),
+    ...projects.value.map((p) => agendaItemOf(p)),
     { project_id: projectId, minutes: 5 }
   ]
   const nextExcluded = (props.meeting.excluded_ids || []).filter((id) => id !== projectId)
@@ -541,13 +582,18 @@ watch(
                 >
                   <td>
                     <div class="flex items-center gap-1" style="flex-wrap: wrap">
-                      <RouterLink
-                        :to="conclusionTaskLocationFor(task)"
-                        class="t-xs"
-                        style="font-weight: 600"
+                      <button
+                        v-if="isProjectInMeeting(task.project_id)"
+                        type="button"
+                        class="btn-inline-proj"
+                        title="在当前会议中切换到该项目"
+                        @click="selectMeetingProjectIfPresent(task.project_id)"
                       >
                         [{{ task.project_name || projectNameById(task.project_id) }}]
-                      </RouterLink>
+                      </button>
+                      <span v-else class="t-xs t-2" style="font-weight: 600">
+                        [{{ task.project_name || projectNameById(task.project_id) }}]
+                      </span>
                       <span
                         class="tag conclusion-mini-tag"
                         :class="conclusionKindTagClass(task.item_kind)"
@@ -655,13 +701,34 @@ watch(
                       当前投屏
                     </span>
                   </div>
-                  <div class="t-xs t-3 mt-1">
-                    {{ store.groupName(p.group_id) }}
-                    <span v-if="p.meeting_events?.length"> · 本场 {{ p.meeting_events.length }} 起事件</span>
-                    <span> · </span>
-                    <RouterLink :to="projectDetailLocationFor(p.id)" class="t-xs">
-                      项目详情
-                    </RouterLink>
+                  <div class="t-xs t-3 mt-1 flex items-center gap-2 flex-wrap">
+                    <span>{{ store.groupName(p.group_id) }}</span>
+                    <span v-if="p.selected_event_ids?.length" class="tag tag-processing">
+                      已指定 {{ p.selected_event_ids.length }} 起事件
+                    </span>
+                    <span v-else-if="p.meeting_events?.length">
+                      · 本场 {{ p.meeting_events.length }} 起事件
+                    </span>
+                    <button
+                      v-if="p.group_kind === 'events' && canEditAgenda"
+                      type="button"
+                      class="btn btn-sm"
+                      :disabled="savingAgenda"
+                      @click="openDraftEventPicker(p)"
+                    >
+                      {{ p.selected_event_ids?.length ? '调整指定事件' : '指定拉取事件' }}
+                    </button>
+                    <button
+                      v-if="p.meeting_events?.length"
+                      type="button"
+                      class="btn btn-sm"
+                      @click="toggleInlineEventPreview(p.id)"
+                    >
+                      {{ expandedEventPreviewIds.has(p.id) ? '收起事件 ▴' : '展开事件 ▾' }}
+                    </button>
+                  </div>
+                  <div v-if="p.meeting_events?.length && expandedEventPreviewIds.has(p.id)" class="mt-2">
+                    <MeetingEventList :events="p.meeting_events" />
                   </div>
                   <div v-if="hasProjectReportContent(p)" class="agenda-report-preview mt-1">
                     <div
@@ -928,12 +995,15 @@ watch(
                   </div>
                 </td>
                 <td class="t-sm t-2">
-                  <RouterLink
-                    :to="projectDetailLocationFor(it.project_id)"
-                    @click="reviewDrawerOpen = false"
+                  <button
+                    v-if="isProjectInMeeting(it.project_id)"
+                    type="button"
+                    class="btn-inline-proj"
+                    @click="selectMeetingProjectIfPresent(it.project_id)"
                   >
                     {{ projectNameById(it.project_id) }}
-                  </RouterLink>
+                  </button>
+                  <span v-else>{{ projectNameById(it.project_id) }}</span>
                 </td>
                 <td class="t-sm t-2">{{ store.personName(it.assignee) }}</td>
                 <td class="t-num t-sm">{{ shortDate(it.end_date) }}</td>
@@ -961,6 +1031,69 @@ watch(
         <button type="button" class="btn" @click="reviewDrawerOpen = false">关闭</button>
       </template>
     </AppDrawer>
+
+    <!-- 指定本场议程拉取的事件（筹备态可调） -->
+    <AppModal
+      :open="Boolean(eventPickerProject)"
+      :title="`指定本场拉取的事件 · ${eventPickerProject?.name || ''}`"
+      width="760px"
+      @close="eventPickerProject = null"
+    >
+      <div class="t-xs t-2 mb-3">
+        勾选本次会议需要过会的单起或多起事件；清空勾选则按周期自动拉取全部符合条件的事件。
+      </div>
+      <div v-if="eventPickerLoading" class="t-sm t-3" style="padding: 16px 0">正在加载项目事件列表…</div>
+      <div v-else-if="eventPickerError" class="t-sm t-error" style="padding: 12px 0">{{ eventPickerError }}</div>
+      <div v-else-if="(eventPickerProject && (eventCatalogByProject[eventPickerProject.id] || []).length === 0)" class="t-sm t-3" style="padding: 12px 0">
+        该事件专项下暂无事件记录
+      </div>
+      <div v-else-if="eventPickerProject" class="ev-picker-list">
+        <label
+          v-for="ev in eventCatalogByProject[eventPickerProject.id] || []"
+          :key="ev.id"
+          class="ev-picker-item"
+          :class="{ checked: eventPickerDraft.includes(ev.id) }"
+        >
+          <input
+            type="checkbox"
+            :checked="eventPickerDraft.includes(ev.id)"
+            @change="toggleEventPickerDraft(ev.id)"
+          />
+          <div class="ev-picker-body">
+            <div class="flex items-center gap-2 flex-wrap">
+              <span v-if="ev.level" class="tag tag-warning">{{ ev.level }}</span>
+              <span v-if="ev.jira_key" class="tag tag-processing t-num">{{ ev.jira_key }}</span>
+              <b class="t-sm t-1">{{ ev.title }}</b>
+            </div>
+            <div class="t-xs t-3 mt-1">
+              负责人：{{ ev.owner_name || '待指派' }} · 整改待办 {{ ev.done }}/{{ ev.total }}
+              <template v-if="ev.occurred_at"> · 发生于 {{ ev.occurred_at.slice(0, 16).replace('T', ' ') }}</template>
+            </div>
+          </div>
+        </label>
+      </div>
+      <template #footer>
+        <div class="flex items-center justify-between" style="width: 100%">
+          <span class="t-xs t-2">
+            {{ eventPickerDraft.length > 0 ? `已选 ${eventPickerDraft.length} 起指定事件` : '未指定（按周期自动拉取全部）' }}
+          </span>
+          <div class="flex items-center gap-2">
+            <button
+              v-if="eventPickerDraft.length > 0"
+              type="button"
+              class="btn btn-sm"
+              @click="eventPickerDraft = []"
+            >
+              清空（拉取全部）
+            </button>
+            <button type="button" class="btn btn-sm" @click="eventPickerProject = null">取消</button>
+            <button type="button" class="btn btn-sm btn-primary" :disabled="savingAgenda" @click="saveDraftEventSelection">
+              保存事件选择
+            </button>
+          </div>
+        </div>
+      </template>
+    </AppModal>
   </div>
 </template>
 
@@ -1223,5 +1356,51 @@ watch(
   height: auto;
   padding: 0.1em 5px;
   line-height: 1.25;
+}
+
+.btn-inline-proj {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--primary);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.btn-inline-proj:hover {
+  text-decoration: underline;
+}
+
+.ev-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 52vh;
+  overflow-y: auto;
+}
+
+.ev-picker-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.ev-picker-item:hover,
+.ev-picker-item.checked {
+  border-color: var(--primary);
+  background: var(--primary-bg);
+}
+
+.ev-picker-body {
+  flex: 1;
+  min-width: 0;
 }
 </style>

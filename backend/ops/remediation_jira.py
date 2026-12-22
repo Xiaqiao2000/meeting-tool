@@ -17,18 +17,23 @@ from .jira import (
     refresh_gateway_issue,
 )
 from .jira_client import Client, JiraError
-from .jira_create_api import create_issue, create_url_configured, direct_configured, gateway_enabled
+from .jira_create_api import DEFAULT_PROJECT_KEY, create_issue, create_url_configured, direct_configured, gateway_enabled
 from .models import Project, RemediationJira
 from .remediation import assignee, can_manage, changed, source_and_case
 from .runtime_log import event, request_id
 
 
+EVENT_DEFAULT_CATEGORY = "脚本开发"
+
+
 def event_create_fields(source, owner, user, options, start, end):
-    """Only event jobs use the collected system. Never substitute the ordinary todo default."""
+    """Event remediation Jira tickets default to system YWFW and category 脚本开发 unless explicitly overridden."""
     require(isinstance(options, dict), "建单选项格式无效")
-    project_key = options.get("project_key", source.system)
-    require(isinstance(project_key, str) and project_key.strip(), "请选择事件对应的 Jira 系统")
-    return create_fields(owner, source.project, user, {**options, "project_key": project_key}, start, end)
+    raw_key = options.get("project_key")
+    project_key = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else DEFAULT_PROJECT_KEY
+    raw_cat = options.get("category")
+    category = raw_cat.strip() if isinstance(raw_cat, str) and raw_cat.strip() else EVENT_DEFAULT_CATEGORY
+    return create_fields(owner, source.project, user, {**options, "project_key": project_key, "category": category}, start, end)
 
 
 @endpoint("POST")

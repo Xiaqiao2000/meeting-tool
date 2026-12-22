@@ -93,9 +93,9 @@
   --modal-w:clamp(520px, 34vw, 720px);
 
   /* ===== 阴影 ===== */
-  --shadow-1:0 1px 2px rgba(0,0,0,.04);
-  --shadow-2:0 4px 16px rgba(0,0,0,.08);
-  --shadow-3:0 8px 32px rgba(0,0,0,.16);
+  --shadow-1:0 1px 3px rgba(15,23,42,.06),0 1px 2px rgba(15,23,42,.04);
+  --shadow-2:0 6px 18px rgba(15,23,42,.09);
+  --shadow-3:0 12px 36px rgba(15,23,42,.16);
   --shadow-phone:0 20px 60px rgba(0,0,0,.18);
 
   /* ===== 大屏色板 ===== */
@@ -127,12 +127,13 @@
   body > .followers-popover,
   body > .archive-followers-popover,
   body > .health-popover {
-    --border:#cbd6e3;
-    --border-2:#d6dfea;
-    --table-head-bg:#edf3f9;
-    --table-head-line:#bdcddd;
+    --bg-page:#f3f6fb;
+    --border:#c5d3e3;
+    --border-2:#dde6f0;
+    --table-head-bg:#eef4fb;
+    --table-head-line:#bdcde0;
     --table-band:#f9fbfe;
-    --table-hover:#f0f6fd;
+    --table-hover:#eef5fe;
   }
 }
 

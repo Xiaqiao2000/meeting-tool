@@ -59,12 +59,17 @@ const props = defineProps<{
   liveMeeting?: Meeting | null
   selectedEventId: number | null
   refreshProject?: () => Promise<unknown> | void
+  embedded?: boolean
+  compactChrome?: boolean
+  workspaceTab?: 'report' | 'tasks'
 }>()
 
 const emit = defineEmits<{
   (e: 'select-event', eventId: number | null): void
   (e: 'jump-project-event', target: EventRemediationProjectRef): void
   (e: 'open-summaries'): void
+  (e: 'detail-loaded', detail: EventRemediationDetail): void
+  (e: 'update:workspaceTab', tab: 'report' | 'tasks'): void
 }>()
 
 const store = useAppStore()
@@ -96,7 +101,17 @@ let detailReqSeq = 0
 type FilterMode = 'all' | 'report_pending' | 'pending_review' | 'open_remediation' | 'closed' | 'shared'
 type DetailWorkspaceTab = 'report' | 'tasks'
 
-const detailWorkspaceTab = ref<DetailWorkspaceTab>('report')
+const detailWorkspaceTab = ref<DetailWorkspaceTab>(props.workspaceTab || 'report')
+watch(
+  () => props.workspaceTab,
+  (next) => {
+    if (next && next !== detailWorkspaceTab.value) detailWorkspaceTab.value = next
+  }
+)
+watch(detailWorkspaceTab, (next) => {
+  emit('update:workspaceTab', next)
+})
+const detailHeaderExpanded = ref(false)
 const quickAiTasksOpen = ref(false)
 const sharedHovered = ref(false)
 const sharedPinned = ref(false)
@@ -246,6 +261,7 @@ async function loadRemDateHits(silent = false) {
 }
 
 function syncRemDateToUrl() {
+  if (props.embedded) return
   const nextQuery: Record<string, string> = {}
   for (const [k, v] of Object.entries(route.query)) {
     if (
@@ -427,6 +443,9 @@ async function loadList(silent = false) {
 const detailLoading = ref(false)
 const detailError = ref('')
 const detail = ref<EventRemediationDetail | null>(null)
+watch(detail, (val) => {
+  if (val) emit('detail-loaded', val)
+})
 const detailReloading = ref(false)
 
 // 方案内联编辑（支持短期/长期独立或同时编辑，409 保留草稿）
@@ -544,6 +563,7 @@ function resetPlanEditor(planType: EventRemediationPlanType) {
 }
 
 function resetDetailEditors() {
+  detailHeaderExpanded.value = false
   jiraTask.value = null
   quickAiTasksOpen.value = false
   resetPlanEditor('short')
@@ -1618,12 +1638,16 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <!-- 事件头部、双状态轴与上游事实 -->
-        <section class="panel rem-card">
+        <!-- 事件头部、双状态轴与上游事实（默认收起成单行顶条，点击展开概览与进度，主工作区直接上顶；会中精简模式默认隐藏） -->
+        <section
+          v-show="!compactChrome"
+          class="panel rem-card"
+          :class="{ 'rem-card-collapsed': !detailHeaderExpanded }"
+        >
           <div class="rem-detail-head">
             <div class="rem-detail-head-main">
               <div class="rem-title-row">
-                <button type="button" class="btn btn-sm" @click="backToList">‹ 返回事件列表</button>
+                <button v-if="!embedded" type="button" class="btn btn-sm" @click="backToList">‹ 返回事件列表</button>
                 <span
                   v-if="detail.event.level"
                   class="tag"
@@ -1635,6 +1659,17 @@ onBeforeUnmount(() => {
                   {{ detail.event.jira_key }}
                 </span>
                 <span v-else class="tag tag-default">人工登记 · 无 Jira Key</span>
+
+                <span
+                  v-if="!detailHeaderExpanded"
+                  class="tag"
+                  :class="detailOverallSummary.cls"
+                >
+                  {{ detailOverallSummary.label }} ({{ detailOverallSummary.rate }}%)
+                </span>
+                <span v-if="!detailHeaderExpanded && eventSystemText(detail.event)" class="tag tag-default">
+                  {{ eventSystemText(detail.event) }}
+                </span>
 
                 <!-- 跨项目共享事件（隐藏式悬浮/点击气泡，不占顶栏高度） -->
                 <div
@@ -1685,7 +1720,7 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
-              <div class="rem-meta-strip">
+              <div v-show="detailHeaderExpanded" class="rem-meta-strip">
                 <span class="rem-meta-item">
                   <span class="meta-k">故障发生时间</span>
                   <span v-if="detail.event.occurred_at" class="t-num">
@@ -1782,6 +1817,16 @@ onBeforeUnmount(() => {
 
             <div class="rem-detail-head-ops">
               <button
+                type="button"
+                class="btn btn-sm rem-head-toggle-btn"
+                :class="{ active: detailHeaderExpanded }"
+                :aria-expanded="detailHeaderExpanded"
+                @click="detailHeaderExpanded = !detailHeaderExpanded"
+              >
+                <span>{{ detailHeaderExpanded ? '收起事件概览' : '事件概览与进度' }}</span>
+                <span aria-hidden="true">{{ detailHeaderExpanded ? '▴' : '▾' }}</span>
+              </button>
+              <button
                 v-if="canBackfillOccurredAt(detail.event)"
                 type="button"
                 class="btn btn-sm btn-primary"
@@ -1790,7 +1835,7 @@ onBeforeUnmount(() => {
                 补录时间
               </button>
               <button
-                v-if="canEditEventRecord(detail.event)"
+                v-if="detailHeaderExpanded && canEditEventRecord(detail.event)"
                 type="button"
                 class="btn btn-sm"
                 @click="recordModalsRef?.openEdit(detail.event)"
@@ -1798,7 +1843,7 @@ onBeforeUnmount(() => {
                 编辑事件
               </button>
               <button
-                v-if="canEditEventRecord(detail.event) && (detail.version === 0 || detail.can_manage)"
+                v-if="detailHeaderExpanded && canEditEventRecord(detail.event) && (detail.version === 0 || detail.can_manage)"
                 type="button"
                 class="btn btn-sm btn-danger"
                 @click="recordModalsRef?.openDelete(detail.event)"
@@ -1816,7 +1861,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <div class="rem-status-axis">
+          <div v-show="detailHeaderExpanded" class="rem-status-axis">
             <div class="rem-axis-info" style="flex: 1; min-width: 180px">
               <span class="t-xs t-3">整改进度（短期 + 长期）</span>
               <div class="flex items-center gap-2 flex-wrap">
@@ -1844,8 +1889,8 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <!-- 原始采集事件事实详情（默认折叠，保持界面简洁；随时可展开核对原文） -->
-          <details class="rem-facts-details">
+          <!-- 原始采集事件事实详情（随事件概览一起折叠，随时可展开核对原文） -->
+          <details v-show="detailHeaderExpanded" class="rem-facts-details">
             <summary>查看原始拉取 / 登记事实（故障现象与现场应急处置原文）</summary>
             <div class="rem-facts-grid">
               <div class="rem-fact-row">
@@ -1898,25 +1943,34 @@ onBeforeUnmount(() => {
           </details>
         </section>
 
-        <!-- 详情工作区主导航：事件报告与评审 / 改进待办与 Jira 跟进 -->
-        <div class="rem-workspace-tabs" role="tablist" aria-label="事件维护工作区切换">
-          <button
-            type="button"
-            role="tab"
-            class="rem-ws-tab"
-            :class="{ active: detailWorkspaceTab === 'report' }"
-            :aria-selected="detailWorkspaceTab === 'report'"
-            @click="detailWorkspaceTab = 'report'"
-          >
-            <span class="rem-ws-num">1</span>
-            <span>事件报告与评审</span>
-            <span
-              class="tag"
-              :class="reportStageBadge(detail.report_stage, detail.quality_review?.status).cls"
+        <!-- 详情工作区主导航：事件报告与评审 / 改进待办与 Jira 跟进（会中精简模式由顶部折叠条统一托管） -->
+        <div
+          v-show="!compactChrome"
+          class="rem-workspace-tabs"
+          role="tablist"
+          aria-label="事件维护工作区切换"
+        >
+          <div class="rem-bubble-host">
+            <button
+              type="button"
+              role="tab"
+              class="rem-ws-tab"
+              :class="{ active: detailWorkspaceTab === 'report' }"
+              :aria-selected="detailWorkspaceTab === 'report'"
+              @click="detailWorkspaceTab = 'report'"
             >
-              {{ reportStageBadge(detail.report_stage, detail.quality_review?.status).label }}
-            </span>
-          </button>
+              <span class="rem-ws-num">1</span>
+              <span>事件报告与评审</span>
+            </button>
+            <div class="rem-hover-bubble" role="tooltip">
+              <span
+                class="tag"
+                :class="reportStageBadge(detail.report_stage, detail.quality_review?.status).cls"
+              >
+                {{ reportStageBadge(detail.report_stage, detail.quality_review?.status).label }}
+              </span>
+            </div>
+          </div>
           <button
             type="button"
             role="tab"
@@ -1952,6 +2006,7 @@ onBeforeUnmount(() => {
           :detail="detail"
           :total-tasks="detailOverallSummary.total"
           :done-tasks="detailOverallSummary.done"
+          :compact-chrome="compactChrome"
           @updated="onReportDetailUpdated"
           @go-tasks="detailWorkspaceTab = 'tasks'"
           @refresh="refreshDetail"
@@ -3378,6 +3433,16 @@ onBeforeUnmount(() => {
   padding: var(--sp-4) var(--sp-5);
 }
 
+.rem-card.rem-card-collapsed {
+  padding: 10px 14px;
+}
+
+.rem-head-toggle-btn.active {
+  border-color: var(--primary);
+  color: var(--primary);
+  background: var(--primary-bg);
+}
+
 .rem-detail-head {
   display: flex;
   flex-wrap: wrap;
@@ -3853,6 +3918,35 @@ onBeforeUnmount(() => {
   border: 1px solid var(--primary-border);
   background: var(--bg-card);
   box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
+}
+.rem-bubble-host {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.rem-hover-bubble {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 8px);
+  transform: translateX(-50%) translateY(4px);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  z-index: 60;
+  white-space: nowrap;
+  padding: 6px 10px;
+  border-radius: var(--radius-lg, var(--radius));
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.14);
+  transition: opacity 0.14s ease, transform 0.14s ease, visibility 0.14s ease;
+}
+.rem-bubble-host:hover .rem-hover-bubble,
+.rem-bubble-host:focus-within .rem-hover-bubble {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateX(-50%) translateY(0);
 }
 .mb-2 {
   margin-bottom: 8px;

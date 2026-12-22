@@ -961,7 +961,7 @@ export const api = {
     id: number,
     payload: {
       version: number
-      items: Array<{ project_id: number; minutes: number }>
+      items: Array<{ project_id: number; minutes: number; event_ids?: number[] }>
       excluded_ids: number[]
     }
   ) {
@@ -971,7 +971,10 @@ export const api = {
         version: Number(payload.version),
         items: payload.items.map((it) => ({
           project_id: Number(it.project_id),
-          minutes: Number(it.minutes)
+          minutes: Number(it.minutes),
+          ...(it.event_ids && it.event_ids.length > 0
+            ? { event_ids: it.event_ids.map((x) => Number(x)) }
+            : {})
         })),
         excluded_ids: payload.excluded_ids.map((x) => Number(x))
       }
@@ -1279,7 +1282,7 @@ export const api = {
       impact_scope?: string
       timeline?: IncidentTimelineEntry[]
       analysis_path?: string
-      quality_items?: Array<{ key: string; answer: boolean }>
+      quality_items?: Array<{ key: string; answer: boolean | 'na' }>
     }
   ) {
     return apiRequest<EventRemediationDetail>(
@@ -1314,6 +1317,20 @@ export const api = {
   ) {
     return apiRequest<EventRemediationDetail>(
       `/api/projects/${Number(projectId)}/events/${Number(eventId)}/report/ai-review`,
+      { method: 'POST', body: payload }
+    )
+  },
+  saveIncidentQualityReview(
+    projectId: number,
+    eventId: number,
+    payload: {
+      version: number
+      items: Array<{ key: string; answer: boolean | 'na'; reason?: string }>
+      summary?: string
+    }
+  ) {
+    return apiRequest<EventRemediationDetail>(
+      `/api/projects/${Number(projectId)}/events/${Number(eventId)}/report/quality-review`,
       { method: 'POST', body: payload }
     )
   },

@@ -2,7 +2,6 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, useId, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import AppModal from '@/components/AppModal.vue'
-import AiMark from '@/components/AiMark.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import ProgressBar from '@/components/ProgressBar.vue'
 import UnifiedDateFilterBar from '@/components/UnifiedDateFilterBar.vue'
@@ -1575,17 +1574,7 @@ onBeforeUnmount(() => {
             </div>
 
             <footer class="proj-card-ft">
-              <button
-                type="button"
-                class="link-ai-summary"
-                title="调用工具助手一键总结该项目"
-                @click.stop="store.requestProjectSummary(p)"
-              >
-                <AiMark style="width: 12px; height: 12px" />
-                <span>一键总结</span>
-              </button>
-
-              <div class="proj-card-ops">
+              <div class="proj-card-ops" style="margin-left: auto">
                 <button
                   type="button"
                   class="card-op-btn is-primary"
@@ -1844,15 +1833,6 @@ onBeforeUnmount(() => {
 
               <td class="col-op" @click.stop>
                 <div class="op-actions">
-                  <button
-                    type="button"
-                    class="link-ai-summary"
-                    title="调用工具助手一键总结该项目"
-                    @click.stop="store.requestProjectSummary(p)"
-                  >
-                    <AiMark style="width: 12px; height: 12px" />
-                    <span>一键总结</span>
-                  </button>
                   <span
                     class="link"
                     :title="isEventsProject(p) ? '查看事件列表' : '查看项目详情'"
@@ -3150,25 +3130,5 @@ onBeforeUnmount(() => {
 .group-divider-count {
   font-size: var(--fs-xs);
   color: var(--text-3);
-}
-.link-ai-summary {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 7px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--primary-border);
-  background: var(--primary-bg);
-  color: var(--primary-active);
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 0.15s ease, border-color 0.15s ease;
-}
-.link-ai-summary:hover {
-  background: var(--bg-card);
-  border-color: var(--primary);
-  color: var(--primary);
 }
 </style>

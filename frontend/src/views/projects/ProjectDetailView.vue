@@ -14,6 +14,7 @@ import UnifiedDateFilterBar from '@/components/UnifiedDateFilterBar.vue'
 import ProjectEventRemediationPanel from './ProjectEventRemediationPanel.vue'
 import ProjectFormDrawer from './ProjectFormDrawer.vue'
 import ProjectNotesPanel from './ProjectNotesPanel.vue'
+import ProjectSingleAnalyticsPanel from './ProjectSingleAnalyticsPanel.vue'
 import ProjectSummariesPanel from './ProjectSummariesPanel.vue'
 import ProjectTimelinePanel from './ProjectTimelinePanel.vue'
 import TodoFormDrawer from './TodoFormDrawer.vue'
@@ -129,13 +130,14 @@ const projectError = ref('')
 const project = ref<Project | null>(null)
 let projectRequestSeq = 0
 
-type DetailTab = 'events' | 'milestones' | 'summaries' | 'board' | 'overview' | 'timeline'
+type DetailTab = 'events' | 'milestones' | 'analytics' | 'summaries' | 'board' | 'overview' | 'timeline'
 const activeTab = ref<DetailTab>('milestones')
 const initializedTab = ref(false)
 const headerExpanded = ref(false)
 const activeTabLabel = computed(() => {
   if (activeTab.value === 'events') return `事件 (${project.value?.event_count ?? 0})`
   if (activeTab.value === 'milestones') return `里程碑与待办 (${rawAllTodos.value.length})`
+  if (activeTab.value === 'analytics') return '管理分析'
   if (activeTab.value === 'summaries') return '项目总结'
   if (activeTab.value === 'board') return '项目留言板'
   if (activeTab.value === 'overview') return '概览'
@@ -794,6 +796,7 @@ function applyRouteQueryBehavior(applyDefault = false) {
     tabQ === 'overview' ||
     tabQ === 'timeline' ||
     tabQ === 'milestones' ||
+    tabQ === 'analytics' ||
     tabQ === 'summaries' ||
     tabQ === 'board'
   ) {
@@ -1711,6 +1714,14 @@ onBeforeUnmount(() => {
         </div>
         <div class="pcd-right">
           <button
+            type="button"
+            class="btn btn-sm"
+            :class="{ 'btn-primary': activeTab === 'analytics' }"
+            @click="selectDetailTab(activeTab === 'analytics' ? (isEventsProject ? 'events' : 'milestones') : 'analytics')"
+          >
+            {{ activeTab === 'analytics' ? (isEventsProject ? '返回事件列表' : '返回待办列表') : '管理分析' }}
+          </button>
+          <button
             v-if="!headerExpanded"
             type="button"
             class="btn btn-sm btn-ai-summary"
@@ -1963,6 +1974,16 @@ onBeforeUnmount(() => {
             @click="selectDetailTab('milestones')"
           >
             里程碑与待办 ({{ rawAllTodos.length }})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="tab"
+            :class="{ active: activeTab === 'analytics' }"
+            :aria-selected="activeTab === 'analytics'"
+            @click="selectDetailTab('analytics')"
+          >
+            管理分析
           </button>
           <button
             type="button"
@@ -2437,6 +2458,11 @@ onBeforeUnmount(() => {
       <!-- ==================== 标签页 1.5：项目总结 ==================== -->
       <div v-else-if="activeTab === 'summaries' && project">
         <ProjectSummariesPanel :project="project" />
+      </div>
+
+      <!-- ==================== 标签页 1.5：单项目管理分析 ==================== -->
+      <div v-else-if="activeTab === 'analytics' && project">
+        <ProjectSingleAnalyticsPanel :project="project" />
       </div>
 
       <!-- ==================== 标签页 1.8：项目留言板 ==================== -->

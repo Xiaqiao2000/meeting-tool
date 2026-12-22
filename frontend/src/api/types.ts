@@ -258,11 +258,13 @@ export interface IncidentReportData {
   sre_review_note?: string
 }
 
+export type IncidentQualityAnswer = boolean | 'na'
+
 export interface IncidentQualityItem {
   key: string
   index: number
   label: string
-  answer: boolean
+  answer: IncidentQualityAnswer
   passed: boolean
   reason: string
   suggestion?: string
@@ -273,9 +275,14 @@ export interface IncidentQualityReview {
   passed?: boolean
   score?: number
   max_score?: number
+  na_count?: number
   checked_at?: string | null
-  checked_by?: 'ai' | 'rule_engine'
+  checked_by?: 'ai' | 'rule_engine' | 'manual'
   model_label?: string
+  manually_adjusted?: boolean
+  adjusted_by?: string
+  adjusted_by_name?: string
+  adjusted_at?: string | null
   summary?: string
   extra_issues?: string[]
   items?: IncidentQualityItem[]
@@ -513,6 +520,7 @@ export interface MeetingEvent extends ProjectEvent {
 
 export interface MeetingProject extends Project {
   meeting_events?: MeetingEvent[]
+  selected_event_ids?: number[]
   milestones: Milestone[]
   todos: Todo[]
   stats: StatsSummary

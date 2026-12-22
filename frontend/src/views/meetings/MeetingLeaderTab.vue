@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import { RouterLink, useRoute } from 'vue-router'
+import { useRoute } from 'vue-router'
 import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import AppModal from '@/components/AppModal.vue'
 import AiSummaryTrigger from '@/components/AiSummaryTrigger.vue'
 import MeetingEventList from './MeetingEventList.vue'
 import MeetingConclusionTasksBar from './MeetingConclusionTasksBar.vue'
+import ProjectSingleAnalyticsPanel from '@/views/projects/ProjectSingleAnalyticsPanel.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import ProgressBar from '@/components/ProgressBar.vue'
 import { api, ApiError } from '@/api/client'
@@ -21,13 +22,7 @@ import type {
   WritingGenerateResponse
 } from '@/api/types'
 import { useClientPagination, useKeyedPagination } from '@/composables/useClientPagination'
-import {
-  buildMeetingPath,
-  buildProjectDetailHref,
-  buildProjectDetailLocation,
-  parsePositiveIntQuery,
-  restoredPageSize
-} from '@/router/navigation'
+import { parsePositiveIntQuery, restoredPageSize } from '@/router/navigation'
 import { useAppStore } from '@/stores/app'
 import { calcRate, priorityLabel, priorityTagClass, shortDate, todoStatusMeta } from '@/utils/format'
 
@@ -160,41 +155,23 @@ watch(projectSearch, () => {
   projectPager.resetPage()
 })
 
-function overviewFromPath(projectId: number): string {
-  return buildMeetingPath(props.meeting.id, {
-    view: 'overview',
-    p: projectId,
-    pg: projectPager.page.value,
-    list: {
-      q: projectSearch.value,
-      sz: projectPager.pageSize.value === 10 ? undefined : projectPager.pageSize.value,
-      bp: blockedPager.page.value > 1 ? blockedPager.page.value : undefined,
-      bs: blockedPager.pageSize.value !== 8 ? blockedPager.pageSize.value : undefined,
-      op: overduePager.page.value > 1 ? overduePager.page.value : undefined,
-      os: overduePager.pageSize.value !== 8 ? overduePager.pageSize.value : undefined,
-      review: reviewExpanded.value ? reviewFilter.value : undefined,
-      rp: reviewPager.page.value > 1 ? reviewPager.page.value : undefined,
-      rs: reviewPager.pageSize.value !== 8 ? reviewPager.pageSize.value : undefined
-    }
-  })
-}
-
-function projectDetailLocationFor(projectId: number) {
-  return buildProjectDetailLocation(projectId, {
-    from: overviewFromPath(projectId),
-    mid: props.meeting.id
-  })
-}
-
-function projectDetailHrefFor(projectId: number): string {
-  return buildProjectDetailHref(projectId, {
-    from: overviewFromPath(projectId),
-    mid: props.meeting.id
-  })
-}
+const expandedAnalyticsProjects = reactive<Record<number, boolean>>({})
 
 function toggleProjectExpand(projectId: number) {
   expandedProjects[projectId] = !expandedProjects[projectId]
+}
+
+function toggleProjectAnalytics(projectId: number) {
+  expandedAnalyticsProjects[projectId] = !expandedAnalyticsProjects[projectId]
+}
+
+function isProjectInMeeting(projectId: number): boolean {
+  return projects.value.some((p) => p.id === projectId)
+}
+
+function openProjectInMeeting(projectId: number) {
+  if (!isProjectInMeeting(projectId)) return
+  emit('select-project', projectId, 'reporter')
 }
 
 // Previous meeting carryover review (上期遗留回顾)
@@ -351,17 +328,6 @@ function formatConclusionExecution(task: MeetingConclusionTask): string {
 
   if (task.block_reason) return `${base} · 阻塞：${task.block_reason}`
   return base
-}
-
-function conclusionTaskLocationFor(task: MeetingConclusionTask) {
-  const loc = projectDetailLocationFor(task.project_id)
-  if (task.item_kind !== 'todo' && task.event_id) {
-    return {
-      ...loc,
-      query: { ...loc.query, tab: 'events', event: String(task.event_id) }
-    }
-  }
-  return loc
 }
 
 async function reloadLatestMeeting() {
@@ -966,13 +932,13 @@ defineExpose({
                 <td class="t-error t-sm">{{ todo.block_reason }}</td>
                 <td class="t-num t-sm">{{ shortDate(todo.end_date) }}</td>
                 <td class="col-op">
-                  <RouterLink
-                    :to="projectDetailLocationFor(project.id)"
-                    class="link"
-                    style="margin-right: 0"
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    @click="openProjectInMeeting(project.id)"
                   >
-                    下钻项目
-                  </RouterLink>
+                    切换该项目
+                  </button>
                 </td>
               </tr>
             </tbody>
@@ -1036,13 +1002,13 @@ defineExpose({
                   {{ shortDate(todo.end_date) }}
                 </td>
                 <td class="col-op">
-                  <RouterLink
-                    :to="projectDetailLocationFor(project.id)"
-                    class="link"
-                    style="margin-right: 0"
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    @click="openProjectInMeeting(project.id)"
                   >
-                    下钻项目
-                  </RouterLink>
+                    切换该项目
+                  </button>
                 </td>
               </tr>
             </tbody>
@@ -1174,14 +1140,17 @@ defineExpose({
                         >
                           {{ conclusionKindLabel(task.item_kind) }}
                         </span>
-                        <RouterLink
-                          v-if="task.status !== 'deleted'"
-                          :to="conclusionTaskLocationFor(task)"
-                          class="t-1"
-                          style="font-weight: 500"
+                        <button
+                          v-if="task.status !== 'deleted' && isProjectInMeeting(task.project_id)"
+                          type="button"
+                          class="btn-inline-proj t-1"
+                          @click="openProjectInMeeting(task.project_id)"
                         >
                           {{ task.title }}
-                        </RouterLink>
+                        </button>
+                        <span v-else-if="task.status !== 'deleted'" class="t-1" style="font-weight: 500">
+                          {{ task.title }}
+                        </span>
                         <span v-else class="t-3" style="text-decoration: line-through">
                           {{ task.title }}
                         </span>
@@ -1200,9 +1169,15 @@ defineExpose({
                       </div>
                     </td>
                     <td style="font-weight: 500">
-                      <RouterLink :to="projectDetailLocationFor(task.project_id)">
+                      <button
+                        v-if="isProjectInMeeting(task.project_id)"
+                        type="button"
+                        class="btn-inline-proj"
+                        @click="openProjectInMeeting(task.project_id)"
+                      >
                         {{ task.project_name || reviewProjectName(task.project_id) }}
-                      </RouterLink>
+                      </button>
+                      <span v-else>{{ task.project_name || reviewProjectName(task.project_id) }}</span>
                     </td>
                     <td>{{ task.assignee_name || store.personName(task.assignee) }}</td>
                     <td>
@@ -1253,9 +1228,15 @@ defineExpose({
                 <tbody>
                   <tr v-for="it in reviewPager.items.value" :key="it.id">
                     <td style="font-weight: 500">
-                      <RouterLink :to="projectDetailLocationFor(it.project_id)">
+                      <button
+                        v-if="isProjectInMeeting(it.project_id)"
+                        type="button"
+                        class="btn-inline-proj"
+                        @click="openProjectInMeeting(it.project_id)"
+                      >
                         {{ reviewProjectName(it.project_id) }}
-                      </RouterLink>
+                      </button>
+                      <span v-else>{{ reviewProjectName(it.project_id) }}</span>
                     </td>
                     <td>
                       <div>{{ it.title }}</div>
@@ -1668,17 +1649,28 @@ defineExpose({
                     >
                       {{ expandedProjects[p.id] ? '收起' : p.meeting_events?.length ? '展开本场事件' : `待办(${p.todos.length})` }}
                     </a>
-                    <RouterLink :to="projectDetailLocationFor(p.id)" class="link">下钻</RouterLink>
-                    <a
-                      :href="projectDetailHrefFor(p.id)"
-                      target="_blank"
-                      rel="noopener"
-                      class="link"
-                      style="margin-right: 0"
-                      title="在新标签页打开项目详情"
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      style="margin-right: 4px"
+                      @click="openProjectInMeeting(p.id)"
                     >
-                      ↗
-                    </a>
+                      会中汇报
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-sm"
+                      :class="{ 'btn-primary': expandedAnalyticsProjects[p.id] }"
+                      @click="toggleProjectAnalytics(p.id)"
+                    >
+                      {{ expandedAnalyticsProjects[p.id] ? '收起分析 ▴' : '待办分析 ▾' }}
+                    </button>
+                  </td>
+                </tr>
+
+                <tr v-if="expandedAnalyticsProjects[p.id]" class="expand-detail-row">
+                  <td colspan="9" style="padding: 12px 16px">
+                    <ProjectSingleAnalyticsPanel :project="p" compact />
                   </td>
                 </tr>
 
@@ -2091,5 +2083,20 @@ defineExpose({
   white-space: pre-wrap;
   word-break: break-word;
   line-height: 1.5;
+}
+
+.btn-inline-proj {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--primary);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+
+.btn-inline-proj:hover {
+  text-decoration: underline;
 }
 </style>

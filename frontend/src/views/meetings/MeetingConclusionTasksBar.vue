@@ -1,6 +1,5 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import { RouterLink } from 'vue-router'
 import AppModal from '@/components/AppModal.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import ConfirmedDateTime from '@/components/ConfirmedDateTime.vue'
@@ -17,7 +16,6 @@ import type {
   WorkItemKind
 } from '@/api/types'
 import { useClientPagination } from '@/composables/useClientPagination'
-import { buildMeetingPath, buildProjectDetailLocation } from '@/router/navigation'
 import { useAppStore } from '@/stores/app'
 import { priorityLabel, shortDate } from '@/utils/format'
 
@@ -141,23 +139,11 @@ function formatTaskExecution(task: MeetingConclusionTask): string {
   return base
 }
 
-function taskDetailLocation(task: MeetingConclusionTask) {
-  const pid = task.project_id || props.project.id
-  const loc = buildProjectDetailLocation(pid, {
-    from: buildMeetingPath(props.meeting.id, {
-      view: props.fromView,
-      p: props.project.id
-    }),
-    mid: props.meeting.id,
-    tab: task.item_kind === 'todo' ? 'milestones' : 'events'
-  })
-  if (task.item_kind !== 'todo' && task.event_id) {
-    return {
-      ...loc,
-      query: { ...loc.query, event: String(task.event_id) }
-    }
-  }
-  return loc
+const expandedTaskKey = ref<string | null>(null)
+
+function toggleExpandedTask(task: MeetingConclusionTask) {
+  const key = taskUniqueKey(task.item_kind, task.todo_id ?? task.id)
+  expandedTaskKey.value = expandedTaskKey.value === key ? null : key
 }
 
 function normalizeSingleLineTitle(raw: string, maxLen: number): string {
@@ -692,13 +678,15 @@ onBeforeUnmount(() => {
           <span class="tag ct-mini-tag" :class="workItemKindTagClass(task.item_kind)">
             {{ workItemKindLabel(task.item_kind) }}
           </span>
-          <RouterLink
+          <button
             v-if="task.status !== 'deleted'"
-            :to="taskDetailLocation(task)"
-            class="ct-task-title"
+            type="button"
+            class="ct-task-title ct-task-btn"
+            :aria-expanded="expandedTaskKey === taskUniqueKey(task.item_kind, task.todo_id ?? task.id)"
+            @click="toggleExpandedTask(task)"
           >
             {{ task.title }}
-          </RouterLink>
+          </button>
           <span v-else class="ct-task-title is-deleted">{{ task.title }}</span>
           <span v-if="task.jira_key" class="tag tag-default ct-mini-tag t-num">
             {{ task.jira_key }}
@@ -738,6 +726,16 @@ onBeforeUnmount(() => {
                   : '取消关联'
             }}
           </button>
+        </div>
+
+        <div
+          v-if="expandedTaskKey === taskUniqueKey(task.item_kind, task.todo_id ?? task.id)"
+          class="ct-inline-detail"
+        >
+          <span>负责人：{{ task.assignee_name || store.personName(task.assignee) }}</span>
+          <span v-if="task.end_date || task.due_date"> · 截止：{{ shortDate(task.end_date || task.due_date) }}</span>
+          <span> · 执行状态：{{ formatTaskExecution(task) }}</span>
+          <span v-if="task.jira_key"> · Jira：{{ task.jira_key }}</span>
         </div>
       </div>
     </div>
@@ -1238,5 +1236,30 @@ onBeforeUnmount(() => {
 .ct-candidate-table th,
 .ct-candidate-table td {
   padding: var(--sp-2) 10px;
+}
+
+.ct-task-btn {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  cursor: pointer;
+  color: var(--primary);
+  font-weight: 500;
+}
+
+.ct-task-btn:hover {
+  text-decoration: underline;
+}
+
+.ct-inline-detail {
+  width: 100%;
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-page);
+  border: 1px solid var(--border-2);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
 }
 </style>

@@ -2,18 +2,22 @@
 import ConfirmedDateTime from '@/components/ConfirmedDateTime.vue'
 import { confirmLinkedCompletion } from '@/stores/jiraCompletion'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import { RouterLink, useRoute } from 'vue-router'
+import { useRoute } from 'vue-router'
 import AppDrawer from '@/components/AppDrawer.vue'
 import AppModal from '@/components/AppModal.vue'
 import AiSummaryTrigger from '@/components/AiSummaryTrigger.vue'
 import MeetingEventList from './MeetingEventList.vue'
 import MeetingConclusionTasksBar from './MeetingConclusionTasksBar.vue'
+import ProjectEventRemediationPanel from '@/views/projects/ProjectEventRemediationPanel.vue'
+import ProjectSingleAnalyticsPanel from '@/views/projects/ProjectSingleAnalyticsPanel.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import JiraStatus from '@/components/JiraStatus.vue'
 import JiraSyncModal from '@/components/JiraSyncModal.vue'
 import ProgressBar from '@/components/ProgressBar.vue'
 import { api, ApiError } from '@/api/client'
 import type {
+  EventRemediationDetail,
+  EventRemediationListItem,
   Meeting,
   MeetingConclusionTask,
   MeetingProject,
@@ -28,7 +32,6 @@ import type {
   WorkItemKind
 } from '@/api/types'
 import { useClientPagination, useKeyedPagination } from '@/composables/useClientPagination'
-import { buildMeetingPath, buildProjectDetailLocation } from '@/router/navigation'
 import { useAppStore } from '@/stores/app'
 import {
   calcRate,
@@ -135,22 +138,137 @@ const isCurrentProjectPresenting = computed(() =>
   Boolean(currentProject.value && props.meeting.current_project_id === currentProject.value.id)
 )
 
-const currentProjectDetailLocation = computed(() => {
-  if (!currentProject.value) return '/projects'
-  return buildProjectDetailLocation(currentProject.value.id, {
-    from: buildMeetingPath(props.meeting.id, {
-      view: 'reporter',
-      p: currentProject.value.id,
-      list: { q: projectSearch.value }
-    }),
-    mid: props.meeting.id
-  })
+// 会中原地展开项目管理分析 & 事件报告评审工作区（取消跳转到项目页打断会议；控制栏默认收起让报告正文上顶）
+const inlineAnalyticsOpen = ref(false)
+const activeMeetingEventId = ref<number | null>(null)
+const eventWorkspaceMode = ref<'workspace' | 'summary'>('workspace')
+const eventControlsExpanded = ref(false)
+const embeddedWorkspaceTab = ref<'report' | 'tasks'>('report')
+const activeEmbeddedEventDetail = ref<EventRemediationDetail | null>(null)
+const allProjectEventsCache = reactive<Record<number, EventRemediationListItem[]>>({})
+const showAllProjectEvents = ref(false)
+const loadingAllProjectEvents = ref(false)
+
+const isCurrentEventProject = computed(() => currentProject.value?.group_kind === 'events')
+const currentMeetingEvents = computed(() => currentProject.value?.meeting_events || [])
+
+const activeMeetingEventSummary = computed(() => {
+  const eid = activeMeetingEventId.value
+  if (!eid) return null
+  return switchableEvents.value.find((ev) => ev.id === eid) || null
 })
 
-function eventDetailLocation(eventId: number) {
-  const location = currentProjectDetailLocation.value
-  if (typeof location === 'string') return location
-  return { ...location, query: { ...location.query, tab: 'events', event: String(eventId) } }
+function onEmbeddedEventDetailLoaded(d: EventRemediationDetail) {
+  if (d.event.id === activeMeetingEventId.value) {
+    activeEmbeddedEventDetail.value = d
+  }
+}
+
+const switchableEvents = computed(() => {
+  const proj = currentProject.value
+  if (!proj || proj.group_kind !== 'events') return []
+  if (showAllProjectEvents.value && allProjectEventsCache[proj.id]) {
+    return allProjectEventsCache[proj.id]!.map((ev) => ({
+      id: ev.id,
+      jira_key: ev.jira_key,
+      level: ev.level,
+      title: ev.title,
+      done: ev.done,
+      total: ev.total,
+      overdue: ev.overdue
+    }))
+  }
+  return currentMeetingEvents.value.map((ev) => ({
+    id: ev.id,
+    jira_key: ev.jira_key,
+    level: ev.level,
+    title: ev.title,
+    done: ev.done,
+    total: ev.total,
+    overdue: ev.overdue
+  }))
+})
+
+async function toggleShowAllProjectEvents() {
+  const proj = currentProject.value
+  if (!proj || proj.group_kind !== 'events') return
+  if (showAllProjectEvents.value) {
+    showAllProjectEvents.value = false
+    if (
+      currentMeetingEvents.value.length > 0 &&
+      !currentMeetingEvents.value.some((e) => e.id === activeMeetingEventId.value)
+    ) {
+      activeMeetingEventId.value = currentMeetingEvents.value[0]!.id
+    }
+    return
+  }
+  showAllProjectEvents.value = true
+  if (allProjectEventsCache[proj.id]) return
+  loadingAllProjectEvents.value = true
+  try {
+    const list = await api.listProjectRemediations(proj.id)
+    allProjectEventsCache[proj.id] = Array.isArray(list) ? list : []
+    if (!activeMeetingEventId.value && allProjectEventsCache[proj.id]!.length > 0) {
+      activeMeetingEventId.value = allProjectEventsCache[proj.id]![0]!.id
+    }
+  } catch (err) {
+    store.notifyError(err, '加载该项目全部事件失败')
+  } finally {
+    loadingAllProjectEvents.value = false
+  }
+}
+
+function openEmbeddedEvent(eventId: number) {
+  activeMeetingEventId.value = eventId
+  eventWorkspaceMode.value = 'workspace'
+}
+
+watch(
+  () => currentProject.value?.id,
+  () => {
+    inlineAnalyticsOpen.value = false
+    showAllProjectEvents.value = false
+    eventWorkspaceMode.value = 'workspace'
+    eventControlsExpanded.value = false
+    embeddedWorkspaceTab.value = 'report'
+    activeEmbeddedEventDetail.value = null
+    const firstEv = currentProject.value?.meeting_events?.[0]
+    activeMeetingEventId.value = firstEv ? firstEv.id : null
+  },
+  { immediate: true }
+)
+
+watch(activeMeetingEventId, (nextId) => {
+  if (!nextId || activeEmbeddedEventDetail.value?.event.id !== nextId) {
+    activeEmbeddedEventDetail.value = null
+  }
+  embeddedWorkspaceTab.value = 'report'
+})
+
+watch(
+  currentMeetingEvents,
+  (list) => {
+    if (!showAllProjectEvents.value && list.length > 0) {
+      if (!activeMeetingEventId.value || !list.some((e) => e.id === activeMeetingEventId.value)) {
+        activeMeetingEventId.value = list[0]!.id
+      }
+    }
+  }
+)
+
+function isProjectInAgenda(pid: number): boolean {
+  return projects.value.some((p) => p.id === pid)
+}
+
+function jumpInMeetingToProject(pid: number, eventId?: number | null) {
+  if (!isProjectInAgenda(pid)) return
+  if (currentProject.value?.id !== pid) {
+    emit('select-project', pid)
+  }
+  if (eventId) {
+    activeMeetingEventId.value = eventId
+    eventWorkspaceMode.value = 'workspace'
+  }
 }
 
 function canInlineCreateJira(todo: Todo): boolean {
@@ -922,12 +1040,90 @@ const filteredConclusionTasks = computed(() => {
   return list
 })
 
+// 事件维护类项目：上期遗留回顾严格限定为「当前选中事件本身的整改待办」，不混入其他项目或其他事件
+interface EventSelfReviewTask {
+  id: number
+  plan: 'short' | 'long'
+  title: string
+  assignee_name: string
+  due_date: string | null
+  done: boolean
+  overdue: boolean
+  block_reason: string
+  jira_key: string | null
+}
+
+const activeEventSelfReviewTasks = computed<EventSelfReviewTask[]>(() => {
+  if (!isCurrentEventProject.value) return []
+  const eid = activeMeetingEventId.value
+  const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' })
+  let raw: Array<{
+    id: number
+    plan: 'short' | 'long'
+    title: string
+    assignee_name?: string
+    assignee?: string
+    due_date?: string | null
+    done?: boolean
+    block_reason?: string
+    jira_key?: string | null
+  }> = []
+  if (activeEmbeddedEventDetail.value && activeEmbeddedEventDetail.value.event.id === eid) {
+    raw = activeEmbeddedEventDetail.value.tasks || []
+  } else {
+    const matched = currentMeetingEvents.value.find((ev) => ev.id === eid) || currentMeetingEvents.value[0]
+    raw = matched?.tasks || []
+  }
+  return raw
+    .map((t) => {
+      const done = Boolean(t.done)
+      const due = t.due_date || null
+      return {
+        id: t.id,
+        plan: t.plan === 'long' ? ('long' as const) : ('short' as const),
+        title: t.title,
+        assignee_name: t.assignee_name || (t.assignee ? store.personName(t.assignee) : '—'),
+        due_date: due,
+        done,
+        overdue: Boolean(!done && due && due < today),
+        block_reason: t.block_reason || '',
+        jira_key: t.jira_key || null
+      }
+    })
+    .sort((a, b) => {
+      const pa = a.plan === 'short' ? 0 : 1
+      const pb = b.plan === 'short' ? 0 : 1
+      if (pa !== pb) return pa - pb
+      return a.id - b.id
+    })
+})
+
+const activeEventSelfReviewStats = computed(() => {
+  const list = activeEventSelfReviewTasks.value
+  const total = list.length
+  const done = list.filter((t) => t.done).length
+  const open = total - done
+  const overdue = list.filter((t) => t.overdue).length
+  return { total, done, open, overdue }
+})
+
+const filteredActiveEventReviewTasks = computed(() => {
+  const list = activeEventSelfReviewTasks.value
+  if (reviewFilter.value === 'done') return list.filter((t) => t.done)
+  if (reviewFilter.value === 'open') return list.filter((t) => !t.done)
+  if (reviewFilter.value === 'overdue') return list.filter((t) => t.overdue)
+  return list
+})
+
+const activeEventReviewPager = useClientPagination(filteredActiveEventReviewTasks, 8)
+
 const reviewPager = useClientPagination(filteredReviewItems, 8)
 const conclusionReviewPager = useClientPagination(filteredConclusionTasks, 8)
 
-watch([reviewMode, reviewScope, reviewFilter, () => currentProject.value?.id], () => {
+watch([reviewMode, reviewScope, reviewFilter, () => currentProject.value?.id, activeMeetingEventId], () => {
   reviewPager.resetPage()
   conclusionReviewPager.resetPage()
+  activeEventReviewPager.resetPage()
 })
 
 watch(
@@ -1008,24 +1204,6 @@ function formatConclusionExecution(task: MeetingConclusionTask): string {
 
   if (task.block_reason) return `${base} · 阻塞：${task.block_reason}`
   return base
-}
-
-function reviewProjectDetailLocation(pid: number, eventId?: number | null) {
-  const loc = buildProjectDetailLocation(pid, {
-    from: buildMeetingPath(props.meeting.id, {
-      view: 'reporter',
-      p: currentProject.value?.id ?? pid,
-      list: { q: projectSearch.value }
-    }),
-    mid: props.meeting.id
-  })
-  if (eventId) {
-    return {
-      ...loc,
-      query: { ...loc.query, tab: 'events', event: String(eventId) }
-    }
-  }
-  return loc
 }
 
 function toggleMsCollapse(msId: number) {
@@ -1840,12 +2018,217 @@ defineExpose({
             {{ currentProject.stats.blocked }} 条
           </b>
         </div>
-        <div style="margin-left: auto; align-self: center">
-          <RouterLink :to="currentProjectDetailLocation" class="btn btn-sm">
-            查看项目详情
-          </RouterLink>
+        <div style="margin-left: auto; align-self: center; display: flex; align-items: center; gap: 8px">
+          <button
+            type="button"
+            class="btn btn-sm"
+            :class="{ 'btn-primary': inlineAnalyticsOpen }"
+            :aria-expanded="inlineAnalyticsOpen"
+            @click="inlineAnalyticsOpen = !inlineAnalyticsOpen"
+          >
+            {{ inlineAnalyticsOpen ? '收起项目分析 ▴' : '项目待办分析 ▾' }}
+          </button>
         </div>
       </div>
+
+      <!-- 会中原地展开项目待办管理分析（无需跳转到项目页） -->
+      <div v-if="inlineAnalyticsOpen" class="panel mb-4">
+        <ProjectSingleAnalyticsPanel :project="currentProject" compact />
+      </div>
+
+      <!-- 事件维护类项目：默认收起冗余操作栏与评审顶条让事件报告直接上顶，点击顶条可一键展开全部控制与评审功能 -->
+      <section v-if="currentProject.group_kind === 'events'" class="panel mb-4 meeting-event-workspace" :class="{ 'is-compact': !eventControlsExpanded }">
+        <!-- 单行精简控制条（常态只占 1 行，点击右侧按钮展开事件切换、流程、质检与评审工具） -->
+        <div class="mew-compact-bar">
+          <div class="flex items-center gap-2 flex-wrap" style="min-width: 0">
+            <span v-if="activeMeetingEventSummary?.level" class="tag tag-warning mew-pill-tag">
+              {{ activeMeetingEventSummary.level }}
+            </span>
+            <span class="t-sm font-medium t-num t-1">
+              {{
+                activeMeetingEventSummary?.jira_key ||
+                (activeMeetingEventId ? `INC-${activeMeetingEventId}` : '未指定事件')
+              }}
+            </span>
+            <span
+              v-if="switchableEvents.length > 1 && !eventControlsExpanded"
+              class="tag tag-default t-num"
+            >
+              共 {{ switchableEvents.length }} 起
+            </span>
+            <div
+              v-if="activeMeetingEventId && eventWorkspaceMode === 'workspace' && !eventControlsExpanded"
+              class="mew-quick-tabs"
+              role="tablist"
+              aria-label="事件报告与待办快速切换"
+            >
+              <button
+                type="button"
+                role="tab"
+                class="mew-qtab"
+                :class="{ active: embeddedWorkspaceTab === 'report' }"
+                :aria-selected="embeddedWorkspaceTab === 'report'"
+                @click="embeddedWorkspaceTab = 'report'"
+              >
+                事件报告
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="mew-qtab"
+                :class="{ active: embeddedWorkspaceTab === 'tasks' }"
+                :aria-selected="embeddedWorkspaceTab === 'tasks'"
+                @click="embeddedWorkspaceTab = 'tasks'"
+              >
+                整改待办
+                <span class="t-num">
+                  ({{
+                    activeEmbeddedEventDetail
+                      ? `${activeEmbeddedEventDetail.tasks.filter((t) => t.done).length}/${activeEmbeddedEventDetail.tasks.length}`
+                      : activeMeetingEventSummary
+                        ? `${activeMeetingEventSummary.done}/${activeMeetingEventSummary.total}`
+                        : '0/0'
+                  }})
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div class="flex items-center gap-2 flex-wrap">
+            <button
+              v-if="!switchableEvents.length && !isEnded"
+              type="button"
+              class="btn btn-sm btn-primary"
+              :disabled="loadingAllProjectEvents"
+              @click="eventControlsExpanded = true; toggleShowAllProjectEvents()"
+            >
+              {{ loadingAllProjectEvents ? '加载中…' : '选择该项目事件' }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              :class="{ 'btn-primary': eventControlsExpanded }"
+              :aria-expanded="eventControlsExpanded"
+              @click="eventControlsExpanded = !eventControlsExpanded"
+            >
+              {{ eventControlsExpanded ? '收起事件工具与评审 ▴' : '事件工具与评审面板 ▾' }}
+            </button>
+          </div>
+        </div>
+
+        <!-- 折叠展开区：事件切换、摘要模式、切换其他事件 -->
+        <div v-if="eventControlsExpanded" class="mew-expanded-controls">
+          <div class="mew-head">
+            <div class="flex items-center gap-2 flex-wrap">
+              <h3 class="t-h3">
+                会中事件评审与整改工作区
+              </h3>
+              <span class="tag tag-processing t-num">
+                {{
+                  currentProject.selected_event_ids?.length
+                    ? `已指定 ${currentMeetingEvents.length} 起`
+                    : `本场 ${currentMeetingEvents.length} 起`
+                }}
+              </span>
+            </div>
+            <div class="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                class="btn btn-sm"
+                :class="{ 'btn-primary': eventWorkspaceMode === 'workspace' }"
+                @click="eventWorkspaceMode = 'workspace'"
+              >
+                事件报告与待办评审
+              </button>
+              <button
+                type="button"
+                class="btn btn-sm"
+                :class="{ 'btn-primary': eventWorkspaceMode === 'summary' }"
+                @click="eventWorkspaceMode = 'summary'"
+              >
+                本场事件摘要 ({{ currentMeetingEvents.length }})
+              </button>
+              <button
+                v-if="!isEnded"
+                type="button"
+                class="btn btn-sm"
+                :disabled="loadingAllProjectEvents"
+                @click="toggleShowAllProjectEvents"
+              >
+                {{
+                  loadingAllProjectEvents
+                    ? '加载中…'
+                    : showAllProjectEvents
+                      ? '仅看本场拉取事件'
+                      : '切换该项目其他事件'
+                }}
+              </button>
+            </div>
+          </div>
+
+          <div
+            v-if="eventWorkspaceMode === 'workspace' && switchableEvents.length > 0"
+            class="mew-event-pills"
+            role="tablist"
+            aria-label="切换会中评审事件"
+          >
+            <button
+              v-for="ev in switchableEvents"
+              :key="ev.id"
+              type="button"
+              role="tab"
+              class="mew-pill"
+              :class="{ active: activeMeetingEventId === ev.id }"
+              :aria-selected="activeMeetingEventId === ev.id"
+              @click="activeMeetingEventId = ev.id"
+            >
+              <span v-if="ev.level" class="tag tag-warning mew-pill-tag">{{ ev.level }}</span>
+              <span v-if="ev.jira_key" class="t-xs t-num mew-pill-key">{{ ev.jira_key }}</span>
+              <span class="mew-pill-title">{{ ev.title }}</span>
+              <span class="tag mew-pill-tag t-num" :class="ev.overdue > 0 ? 'tag-error' : 'tag-default'">
+                {{ ev.done }}/{{ ev.total }}
+              </span>
+            </button>
+          </div>
+        </div>
+
+        <template v-if="eventWorkspaceMode === 'workspace'">
+          <div v-if="!switchableEvents.length" class="t-sm t-3" style="padding: 12px 0">
+            本周期未自动拉取到事件。点击右上角「选择该项目事件」可直接调出该项目下的任意事件进行过会评审。
+          </div>
+
+          <div v-if="activeMeetingEventId" class="mew-embed-body">
+            <ProjectEventRemediationPanel
+              :key="`${currentProject.id}-${activeMeetingEventId}`"
+              :project="currentProject"
+              :selected-event-id="activeMeetingEventId"
+              :live-meeting="meeting.status === 'live' ? meeting : null"
+              :refresh-project="() => emit('refresh-meeting')"
+              :compact-chrome="!eventControlsExpanded"
+              v-model:workspace-tab="embeddedWorkspaceTab"
+              embedded
+              @detail-loaded="onEmbeddedEventDetailLoaded"
+              @select-event="(eid) => { if (eid) activeMeetingEventId = eid }"
+            />
+          </div>
+        </template>
+
+        <MeetingEventList
+          v-else
+          :key="currentProject.id"
+          :events="currentProject.meeting_events"
+        >
+          <template #event-actions="{ event }">
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              @click="openEmbeddedEvent(event.id)"
+            >
+              在会中打开报告与整改待办
+            </button>
+          </template>
+        </MeetingEventList>
+      </section>
 
       <!-- 本期汇报与本项目结论卡片 -->
       <div class="panel mb-4">
@@ -2053,14 +2436,6 @@ defineExpose({
           @refresh-meeting="emit('refresh-meeting')"
         />
       </div>
-
-      <MeetingEventList v-if="currentProject.group_kind === 'events'" :key="currentProject.id" :events="currentProject.meeting_events">
-        <template #event-actions="{ event }">
-          <RouterLink v-if="!isEnded" :to="eventDetailLocation(event.id)" class="btn btn-sm">
-            查看整改待办
-          </RouterLink>
-        </template>
-      </MeetingEventList>
 
       <!-- 结会快照保留已有的里程碑记录 -->
       <div v-if="currentProject.group_kind !== 'events' || (isEnded && (currentProject.milestones?.length || currentProject.todos?.length))" class="panel" style="padding: 0; overflow: hidden">
@@ -2388,9 +2763,129 @@ defineExpose({
         </div>
       </div>
 
-      <!-- 上期遗留回顾（分页，翻页不丢汇报草稿或待办状态） -->
+      <!-- 上期遗留回顾：事件类项目严格仅回顾「当前事件本身的整改待办」，不混入其他项目 -->
       <div
-        v-if="(hasPreviousMeeting && allReviewItems.length > 0) || allReviewConclusionTasks.length > 0"
+        v-if="isCurrentEventProject && activeMeetingEventId"
+        class="panel mt-4"
+        style="padding: 0; overflow: hidden"
+      >
+        <div class="ms-toolbar review-toolbar" @click="reviewExpanded = !reviewExpanded">
+          <div class="flex items-center gap-2" style="flex-wrap: wrap">
+            <span class="t-sm t-3">{{ reviewExpanded ? '▾' : '▸' }}</span>
+            <h3 class="t-h3">上期遗留回顾（仅当前事件）</h3>
+            <span class="tag tag-processing t-num">
+              {{ activeMeetingEventSummary?.jira_key || `INC-${activeMeetingEventId}` }}
+            </span>
+            <span class="tag tag-default t-num">本事件 {{ activeEventSelfReviewStats.total }} 条</span>
+            <span
+              v-if="activeEventSelfReviewStats.open > 0"
+              class="tag tag-warning t-num"
+            >
+              未完成 {{ activeEventSelfReviewStats.open }} 条
+            </span>
+            <span
+              v-if="activeEventSelfReviewStats.overdue > 0"
+              class="tag tag-error t-num"
+            >
+              逾期 {{ activeEventSelfReviewStats.overdue }} 条
+            </span>
+          </div>
+          <div v-if="reviewExpanded" class="flex items-center gap-2" style="flex-wrap: wrap" @click.stop>
+            <select v-model="reviewFilter" class="select review-filter-select" aria-label="事件待办状态筛选">
+              <option value="all">全部状态</option>
+              <option value="open">仍未完成</option>
+              <option value="overdue">其中逾期</option>
+              <option value="done">现已完成</option>
+            </select>
+          </div>
+        </div>
+
+        <div v-show="reviewExpanded">
+          <div
+            v-if="filteredActiveEventReviewTasks.length === 0"
+            class="t-sm t-3"
+            style="padding: var(--sp-4) var(--sp-5)"
+          >
+            {{
+              activeEventSelfReviewTasks.length === 0
+                ? '当前事件暂无整改待办任务'
+                : '当前筛选条件下暂无符合的事件整改待办'
+            }}
+          </div>
+          <template v-else>
+            <div class="table-wrap">
+              <table class="table">
+                <thead>
+                  <tr>
+                    <th style="width: 4em; text-align: center">序号</th>
+                    <th style="width: 6.5em">方案类型</th>
+                    <th>本事件整改待办</th>
+                    <th style="width: 6.5em">跟进人</th>
+                    <th style="width: 7.5em">截止日期</th>
+                    <th style="width: 6.5em">当前状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="(task, idx) in activeEventReviewPager.items.value" :key="task.id">
+                    <td class="t-num t-2" style="text-align: center">
+                      {{ (activeEventReviewPager.page.value - 1) * activeEventReviewPager.pageSize.value + idx + 1 }}
+                    </td>
+                    <td>
+                      <span
+                        class="tag"
+                        :class="task.plan === 'short' ? 'tag-warning' : 'tag-processing'"
+                      >
+                        {{ task.plan === 'short' ? '短期方案' : '长期方案' }}
+                      </span>
+                    </td>
+                    <td>
+                      <div class="flex items-center gap-1" style="flex-wrap: wrap">
+                        <span class="t-1" style="font-weight: 500">{{ task.title }}</span>
+                        <span v-if="task.jira_key" class="tag tag-default my-todo-tag t-num">
+                          {{ task.jira_key }}
+                        </span>
+                      </div>
+                      <div v-if="task.block_reason && !task.done" class="t-xs t-error mt-1">
+                        阻塞：{{ task.block_reason }}
+                      </div>
+                    </td>
+                    <td class="t-sm t-2">{{ task.assignee_name }}</td>
+                    <td
+                      class="t-num t-sm"
+                      :class="{ 't-error': task.overdue }"
+                      :style="{ fontWeight: task.overdue ? 600 : 400 }"
+                    >
+                      {{ shortDate(task.due_date) }}
+                    </td>
+                    <td>
+                      <span
+                        class="tag"
+                        :class="task.done ? 'tag-success' : task.overdue ? 'tag-error' : 'tag-warning'"
+                      >
+                        {{ task.done ? '已完成' : task.overdue ? '已逾期' : '未完成' }}
+                      </span>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div v-if="activeEventReviewPager.totalPages.value > 1" class="panel-pg-footer">
+              <CompactPagination
+                v-model:page="activeEventReviewPager.page.value"
+                v-model:page-size="activeEventReviewPager.pageSize.value"
+                :total="activeEventReviewPager.total.value"
+                :page-sizes="[8, 15, 30]"
+                unit="条"
+                compact
+              />
+            </div>
+          </template>
+        </div>
+      </div>
+
+      <!-- 普通项目上期遗留回顾（分页，翻页不丢汇报草稿或待办状态） -->
+      <div
+        v-else-if="!isCurrentEventProject && ((hasPreviousMeeting && allReviewItems.length > 0) || allReviewConclusionTasks.length > 0)"
         class="panel mt-4"
         style="padding: 0; overflow: hidden"
       >
@@ -2509,14 +3004,17 @@ defineExpose({
                           >
                             {{ conclusionKindLabel(task.item_kind) }}
                           </span>
-                          <RouterLink
-                            v-if="task.status !== 'deleted'"
-                            :to="reviewProjectDetailLocation(task.project_id, task.event_id)"
-                            class="t-1"
-                            style="font-weight: 500"
+                          <button
+                            v-if="task.status !== 'deleted' && isProjectInAgenda(task.project_id)"
+                            type="button"
+                            class="btn-inline-proj t-1"
+                            @click="jumpInMeetingToProject(task.project_id, task.event_id)"
                           >
                             {{ task.title }}
-                          </RouterLink>
+                          </button>
+                          <span v-else-if="task.status !== 'deleted'" class="t-1" style="font-weight: 500">
+                            {{ task.title }}
+                          </span>
                           <span v-else class="t-3" style="text-decoration: line-through">
                             {{ task.title }}
                           </span>
@@ -2535,9 +3033,15 @@ defineExpose({
                         </div>
                       </td>
                       <td v-if="reviewScope === 'all'" class="t-sm t-2">
-                        <RouterLink :to="reviewProjectDetailLocation(task.project_id)">
+                        <button
+                          v-if="isProjectInAgenda(task.project_id)"
+                          type="button"
+                          class="btn-inline-proj"
+                          @click="jumpInMeetingToProject(task.project_id)"
+                        >
                           {{ task.project_name || reviewProjectName(task.project_id) }}
-                        </RouterLink>
+                        </button>
+                        <span v-else>{{ task.project_name || reviewProjectName(task.project_id) }}</span>
                       </td>
                       <td class="t-sm t-2">
                         {{ task.assignee_name || store.personName(task.assignee) }}
@@ -3479,5 +3983,123 @@ defineExpose({
     flex-wrap: wrap;
     gap: 4px 8px;
   }
+}
+
+.meeting-event-workspace {
+  border-left: 3px solid var(--primary);
+}
+.meeting-event-workspace.is-compact {
+  padding-top: var(--sp-3);
+}
+.mew-compact-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-bottom: var(--sp-2);
+  border-bottom: 1px solid var(--border-2);
+}
+.mew-quick-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-page);
+}
+.mew-qtab {
+  border: 0;
+  background: transparent;
+  padding: 3px 10px;
+  border-radius: calc(var(--radius) - 2px);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s;
+}
+.mew-qtab:hover {
+  color: var(--text-1);
+}
+.mew-qtab.active {
+  background: var(--bg-card);
+  color: var(--primary-active);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+.mew-expanded-controls {
+  margin-top: var(--sp-3);
+}
+.mew-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: var(--sp-3);
+}
+.mew-event-pills {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-bottom: var(--sp-3);
+  border-bottom: 1px solid var(--border-2);
+  margin-bottom: var(--sp-3);
+}
+.mew-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 6px 11px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-page);
+  color: var(--text-1);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+.mew-pill:hover {
+  border-color: var(--primary);
+  background: var(--primary-bg);
+}
+.mew-pill.active {
+  border-color: var(--primary);
+  background: var(--primary-bg);
+  box-shadow: 0 0 0 2px rgba(22, 119, 255, 0.18);
+  font-weight: 600;
+}
+.mew-pill-key {
+  color: var(--primary-active);
+  font-weight: 600;
+}
+.mew-pill-title {
+  max-width: 300px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.mew-pill-tag {
+  font-size: 11px;
+  padding: 0 5px;
+}
+.mew-embed-body {
+  margin-top: var(--sp-2);
+}
+.btn-inline-proj {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--primary);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+.btn-inline-proj:hover {
+  text-decoration: underline;
 }
 </style>

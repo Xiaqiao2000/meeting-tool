@@ -1,20 +1,21 @@
 <script setup lang="ts">
 import ResponsiveTable from '@/components/ResponsiveTable.vue'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import CompactPagination from '@/components/CompactPagination.vue'
+import JiraStatus from '@/components/JiraStatus.vue'
 import ProgressBar from '@/components/ProgressBar.vue'
 import { api, ApiError } from '@/api/client'
 import type {
   AnalyticsLoadItem,
   AnalyticsOverviewResponse,
   AnalyticsProjectItem,
-  ProjectHealthLevel
+  ProjectHealthLevel,
+  WorkItem
 } from '@/api/types'
 import { useClientPagination } from '@/composables/useClientPagination'
-import { buildProjectDetailLocation } from '@/router/navigation'
 import { useAppStore } from '@/stores/app'
-import { calcRate } from '@/utils/format'
+import { beijingTodayIso } from '@/utils/dateRangeFilter'
+import { calcRate, priorityLabel, priorityTagClass, shortDate, todoStatusMeta } from '@/utils/format'
 
 type TableHealthFilter = '' | 'abnormal' | ProjectHealthLevel
 
@@ -33,8 +34,6 @@ const emit = defineEmits<{
 }>()
 
 const store = useAppStore()
-const route = useRoute()
-const router = useRouter()
 
 const loading = ref(true)
 const refreshing = ref(false)
@@ -228,16 +227,247 @@ const maxLoadOpen = computed(() => {
   return Math.max(1, max)
 })
 
-function goMemberTodos(assignee: string) {
-  if (!assignee) return
-  void router.push({
-    path: '/todos',
-    query: {
-      scope: 'all',
-      filter: 'pending',
-      assignee
+// ==================== 原地展开任务明细（取消跳转到项目页/待办页） ====================
+type InlineTaskFilter = 'all' | 'open' | 'overdue' | 'blocked' | 'due_soon' | 'normal' | 'done'
+
+const todayIso = computed(() => beijingTodayIso())
+
+function addDaysIso(isoDate: string, days: number): string {
+  const parts = isoDate.split('-').map(Number)
+  if (parts.length !== 3 || parts.some(Number.isNaN)) return isoDate
+  const d = new Date(Date.UTC(parts[0]!, parts[1]! - 1, parts[2]! + days))
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`
+}
+
+const dueSoonEndIso = computed(() => addDaysIso(todayIso.value, 3))
+
+function workDueOf(w: WorkItem): string | null {
+  return w.end_date || w.due_date || null
+}
+
+function isWorkDone(w: WorkItem): boolean {
+  return w.status === 'done'
+}
+
+function isWorkOverdue(w: WorkItem): boolean {
+  if (isWorkDone(w)) return false
+  if (w.overdue) return true
+  const due = workDueOf(w)
+  return Boolean(due && due < todayIso.value)
+}
+
+function isWorkBlocked(w: WorkItem): boolean {
+  return !isWorkDone(w) && Boolean(w.block_reason && w.block_reason.trim())
+}
+
+function isWorkDueSoon(w: WorkItem): boolean {
+  if (isWorkDone(w) || isWorkOverdue(w)) return false
+  const due = workDueOf(w)
+  return Boolean(due && due >= todayIso.value && due <= dueSoonEndIso.value)
+}
+
+function isWorkNormalOpen(w: WorkItem): boolean {
+  return !isWorkDone(w) && !isWorkOverdue(w) && !isWorkBlocked(w) && !isWorkDueSoon(w)
+}
+
+function workStatusBadge(w: WorkItem): { label: string; cls: string } {
+  if (isWorkDone(w)) return { label: '已完成', cls: 'tag-success' }
+  if (isWorkOverdue(w)) return { label: '已逾期', cls: 'tag-error' }
+  if (isWorkBlocked(w)) return { label: '阻塞中', cls: 'tag-warning' }
+  if (isWorkDueSoon(w)) return { label: '临期', cls: 'tag-warning' }
+  const m = todoStatusMeta(w)
+  return { label: m.label, cls: m.cls }
+}
+
+function workKindLabel(kind: WorkItem['item_kind']): string {
+  if (kind === 'short_remediation') return '短期整改'
+  if (kind === 'long_remediation') return '长期整改'
+  return '待办'
+}
+
+function summarizeTasks(list: WorkItem[]) {
+  let done = 0
+  let overdue = 0
+  let blocked = 0
+  let dueSoon = 0
+  let normal = 0
+  for (const w of list) {
+    if (isWorkDone(w)) done++
+    else {
+      if (isWorkOverdue(w)) overdue++
+      if (isWorkBlocked(w)) blocked++
+      if (isWorkDueSoon(w)) dueSoon++
+      if (isWorkNormalOpen(w)) normal++
     }
-  })
+  }
+  return { total: list.length, open: list.length - done, done, overdue, blocked, dueSoon, normal }
+}
+
+function filterTasksByMode(list: WorkItem[], mode: InlineTaskFilter): WorkItem[] {
+  const rank = (w: WorkItem) => {
+    if (isWorkOverdue(w)) return 0
+    if (isWorkBlocked(w)) return 1
+    if (isWorkDueSoon(w)) return 2
+    if (!isWorkDone(w)) return 3
+    return 4
+  }
+  return list
+    .filter((w) => {
+      if (mode === 'open') return !isWorkDone(w)
+      if (mode === 'overdue') return isWorkOverdue(w)
+      if (mode === 'blocked') return isWorkBlocked(w)
+      if (mode === 'due_soon') return isWorkDueSoon(w)
+      if (mode === 'normal') return isWorkNormalOpen(w)
+      if (mode === 'done') return isWorkDone(w)
+      return true
+    })
+    .slice()
+    .sort((a, b) => rank(a) - rank(b) || (workDueOf(a) || '9999-12-31').localeCompare(workDueOf(b) || '9999-12-31'))
+}
+
+// 项目健康度明细原地展开状态（Req 4）
+const expandedProjectIds = ref<Set<number>>(new Set())
+const projectTaskFilter = reactive<Record<number, InlineTaskFilter>>({})
+const projectTasksCache = reactive<Record<number, WorkItem[]>>({})
+const projectTasksLoading = reactive<Record<number, boolean>>({})
+const projectTasksError = reactive<Record<number, string>>({})
+
+async function ensureProjectTasks(projectId: number, force = false) {
+  if (!force && projectTasksCache[projectId]) return
+  if (projectTasksLoading[projectId]) return
+  projectTasksLoading[projectId] = true
+  projectTasksError[projectId] = ''
+  try {
+    const rows = await api.listWorkItems({ scope: 'all', project_id: projectId })
+    projectTasksCache[projectId] = Array.isArray(rows) ? rows : []
+  } catch (err) {
+    projectTasksError[projectId] = err instanceof ApiError && err.message ? err.message : '加载项目待办失败'
+  } finally {
+    projectTasksLoading[projectId] = false
+  }
+}
+
+function toggleProjectExpand(projectId: number) {
+  const next = new Set(expandedProjectIds.value)
+  if (next.has(projectId)) {
+    next.delete(projectId)
+  } else {
+    next.add(projectId)
+    if (!projectTaskFilter[projectId]) projectTaskFilter[projectId] = 'open'
+    void ensureProjectTasks(projectId)
+  }
+  expandedProjectIds.value = next
+}
+
+// 成员负载排行原地展开 + 悬停预览（Req 5）
+const expandedMemberIds = ref<Set<string>>(new Set())
+const memberTaskFilter = reactive<Record<string, InlineTaskFilter>>({})
+const memberTasksCache = reactive<Record<string, WorkItem[]>>({})
+const memberTasksLoading = reactive<Record<string, boolean>>({})
+const memberTasksError = reactive<Record<string, string>>({})
+const hoveredMemberId = ref<string | null>(null)
+let hoverTimer: ReturnType<typeof setTimeout> | null = null
+
+async function ensureMemberTasks(assignee: string, force = false) {
+  if (!assignee) return
+  if (!force && memberTasksCache[assignee]) return
+  if (memberTasksLoading[assignee]) return
+  memberTasksLoading[assignee] = true
+  memberTasksError[assignee] = ''
+  try {
+    const rows = await api.listWorkItems({ scope: 'all', assignee })
+    memberTasksCache[assignee] = Array.isArray(rows) ? rows : []
+  } catch (err) {
+    memberTasksError[assignee] = err instanceof ApiError && err.message ? err.message : '加载成员待办失败'
+  } finally {
+    memberTasksLoading[assignee] = false
+  }
+}
+
+function toggleMemberExpand(assignee: string) {
+  if (!assignee) return
+  const next = new Set(expandedMemberIds.value)
+  if (next.has(assignee)) {
+    next.delete(assignee)
+  } else {
+    next.add(assignee)
+    if (!memberTaskFilter[assignee]) memberTaskFilter[assignee] = 'open'
+    void ensureMemberTasks(assignee)
+  }
+  expandedMemberIds.value = next
+}
+
+function onMemberHoverStart(assignee: string) {
+  if (!assignee) return
+  if (hoverTimer) clearTimeout(hoverTimer)
+  hoveredMemberId.value = assignee
+  void ensureMemberTasks(assignee)
+}
+
+function onMemberHoverEnd(assignee: string) {
+  if (hoverTimer) clearTimeout(hoverTimer)
+  hoverTimer = setTimeout(() => {
+    if (hoveredMemberId.value === assignee) hoveredMemberId.value = null
+  }, 160)
+}
+
+// 逾期事项分布 / 长期未更新项目 / 事件整改清单 / 重复故障 原地展开（Req 8）
+const overdueInlineOpen = ref(false)
+const overdueInlineLoading = ref(false)
+const overdueInlineItems = ref<WorkItem[]>([])
+
+async function toggleOverdueInline() {
+  overdueInlineOpen.value = !overdueInlineOpen.value
+  if (!overdueInlineOpen.value) return
+  if (overdueInlineItems.value.length > 0 || overdueInlineLoading.value) return
+  overdueInlineLoading.value = true
+  try {
+    const rows = await api.listWorkItems({ scope: 'all', filter: 'overdue' })
+    overdueInlineItems.value = Array.isArray(rows) ? rows : []
+  } finally {
+    overdueInlineLoading.value = false
+  }
+}
+
+const expandedStaleIds = ref<Set<number>>(new Set())
+function toggleStaleProjectExpand(projectId: number) {
+  const next = new Set(expandedStaleIds.value)
+  if (next.has(projectId)) next.delete(projectId)
+  else {
+    next.add(projectId)
+    void ensureProjectTasks(projectId)
+  }
+  expandedStaleIds.value = next
+}
+
+const remediationInlineKind = ref<'short_remediation' | 'long_remediation' | null>(null)
+const remediationInlineCache = reactive<Record<string, WorkItem[]>>({})
+const remediationInlineLoading = ref(false)
+
+async function toggleRemediationInline(kind: 'short_remediation' | 'long_remediation') {
+  if (remediationInlineKind.value === kind) {
+    remediationInlineKind.value = null
+    return
+  }
+  remediationInlineKind.value = kind
+  if (remediationInlineCache[kind]) return
+  remediationInlineLoading.value = true
+  try {
+    const rows = await api.listWorkItems({ scope: 'all', kind })
+    remediationInlineCache[kind] = Array.isArray(rows) ? rows : []
+  } finally {
+    remediationInlineLoading.value = false
+  }
+}
+
+const expandedIncidentProjKey = ref<string | null>(null)
+function toggleIncidentProjectExpand(key: string, projectId: number) {
+  if (expandedIncidentProjKey.value === key) {
+    expandedIncidentProjKey.value = null
+    return
+  }
+  expandedIncidentProjKey.value = key
+  void ensureProjectTasks(projectId)
 }
 
 // ==================== 逾期事项分布 ====================
@@ -284,14 +514,6 @@ const remediationSummary = computed(() => {
   }
 })
 
-function openProjectDetail(projectId: number, tab?: string) {
-  const loc = buildProjectDetailLocation(projectId, {
-    from: route.fullPath,
-    tab: tab || null
-  })
-  void router.push(loc)
-}
-
 function formatDaysSinceUpdate(days: number | null | undefined): string {
   if (days === null || days === undefined) return '—'
   if (days <= 0) return '今天'
@@ -308,6 +530,16 @@ function clearSnapshot() {
   snapshotUserId.value = ''
   errorMsg.value = ''
   staleWarning.value = ''
+  expandedProjectIds.value = new Set()
+  expandedMemberIds.value = new Set()
+  expandedStaleIds.value = new Set()
+  overdueInlineOpen.value = false
+  overdueInlineItems.value = []
+  remediationInlineKind.value = null
+  expandedIncidentProjKey.value = null
+  for (const k of Object.keys(projectTasksCache)) delete projectTasksCache[Number(k)]
+  for (const k of Object.keys(memberTasksCache)) delete memberTasksCache[k]
+  for (const k of Object.keys(remediationInlineCache)) delete remediationInlineCache[k]
   projectPager.resetPage()
 }
 
@@ -413,6 +645,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   unmounted = true
   loadSeq += 1
+  if (hoverTimer) clearTimeout(hoverTimer)
   if (activeController) {
     activeController.abort()
     activeController = null
@@ -615,66 +848,196 @@ onBeforeUnmount(() => {
                 </tr>
               </thead>
               <tbody>
-                <tr
-                  v-for="proj in projectPager.items.value"
-                  :key="proj.id"
-                  class="clickable-row"
-                  @click="openProjectDetail(proj.id)"
-                >
-                  <td class="col-ap-name">
-                    <span class="ap-proj-link">{{ proj.name }}</span>
-                  </td>
-                  <td class="col-ap-health">
-                    <span class="hk-badge" :class="`hb-${proj.health}`">
-                      <span class="health-dot" :class="`hd-${proj.health}`" aria-hidden="true" />
-                      <span>{{ healthMetaOf(proj.health).label }}</span>
-                    </span>
-                  </td>
-                  <td class="col-ap-reasons">
-                    <div
-                      v-if="proj.health_reasons && proj.health_reasons.length > 0"
-                      class="reason-tags"
-                    >
-                      <span
-                        v-for="(reason, rIdx) in proj.health_reasons"
-                        :key="rIdx"
-                        class="reason-pill"
-                      >
-                        {{ reason }}
+                <template v-for="proj in projectPager.items.value" :key="proj.id">
+                  <tr
+                    class="clickable-row"
+                    :class="{ 'is-expanded': expandedProjectIds.has(proj.id) }"
+                    :aria-expanded="expandedProjectIds.has(proj.id)"
+                    @click="toggleProjectExpand(proj.id)"
+                  >
+                    <td class="col-ap-name">
+                      <span class="ap-expand-caret" aria-hidden="true">
+                        {{ expandedProjectIds.has(proj.id) ? '▾' : '▸' }}
                       </span>
-                    </div>
-                    <span v-else class="t-xs t-3">进度正常，无明显异常</span>
-                  </td>
-                  <td class="col-ap-stale t-num">
-                    <span
-                      :class="{
-                        'stale-warn':
-                          proj.days_since_update !== null && proj.days_since_update >= 14
-                      }"
-                    >
-                      {{ formatDaysSinceUpdate(proj.days_since_update) }}
-                    </span>
-                  </td>
-                  <td class="col-ap-num t-num">
-                    <b>{{ Math.max(0, proj.total - proj.done) }}</b>
-                    <span class="t-3"> / {{ proj.total }}</span>
-                    <span v-if="proj.due_soon > 0" class="due-soon-tip">
-                      · 临期 {{ proj.due_soon }}
-                    </span>
-                  </td>
-                  <td class="col-ap-risk t-num">
-                    <span :class="{ 't-error font-semibold': proj.overdue > 0 }">
-                      逾期 {{ proj.overdue }}
-                    </span>
-                    <span class="t-4"> / </span>
-                    <span :class="{ 'blocked-warn font-semibold': proj.blocked > 0 }">
-                      阻塞 {{ proj.blocked }}
-                    </span>
-                  </td>
-                  <td class="col-ap-rate">
-                    <ProgressBar :rate="proj.rate" width="46px" />
-                  </td>
-                </tr>
+                      <span class="ap-proj-link">{{ proj.name }}</span>
+                    </td>
+                    <td class="col-ap-health">
+                      <span class="hk-badge" :class="`hb-${proj.health}`">
+                        <span class="health-dot" :class="`hd-${proj.health}`" aria-hidden="true" />
+                        <span>{{ healthMetaOf(proj.health).label }}</span>
+                      </span>
+                    </td>
+                    <td class="col-ap-reasons">
+                      <div
+                        v-if="proj.health_reasons && proj.health_reasons.length > 0"
+                        class="reason-tags"
+                      >
+                        <span
+                          v-for="(reason, rIdx) in proj.health_reasons"
+                          :key="rIdx"
+                          class="reason-pill"
+                        >
+                          {{ reason }}
+                        </span>
+                      </div>
+                      <span v-else class="t-xs t-3">进度正常，无明显异常</span>
+                    </td>
+                    <td class="col-ap-stale t-num">
+                      <span
+                        :class="{
+                          'stale-warn':
+                            proj.days_since_update !== null && proj.days_since_update >= 14
+                        }"
+                      >
+                        {{ formatDaysSinceUpdate(proj.days_since_update) }}
+                      </span>
+                    </td>
+                    <td class="col-ap-num t-num">
+                      <b>{{ Math.max(0, proj.total - proj.done) }}</b>
+                      <span class="t-3"> / {{ proj.total }}</span>
+                      <span v-if="proj.due_soon > 0" class="due-soon-tip">
+                        · 临期 {{ proj.due_soon }}
+                      </span>
+                    </td>
+                    <td class="col-ap-risk t-num">
+                      <span :class="{ 't-error font-semibold': proj.overdue > 0 }">
+                        逾期 {{ proj.overdue }}
+                      </span>
+                      <span class="t-4"> / </span>
+                      <span :class="{ 'blocked-warn font-semibold': proj.blocked > 0 }">
+                        阻塞 {{ proj.blocked }}
+                      </span>
+                    </td>
+                    <td class="col-ap-rate">
+                      <ProgressBar :rate="proj.rate" width="46px" />
+                    </td>
+                  </tr>
+
+                  <!-- 原地可隐藏项目待办状态明细（不跳离管理分析页） -->
+                  <tr v-if="expandedProjectIds.has(proj.id)" class="ap-inline-row">
+                    <td colspan="7" class="ap-inline-cell">
+                      <div class="ap-inline-panel" @click.stop>
+                        <div class="ap-inline-hd">
+                          <div class="chip-group" role="group" :aria-label="`${proj.name} 待办状态筛选`">
+                            <button
+                              type="button"
+                              class="chip chip-xs"
+                              :class="{ active: (projectTaskFilter[proj.id] || 'open') === 'open' }"
+                              @click="projectTaskFilter[proj.id] = 'open'"
+                            >
+                              未完成 ({{ summarizeTasks(projectTasksCache[proj.id] || []).open }})
+                            </button>
+                            <button
+                              type="button"
+                              class="chip chip-xs"
+                              :class="{ active: projectTaskFilter[proj.id] === 'overdue' }"
+                              @click="projectTaskFilter[proj.id] = 'overdue'"
+                            >
+                              逾期 ({{ summarizeTasks(projectTasksCache[proj.id] || []).overdue }})
+                            </button>
+                            <button
+                              type="button"
+                              class="chip chip-xs"
+                              :class="{ active: projectTaskFilter[proj.id] === 'blocked' }"
+                              @click="projectTaskFilter[proj.id] = 'blocked'"
+                            >
+                              阻塞 ({{ summarizeTasks(projectTasksCache[proj.id] || []).blocked }})
+                            </button>
+                            <button
+                              type="button"
+                              class="chip chip-xs"
+                              :class="{ active: projectTaskFilter[proj.id] === 'due_soon' }"
+                              @click="projectTaskFilter[proj.id] = 'due_soon'"
+                            >
+                              临期 ({{ summarizeTasks(projectTasksCache[proj.id] || []).dueSoon }})
+                            </button>
+                            <button
+                              type="button"
+                              class="chip chip-xs"
+                              :class="{ active: projectTaskFilter[proj.id] === 'normal' }"
+                              @click="projectTaskFilter[proj.id] = 'normal'"
+                            >
+                              正常推进 ({{ summarizeTasks(projectTasksCache[proj.id] || []).normal }})
+                            </button>
+                            <button
+                              type="button"
+                              class="chip chip-xs"
+                              :class="{ active: projectTaskFilter[proj.id] === 'done' }"
+                              @click="projectTaskFilter[proj.id] = 'done'"
+                            >
+                              已完成 ({{ summarizeTasks(projectTasksCache[proj.id] || []).done }})
+                            </button>
+                            <button
+                              type="button"
+                              class="chip chip-xs"
+                              :class="{ active: projectTaskFilter[proj.id] === 'all' }"
+                              @click="projectTaskFilter[proj.id] = 'all'"
+                            >
+                              全部 ({{ summarizeTasks(projectTasksCache[proj.id] || []).total }})
+                            </button>
+                          </div>
+                          <div class="flex items-center gap-2">
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              :disabled="projectTasksLoading[proj.id]"
+                              @click="ensureProjectTasks(proj.id, true)"
+                            >
+                              刷新
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-sm"
+                              @click="toggleProjectExpand(proj.id)"
+                            >
+                              收起 ▴
+                            </button>
+                          </div>
+                        </div>
+
+                        <div v-if="projectTasksLoading[proj.id]" class="t-xs t-3" style="padding: 10px 4px">
+                          正在加载「{{ proj.name }}」待办状态…
+                        </div>
+                        <div v-else-if="projectTasksError[proj.id]" class="t-xs t-error" style="padding: 10px 4px">
+                          {{ projectTasksError[proj.id] }}
+                        </div>
+                        <div
+                          v-else-if="filterTasksByMode(projectTasksCache[proj.id] || [], projectTaskFilter[proj.id] || 'open').length === 0"
+                          class="t-xs t-3"
+                          style="padding: 10px 4px"
+                        >
+                          当前状态下暂无待办事项
+                        </div>
+                        <div v-else class="ap-inline-list">
+                          <div
+                            v-for="task in filterTasksByMode(projectTasksCache[proj.id] || [], projectTaskFilter[proj.id] || 'open')"
+                            :key="`${task.item_kind}-${task.id}`"
+                            class="ap-inline-task"
+                          >
+                            <span class="tag ap-mini-tag" :class="workStatusBadge(task).cls">
+                              {{ workStatusBadge(task).label }}
+                            </span>
+                            <span v-if="task.item_kind !== 'todo'" class="tag tag-default ap-mini-tag">
+                              {{ workKindLabel(task.item_kind) }}
+                            </span>
+                            <span class="tag ap-mini-tag" :class="priorityTagClass(task.priority)">
+                              {{ priorityLabel(task.priority) }}
+                            </span>
+                            <span class="ap-task-title" :title="task.title">{{ task.title }}</span>
+                            <span v-if="task.block_reason && !isWorkDone(task)" class="t-xs t-error">
+                              阻塞：{{ task.block_reason }}
+                            </span>
+                            <span class="t-xs t-2">{{ task.assignee_name || store.personName(task.assignee) }}</span>
+                            <span class="t-xs t-num" :class="isWorkOverdue(task) ? 't-error' : 't-3'">
+                              {{ workDueOf(task) ? `截止 ${shortDate(workDueOf(task))}` : '未排期' }}
+                            </span>
+                            <JiraStatus v-if="task.jira_key || task.sync_state !== 'unlinked'" :item="task" />
+                          </div>
+                        </div>
+                      </div>
+                    </td>
+                  </tr>
+                </template>
               </tbody>
             </ResponsiveTable>
           </div>
@@ -766,7 +1129,7 @@ onBeforeUnmount(() => {
           <div class="ac-hd">
             <div>
               <h3 id="analytics-load-heading">成员任务负载排行</h3>
-              <div class="t-xs t-3 mt-1">点击成员查看其全部未完成事项。逾期和阻塞可重叠。</div>
+              <div class="t-xs t-3 mt-1">悬停可速览任务状态，点击成员原地展开/收起全部待办（不跳转）。逾期和阻塞可重叠。</div>
             </div>
             <div class="chart-legend t-xs t-2">
               <span class="legend-item">
@@ -783,34 +1146,163 @@ onBeforeUnmount(() => {
 
           <div v-if="sortedLoadRows.length === 0" class="ac-empty">当前暂无在制任务负载</div>
           <div v-else class="load-list">
-            <button
+            <div
               v-for="(member, idx) in sortedLoadRows"
               :key="member.assignee || idx"
-              type="button"
-              class="load-row"
-              @click="goMemberTodos(member.assignee)"
+              class="load-item-wrap"
+              @mouseenter="onMemberHoverStart(member.assignee)"
+              @mouseleave="onMemberHoverEnd(member.assignee)"
             >
-              <div class="load-head">
-                <span class="load-rank t-num" :class="{ top: idx < 3 }">{{ idx + 1 }}</span>
-                <span class="load-name ellipsis">
-                  {{ member.name || store.personName(member.assignee) }}
-                </span>
-                <span class="load-metrics t-num">
-                  <span>在制 <b>{{ member.open }}</b></span>
-                  <span :class="{ 't-error font-semibold': member.overdue > 0 }">
-                    逾期 {{ member.overdue }}
+              <button
+                type="button"
+                class="load-row"
+                :class="{ 'is-expanded': expandedMemberIds.has(member.assignee) }"
+                :aria-expanded="expandedMemberIds.has(member.assignee)"
+                @focus="onMemberHoverStart(member.assignee)"
+                @blur="onMemberHoverEnd(member.assignee)"
+                @click="toggleMemberExpand(member.assignee)"
+              >
+                <div class="load-head">
+                  <span class="load-rank t-num" :class="{ top: idx < 3 }">{{ idx + 1 }}</span>
+                  <span class="load-name ellipsis">
+                    {{ member.name || store.personName(member.assignee) }}
                   </span>
-                  <span :class="{ 'blocked-warn font-semibold': member.blocked > 0 }">
-                    阻塞 {{ member.blocked }}
+                  <span class="load-metrics t-num">
+                    <span>在制 <b>{{ member.open }}</b></span>
+                    <span :class="{ 't-error font-semibold': member.overdue > 0 }">
+                      逾期 {{ member.overdue }}
+                    </span>
+                    <span :class="{ 'blocked-warn font-semibold': member.blocked > 0 }">
+                      阻塞 {{ member.blocked }}
+                    </span>
+                    <span class="t-xs t-primary">
+                      {{ expandedMemberIds.has(member.assignee) ? '收起 ▴' : '展开 ▾' }}
+                    </span>
                   </span>
-                </span>
+                </div>
+                <div class="load-bar-outer" aria-hidden="true">
+                  <span class="swatch-rate" :style="{ width: `${member.open / maxLoadOpen * 100}%` }" />
+                  <span class="swatch-overdue" :style="{ width: `${member.overdue / maxLoadOpen * 100}%` }" />
+                  <span class="swatch-blocked" :style="{ width: `${member.blocked / maxLoadOpen * 100}%` }" />
+                </div>
+              </button>
+
+              <!-- 悬停速览卡（未展开时鼠标悬停立即展示任务状态摘要，无需点击跳转） -->
+              <div
+                v-if="hoveredMemberId === member.assignee && !expandedMemberIds.has(member.assignee)"
+                class="load-hover-preview"
+                role="region"
+                :aria-label="`${member.name || member.assignee} 任务状态速览`"
+              >
+                <div v-if="memberTasksLoading[member.assignee]" class="t-xs t-3">正在读取任务状态…</div>
+                <template v-else>
+                  <div class="flex items-center gap-2 flex-wrap mb-1">
+                    <span class="tag tag-error ap-mini-tag">逾期 {{ summarizeTasks(memberTasksCache[member.assignee] || []).overdue }}</span>
+                    <span class="tag tag-warning ap-mini-tag">阻塞 {{ summarizeTasks(memberTasksCache[member.assignee] || []).blocked }}</span>
+                    <span class="tag tag-warning ap-mini-tag">临期 {{ summarizeTasks(memberTasksCache[member.assignee] || []).dueSoon }}</span>
+                    <span class="tag tag-processing ap-mini-tag">正常 {{ summarizeTasks(memberTasksCache[member.assignee] || []).normal }}</span>
+                    <span class="t-xs t-3" style="margin-left: auto">点击展开全部</span>
+                  </div>
+                  <div
+                    v-for="task in filterTasksByMode(memberTasksCache[member.assignee] || [], 'open').slice(0, 4)"
+                    :key="`hv-${task.item_kind}-${task.id}`"
+                    class="load-hover-line"
+                  >
+                    <span class="tag ap-mini-tag" :class="workStatusBadge(task).cls">{{ workStatusBadge(task).label }}</span>
+                    <span class="ellipsis t-xs t-1" style="flex: 1">{{ task.title }}</span>
+                    <span class="t-xs t-3 t-num">{{ workDueOf(task) ? shortDate(workDueOf(task)) : '未排期' }}</span>
+                  </div>
+                </template>
               </div>
-              <div class="load-bar-outer" aria-hidden="true">
-                <span class="swatch-rate" :style="{ width: `${member.open / maxLoadOpen * 100}%` }" />
-                <span class="swatch-overdue" :style="{ width: `${member.overdue / maxLoadOpen * 100}%` }" />
-                <span class="swatch-blocked" :style="{ width: `${member.blocked / maxLoadOpen * 100}%` }" />
+
+              <!-- 点击原地展开成员全部待办（不跳离评审页） -->
+              <div v-if="expandedMemberIds.has(member.assignee)" class="load-inline-panel">
+                <div class="ap-inline-hd">
+                  <div class="chip-group">
+                    <button
+                      type="button"
+                      class="chip chip-xs"
+                      :class="{ active: (memberTaskFilter[member.assignee] || 'open') === 'open' }"
+                      @click="memberTaskFilter[member.assignee] = 'open'"
+                    >
+                      未完成 ({{ summarizeTasks(memberTasksCache[member.assignee] || []).open }})
+                    </button>
+                    <button
+                      type="button"
+                      class="chip chip-xs"
+                      :class="{ active: memberTaskFilter[member.assignee] === 'overdue' }"
+                      @click="memberTaskFilter[member.assignee] = 'overdue'"
+                    >
+                      逾期 ({{ summarizeTasks(memberTasksCache[member.assignee] || []).overdue }})
+                    </button>
+                    <button
+                      type="button"
+                      class="chip chip-xs"
+                      :class="{ active: memberTaskFilter[member.assignee] === 'blocked' }"
+                      @click="memberTaskFilter[member.assignee] = 'blocked'"
+                    >
+                      阻塞 ({{ summarizeTasks(memberTasksCache[member.assignee] || []).blocked }})
+                    </button>
+                    <button
+                      type="button"
+                      class="chip chip-xs"
+                      :class="{ active: memberTaskFilter[member.assignee] === 'due_soon' }"
+                      @click="memberTaskFilter[member.assignee] = 'due_soon'"
+                    >
+                      临期 ({{ summarizeTasks(memberTasksCache[member.assignee] || []).dueSoon }})
+                    </button>
+                    <button
+                      type="button"
+                      class="chip chip-xs"
+                      :class="{ active: memberTaskFilter[member.assignee] === 'normal' }"
+                      @click="memberTaskFilter[member.assignee] = 'normal'"
+                    >
+                      正常 ({{ summarizeTasks(memberTasksCache[member.assignee] || []).normal }})
+                    </button>
+                    <button
+                      type="button"
+                      class="chip chip-xs"
+                      :class="{ active: memberTaskFilter[member.assignee] === 'done' }"
+                      @click="memberTaskFilter[member.assignee] = 'done'"
+                    >
+                      已完成 ({{ summarizeTasks(memberTasksCache[member.assignee] || []).done }})
+                    </button>
+                  </div>
+                </div>
+                <div v-if="memberTasksLoading[member.assignee]" class="t-xs t-3" style="padding: 8px 2px">
+                  正在加载成员待办…
+                </div>
+                <div v-else-if="memberTasksError[member.assignee]" class="t-xs t-error" style="padding: 8px 2px">
+                  {{ memberTasksError[member.assignee] }}
+                </div>
+                <div
+                  v-else-if="filterTasksByMode(memberTasksCache[member.assignee] || [], memberTaskFilter[member.assignee] || 'open').length === 0"
+                  class="t-xs t-3"
+                  style="padding: 8px 2px"
+                >
+                  当前状态下暂无任务
+                </div>
+                <div v-else class="ap-inline-list">
+                  <div
+                    v-for="task in filterTasksByMode(memberTasksCache[member.assignee] || [], memberTaskFilter[member.assignee] || 'open')"
+                    :key="`mb-${task.item_kind}-${task.id}`"
+                    class="ap-inline-task"
+                  >
+                    <span class="tag ap-mini-tag" :class="workStatusBadge(task).cls">
+                      {{ workStatusBadge(task).label }}
+                    </span>
+                    <span class="t-xs t-3">[{{ task.project_name || `项目#${task.project_id}` }}]</span>
+                    <span class="ap-task-title" :title="task.title">{{ task.title }}</span>
+                    <span v-if="task.block_reason && !isWorkDone(task)" class="t-xs t-error">
+                      阻塞：{{ task.block_reason }}
+                    </span>
+                    <span class="t-xs t-num" :class="isWorkOverdue(task) ? 't-error' : 't-3'">
+                      {{ workDueOf(task) ? shortDate(workDueOf(task)) : '未排期' }}
+                    </span>
+                  </div>
+                </div>
               </div>
-            </button>
+            </div>
           </div>
         </section>
       </div>
@@ -828,10 +1320,12 @@ onBeforeUnmount(() => {
             </div>
             <button
               type="button"
-              class="btn btn-text btn-sm"
-              @click="router.push({ path: '/todos', query: { scope: 'all', filter: 'overdue' } })"
+              class="btn btn-sm"
+              :class="{ 'btn-primary': overdueInlineOpen }"
+              :aria-expanded="overdueInlineOpen"
+              @click="toggleOverdueInline"
             >
-              查看全部逾期 ›
+              {{ overdueInlineOpen ? '收起逾期清单 ▴' : '展开逾期清单 ▾' }}
             </button>
           </div>
 
@@ -865,6 +1359,24 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </div>
+
+          <div v-if="overdueInlineOpen" class="ap-card-inline-box">
+            <div v-if="overdueInlineLoading" class="t-xs t-3">正在加载逾期清单…</div>
+            <div v-else-if="overdueInlineItems.length === 0" class="t-xs t-3">暂无逾期未完成事项</div>
+            <div v-else class="ap-inline-list">
+              <div
+                v-for="task in overdueInlineItems"
+                :key="`ov-${task.item_kind}-${task.id}`"
+                class="ap-inline-task"
+              >
+                <span class="tag tag-error ap-mini-tag">逾期</span>
+                <span class="t-xs t-3">[{{ task.project_name || `项目#${task.project_id}` }}]</span>
+                <span class="ap-task-title" :title="task.title">{{ task.title }}</span>
+                <span class="t-xs t-2">{{ task.assignee_name || store.personName(task.assignee) }}</span>
+                <span class="t-xs t-error t-num">{{ workDueOf(task) ? shortDate(workDueOf(task)) : '—' }}</span>
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- 右：长期未更新项目清单 -->
@@ -885,23 +1397,45 @@ onBeforeUnmount(() => {
             当前在办项目均保持及时更新
           </div>
           <div v-else class="stale-list">
-            <button
-              v-for="sp in activeAnalytics.stale_projects"
-              :key="sp.id"
-              type="button"
-              class="stale-row"
-              @click="openProjectDetail(sp.id)"
-            >
-              <span class="stale-name ellipsis">{{ sp.name }}</span>
-              <span class="tag tag-warning t-num">
-                {{
-                  sp.days_since_update !== null && sp.days_since_update !== undefined
-                    ? `${sp.days_since_update} 天未更新`
-                    : '长期未更新'
-                }}
-              </span>
-              <span class="t-xs t-primary">详情 ›</span>
-            </button>
+            <div v-for="sp in activeAnalytics.stale_projects" :key="sp.id" class="stale-box">
+              <button
+                type="button"
+                class="stale-row"
+                :aria-expanded="expandedStaleIds.has(sp.id)"
+                @click="toggleStaleProjectExpand(sp.id)"
+              >
+                <span class="stale-name ellipsis">{{ sp.name }}</span>
+                <span class="tag tag-warning t-num">
+                  {{
+                    sp.days_since_update !== null && sp.days_since_update !== undefined
+                      ? `${sp.days_since_update} 天未更新`
+                      : '长期未更新'
+                  }}
+                </span>
+                <span class="t-xs t-primary">{{ expandedStaleIds.has(sp.id) ? '收起 ▴' : '展开待办 ▾' }}</span>
+              </button>
+              <div v-if="expandedStaleIds.has(sp.id)" class="ap-card-inline-box">
+                <div v-if="projectTasksLoading[sp.id]" class="t-xs t-3">正在加载待办…</div>
+                <div
+                  v-else-if="filterTasksByMode(projectTasksCache[sp.id] || [], 'open').length === 0"
+                  class="t-xs t-3"
+                >
+                  该项目暂无未完成待办
+                </div>
+                <div v-else class="ap-inline-list">
+                  <div
+                    v-for="task in filterTasksByMode(projectTasksCache[sp.id] || [], 'open')"
+                    :key="`st-${task.item_kind}-${task.id}`"
+                    class="ap-inline-task"
+                  >
+                    <span class="tag ap-mini-tag" :class="workStatusBadge(task).cls">{{ workStatusBadge(task).label }}</span>
+                    <span class="ap-task-title" :title="task.title">{{ task.title }}</span>
+                    <span class="t-xs t-2">{{ task.assignee_name || store.personName(task.assignee) }}</span>
+                    <span class="t-xs t-3 t-num">{{ workDueOf(task) ? shortDate(workDueOf(task)) : '未排期' }}</span>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
         </section>
       </div>
@@ -917,10 +1451,11 @@ onBeforeUnmount(() => {
                 v-for="kind in (['short_remediation', 'long_remediation'] as const)"
                 :key="kind"
                 type="button"
-                class="btn btn-text btn-sm"
-                @click="router.push({ path: '/todos', query: { scope: 'all', kind, filter: 'all' } })"
+                class="btn btn-sm"
+                :class="{ 'btn-primary': remediationInlineKind === kind }"
+                @click="toggleRemediationInline(kind)"
               >
-                {{ kind === 'short_remediation' ? '短期清单' : '长期清单' }} ›
+                {{ kind === 'short_remediation' ? '短期清单' : '长期清单' }} {{ remediationInlineKind === kind ? '▴' : '▾' }}
               </button>
             </div>
           </div>
@@ -994,6 +1529,37 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </div>
+
+          <div v-if="remediationInlineKind" class="ap-card-inline-box">
+            <div class="flex items-center justify-between mb-2">
+              <span class="t-xs t-1" style="font-weight: 600">
+                {{ remediationInlineKind === 'short_remediation' ? '短期整改清单' : '长期整改清单' }}
+              </span>
+              <button type="button" class="btn btn-sm" @click="remediationInlineKind = null">收起 ▴</button>
+            </div>
+            <div v-if="remediationInlineLoading" class="t-xs t-3">正在加载整改清单…</div>
+            <div
+              v-else-if="(remediationInlineCache[remediationInlineKind] || []).length === 0"
+              class="t-xs t-3"
+            >
+              暂无整改任务
+            </div>
+            <div v-else class="ap-inline-list">
+              <div
+                v-for="task in filterTasksByMode(remediationInlineCache[remediationInlineKind] || [], 'all')"
+                :key="`rem-${task.id}`"
+                class="ap-inline-task"
+              >
+                <span class="tag ap-mini-tag" :class="workStatusBadge(task).cls">{{ workStatusBadge(task).label }}</span>
+                <span class="t-xs t-3">[{{ task.project_name || `项目#${task.project_id}` }}]</span>
+                <span class="ap-task-title" :title="task.title">{{ task.title }}</span>
+                <span class="t-xs t-2">{{ task.assignee_name || store.personName(task.assignee) }}</span>
+                <span class="t-xs t-num" :class="isWorkOverdue(task) ? 't-error' : 't-3'">
+                  {{ workDueOf(task) ? shortDate(workDueOf(task)) : '未排期' }}
+                </span>
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- 右：重复故障统计 -->
@@ -1032,10 +1598,35 @@ onBeforeUnmount(() => {
                   :key="proj.id"
                   type="button"
                   class="inc-proj-btn"
-                  @click="openProjectDetail(proj.id, 'events')"
+                  @click="toggleIncidentProjectExpand(`${idx}-${proj.id}`, proj.id)"
                 >
-                  {{ proj.name }} ›
+                  {{ proj.name }} {{ expandedIncidentProjKey === `${idx}-${proj.id}` ? '▴' : '▾' }}
                 </button>
+              </div>
+              <div
+                v-for="proj in inc.projects || []"
+                :key="`exp-${idx}-${proj.id}`"
+              >
+                <div v-if="expandedIncidentProjKey === `${idx}-${proj.id}`" class="ap-card-inline-box mt-2">
+                  <div v-if="projectTasksLoading[proj.id]" class="t-xs t-3">正在加载「{{ proj.name }}」整改状态…</div>
+                  <div
+                    v-else-if="filterTasksByMode(projectTasksCache[proj.id] || [], 'all').length === 0"
+                    class="t-xs t-3"
+                  >
+                    暂无关联整改任务
+                  </div>
+                  <div v-else class="ap-inline-list">
+                    <div
+                      v-for="task in filterTasksByMode(projectTasksCache[proj.id] || [], 'all').slice(0, 8)"
+                      :key="`inc-${task.id}`"
+                      class="ap-inline-task"
+                    >
+                      <span class="tag ap-mini-tag" :class="workStatusBadge(task).cls">{{ workStatusBadge(task).label }}</span>
+                      <span class="ap-task-title" :title="task.title">{{ task.title }}</span>
+                      <span class="t-xs t-2">{{ task.assignee_name || store.personName(task.assignee) }}</span>
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -1890,5 +2481,101 @@ onBeforeUnmount(() => {
   .rem-ring-box {
     margin: 0 auto;
   }
+}
+
+.ap-expand-caret {
+  display: inline-block;
+  width: 14px;
+  color: var(--text-3);
+  margin-right: 4px;
+}
+.clickable-row.is-expanded {
+  background: var(--primary-bg);
+}
+.ap-inline-row td.ap-inline-cell {
+  padding: 0;
+  background: #f8fafd;
+  border-bottom: 1px solid var(--border);
+}
+.ap-inline-panel {
+  padding: 12px 16px;
+}
+.ap-inline-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.ap-inline-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+.ap-inline-task {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-2);
+  background: var(--bg-card);
+  font-size: var(--fs-xs);
+}
+.ap-task-title {
+  flex: 1 1 180px;
+  min-width: 0;
+  color: var(--text-1);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-mini-tag {
+  font-size: 11px;
+  padding: 1px 6px;
+}
+.load-item-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+.load-row.is-expanded {
+  border-color: var(--primary);
+  background: var(--primary-bg);
+}
+.load-hover-preview {
+  margin-top: 4px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--primary-border);
+  background: #f8fbff;
+  box-shadow: var(--shadow-1);
+}
+.load-hover-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 0;
+}
+.load-inline-panel {
+  margin-top: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--primary-border);
+  background: #f8fafd;
+}
+.ap-card-inline-box {
+  border-top: 1px solid var(--border-2);
+  padding: 10px 14px;
+  background: #f8fafd;
+}
+.stale-box {
+  display: flex;
+  flex-direction: column;
 }
 </style>

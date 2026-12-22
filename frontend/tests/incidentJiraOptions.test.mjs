@@ -369,16 +369,16 @@ test('resolveEventJiraSystem：覆盖 ID / 名称 / 组合名 / 歧义 / 缺失 
   assert.equal(errChineseName.matchedId, '')
 })
 
-test('validateJiraGatewayRow：事件绝不回填 YWFW，普通待办保持回落 defaultProjectKey', () => {
-  const eventEmptySys = actions.validateJiraGatewayRow({
+test('validateJiraGatewayRow：事件与普通待办均支持默认回落 defaultProjectKey（YWFW），同时支持显式覆盖', () => {
+  const eventDefaultSys = actions.validateJiraGatewayRow({
     title: '事件整改任务',
     isEvent: true,
     defaultProjectKey: 'YWFW',
-    categories: ['故障整改'],
+    categories: ['脚本开发', '故障整改'],
     allowedMembers: ['u_pm'],
     draft: {
       project_key: '',
-      category: '故障整改',
+      category: '脚本开发',
       assignee: 'u_pm',
       estimate_hours: '',
       start_date: '2026-06-01',
@@ -386,14 +386,15 @@ test('validateJiraGatewayRow：事件绝不回填 YWFW，普通待办保持回�
     },
     includeDatesInOptions: true
   })
-  assert.equal(eventEmptySys.ok, false)
-  assert.equal(eventEmptySys.errors.project_key, '请选择系统ID')
+  assert.equal(eventDefaultSys.ok, true)
+  assert.equal(eventDefaultSys.option?.project_key, 'YWFW')
+  assert.equal(eventDefaultSys.option?.category, '脚本开发')
 
   const eventValid = actions.validateJiraGatewayRow({
     title: '事件整改任务',
     isEvent: true,
     defaultProjectKey: 'YWFW',
-    categories: ['故障整改'],
+    categories: ['脚本开发', '故障整改'],
     allowedMembers: ['u_pm'],
     draft: {
       project_key: 'pay_core',
@@ -436,7 +437,7 @@ test('validateJiraGatewayRow：事件绝不回填 YWFW，普通待办保持回�
 
 // ==================== 2. IncidentAiTasksModal.vue 测试 ====================
 
-test('IncidentAiTasksModal：网关模式携带顶层 version=0 与逐行 jira_options，项目成员必要时才补选', async t => {
+test('IncidentAiTasksModal：网关模式默认系统 YWFW 与脚本开发，携带顶层 version=0 与逐行 jira_options，支持显式修改', async t => {
   const { vm, calls, toasts, open } = mountAiModal(t, {
     eventSystem: '支付核心系统',
     detailVersion: 0,
@@ -444,13 +445,14 @@ test('IncidentAiTasksModal：网关模式携带顶层 version=0 与逐行 jira_o
   })
   await open()
 
-  // 行 1：跟进人 u_pm 已在项目在用成员内，无需补选；事件系统自动匹配 PAY_CORE
+  // 行 1：默认系统 ID 为 YWFW；跟进人 u_pm 已在项目在用成员内，无需补选
   const row1 = vm.rows.value[0]
   const row2 = vm.rows.value[1]
-  assert.equal(row1.jira_project_key, 'PAY_CORE')
+  assert.equal(row1.jira_project_key, 'YWFW')
   assert.equal(vm.rowNeedsJiraAssigneePicker(row1), false)
 
-  // 通过顶部批量条填充分类并应用到未选行
+  // 可手动覆盖系统 ID 与分类
+  vm.onRowProjectKeyChange(row1, 'PAY_CORE')
   vm.batchCategory.value = '故障整改'
   vm.applyBatchDefaults()
   assert.equal(row1.jira_category, '故障整改')
@@ -484,19 +486,21 @@ test('IncidentAiTasksModal：网关模式携带顶层 version=0 与逐行 jira_o
   assert.equal(toasts[0]?.type, 'success')
 })
 
-test('IncidentAiTasksModal：事件系统未匹配时不回填 YWFW；缺 detailVersion 阻断网关建单；409 提示防重并触发 refresh', async t => {
-  // 1) 未匹配系统绝不回填 YWFW
+test('IncidentAiTasksModal：默认回填 YWFW 与脚本开发；缺 detailVersion 阻断网关建单；409 提示防重并触发 refresh', async t => {
+  // 1) 未匹配系统默认使用 YWFW 与脚本开发并可直接提交
   const m1 = mountAiModal(t, {
     eventSystem: '未知外部系统',
     detailVersion: 2,
-    jiraGateway: true
+    jiraGateway: true,
+    categories: ['脚本开发', '故障整改']
   })
   await m1.open()
-  assert.equal(m1.vm.rows.value[0].jira_project_key, '')
-  m1.vm.rows.value[0].jira_category = '故障整改'
+  assert.equal(m1.vm.rows.value[0].jira_project_key, 'YWFW')
+  assert.equal(m1.vm.rows.value[0].jira_category, '脚本开发')
   await m1.vm.submitBatch()
-  assert.equal(m1.calls.length, 0)
-  assert.equal(m1.vm.rowErrors.value[m1.vm.rows.value[0]._key]?.project_key, '请选择系统ID')
+  assert.equal(m1.calls.length, 1)
+  assert.equal(m1.calls[0].tasks[0].jira_options.project_key, 'YWFW')
+  assert.equal(m1.calls[0].tasks[0].jira_options.category, '脚本开发')
 
   // 2) 网关建单缺少有效 detailVersion 时阻断提交
   const m2 = mountAiModal(t, {
@@ -629,13 +633,14 @@ test('IncidentReportWorkspace：网关模式单项建单顶层携带 jira_option
     }
   })
 
-  // 第一项：u_pm 在项目成员中，沿用无需补选；事件系统自动匹配 PAY_CORE
+  // 第一项：u_pm 在项目成员中，沿用无需补选；默认系统 YWFW，可手动改为 PAY_CORE
   await vm.handleConfirmPlanItem('short', 0)
   await flush()
   assert.equal(vm.planJiraModal.open, true)
-  assert.equal(vm.planJiraModal.project_key, 'PAY_CORE')
+  assert.equal(vm.planJiraModal.project_key, 'YWFW')
   assert.equal(vm.planJiraNeedsAssigneePicker.value, false)
 
+  vm.onPlanJiraProjectKeyChange('PAY_CORE')
   vm.planJiraModal.category = '故障整改'
   vm.planJiraModal.estimate_hours = '2.5'
   await vm.confirmPlanJiraWithGateway()
@@ -725,7 +730,7 @@ test('IncidentReportWorkspace：已填 jira_key 直接绑定不传 jira_options�
   await w3.vm.handleConfirmPlanItem('short', 0)
   await flush()
   assert.equal(w3.vm.planJiraModal.open, true)
-  assert.equal(w3.vm.planJiraModal.project_key, '')
+  assert.equal(w3.vm.planJiraModal.project_key, 'YWFW')
   assert.equal(w3.vm.planJiraSubmitDisabled.value, true)
   await w3.vm.confirmPlanJiraWithGateway()
   assert.equal(w3.calls.length, 0)
@@ -888,27 +893,27 @@ test('报告只允许对没有本地未保存修改的当前质检通过版本�
   assert.deepEqual(decisions, ['approve'])
 })
 
-test('目录恢复后，批量和单项需清除失效的系统预填并保留人工选择', async t => {
+test('目录恢复后，批量和单项保持默认 YWFW 并保留人工选择', async t => {
   const batch = mountAiModal(t, { detailVersion: 0, systems: [], eventSystem: 'UNKNOWN' })
   await batch.open()
   const [first, second] = batch.vm.rows.value
-  assert.equal(first.jira_project_key, 'UNKNOWN')
+  assert.equal(first.jira_project_key, 'YWFW')
   batch.vm.onRowProjectKeyChange(second, 'PAY_CORE')
   batch.vm.jiraOpts.systems.value = SYNTH_SYSTEMS
   batch.vm.jiraOpts.catalogState.value = 'ready'
   batch.vm.applyMatchedEventSystemToRows()
-  assert.equal(first.jira_project_key, '')
+  assert.equal(first.jira_project_key, 'YWFW')
   assert.equal(second.jira_project_key, 'PAY_CORE')
-  assert.equal(batch.vm.batchProjectKey.value, '')
+  assert.equal(batch.vm.batchProjectKey.value, 'YWFW')
 
   const single = mountWorkspace(t, { systems: [], detail: { event: { system: 'UNKNOWN' } } })
   await single.vm.handleConfirmPlanItem('short', 0)
   await flush()
-  assert.equal(single.vm.planJiraModal.project_key, 'UNKNOWN')
+  assert.equal(single.vm.planJiraModal.project_key, 'YWFW')
   single.vm.planJiraOpts.systems.value = SYNTH_SYSTEMS
   single.vm.planJiraOpts.catalogState.value = 'ready'
   single.vm.applyPlanJiraDefaultSystem()
-  assert.equal(single.vm.planJiraModal.project_key, '')
+  assert.equal(single.vm.planJiraModal.project_key, 'YWFW')
 })
 
 test('已发布报告只补排期时，打开或取消建单都不预先保存或撤销评审', async t => {

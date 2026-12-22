@@ -19,6 +19,8 @@ import { useJiraGatewayOptions } from '@/composables/useJiraGatewayOptions'
 import { useAppStore } from '@/stores/app'
 import { formatDateTime, priorityLabel } from '@/utils/format'
 import {
+  EVENT_DEFAULT_CATEGORY,
+  EVENT_DEFAULT_PROJECT_KEY,
   normalizeEventSystemText,
   validateJiraGatewayRow,
   type JiraGatewayField,
@@ -30,6 +32,7 @@ const props = defineProps<{
   detail: EventRemediationDetail
   totalTasks: number
   doneTasks: number
+  compactChrome?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -63,7 +66,7 @@ const flowPanelStyle = ref<Record<string, string>>({})
 const flowHovered = ref(false)
 const flowPinned = ref(false)
 let flowCloseTimer: ReturnType<typeof setTimeout> | null = null
-const busyAction = ref<'' | 'draft' | 'save' | 'sre_approve' | 'ai_review' | 'group_review'>('')
+const busyAction = ref<'' | 'draft' | 'save' | 'sre_approve' | 'ai_review' | 'quality_save' | 'group_review'>('')
 const busyPlanItemKey = ref('')
 const dirty = ref(false)
 const conflictMsg = ref('')
@@ -137,10 +140,17 @@ function onPlanJiraProjectKeyChange(val: string) {
 
 function applyPlanJiraDefaultSystem() {
   if (!planJiraModal.open || planJiraModal.userEditedProjectKey) return
-  const { status, matchedId } = planJiraSystemResolution.value
-  if (status === 'loading') return
-  planJiraModal.project_key = matchedId
-  if (matchedId) clearPlanJiraError('project_key')
+  const defKey = (planJiraOpts.defaultProjectKey.value || EVENT_DEFAULT_PROJECT_KEY).trim().toUpperCase()
+  planJiraModal.project_key = defKey
+  if (defKey) clearPlanJiraError('project_key')
+}
+
+function applyPlanJiraDefaultCategory() {
+  if (!planJiraModal.open || planJiraModal.category) return
+  if (planJiraOpts.categories.value.includes(EVENT_DEFAULT_CATEGORY)) {
+    planJiraModal.category = EVENT_DEFAULT_CATEGORY
+    clearPlanJiraError('category')
+  }
 }
 
 watch(planJiraEventSystem, applyPlanJiraDefaultSystem)
@@ -150,6 +160,7 @@ async function loadPlanJiraGatewayOptions(opened = planJiraSession) {
   await planJiraOpts.loadAll(isCurrent)
   if (!isCurrent()) return
   applyPlanJiraDefaultSystem()
+  applyPlanJiraDefaultCategory()
 }
 
 async function retryPlanJiraSystems() {
@@ -163,6 +174,10 @@ async function retryPlanJiraSystems() {
 async function retryPlanJiraOptions() {
   const opened = planJiraSession
   await planJiraOpts.loadOptions(() => opened === planJiraSession)
+  if (opened === planJiraSession) {
+    applyPlanJiraDefaultSystem()
+    applyPlanJiraDefaultCategory()
+  }
 }
 
 function openPlanJiraModal(kind: 'short' | 'long', idx: number) {
@@ -170,8 +185,8 @@ function openPlanJiraModal(kind: 'short' | 'long', idx: number) {
   const opened = planJiraSession
   planJiraModal.kind = kind
   planJiraModal.index = idx
-  planJiraModal.project_key = ''
-  planJiraModal.category = ''
+  planJiraModal.project_key = EVENT_DEFAULT_PROJECT_KEY
+  planJiraModal.category = EVENT_DEFAULT_CATEGORY
   planJiraModal.assignee = ''
   planJiraModal.estimate_hours = ''
   planJiraModal.userEditedProjectKey = false
@@ -541,14 +556,16 @@ async function confirmPlanJiraWithGateway() {
   }
 }
 
-// Quality checkboxes (optional manual override / display)
-const qualityAnswers = reactive<Record<string, boolean | null>>({
+// Quality checkboxes (3-state: true=是, false=否, 'na'=不涉及; manually adjustable after AI review)
+const qualityAnswers = reactive<Record<string, boolean | 'na' | null>>({
   scenario_clear: null,
   business_impact: null,
   steps_clear: null,
   one_click_recovery: null,
   service_capability: null
 })
+const qualityModalDirty = ref(false)
+const canAdjustQuality = computed(() => (canEdit.value || canGroupReview.value) && stage.value !== 'published')
 
 // SRE Group Review panel state
 const reviewComment = ref('')
@@ -578,8 +595,13 @@ function syncFromDetail(d: EventRemediationDetail, force = false, resetViewMode 
   }
   for (const meta of QUALITY_LABELS) {
     const found = qrItems.get(meta.key)
-    qualityAnswers[meta.key] = found ? Boolean(found.answer) : null
+    qualityAnswers[meta.key] = found
+      ? found.answer === 'na'
+        ? 'na'
+        : Boolean(found.answer)
+      : null
   }
+  qualityModalDirty.value = false
   if (!reviewParticipantsText.value && store.state.user?.name) {
     const sres = store.selectableActivePeople.value
       .filter((p) => p.role === 'sre' || p.role === 'admin')
@@ -629,10 +651,44 @@ function removeTimelineRow(idx: number) {
   markDirty()
 }
 
-function setQualityAnswer(key: string, val: boolean) {
-  if (!canEdit.value) return
+function setQualityAnswer(key: string, val: boolean | 'na') {
+  if (!canAdjustQuality.value) return
   qualityAnswers[key] = val
-  markDirty()
+  qualityModalDirty.value = true
+}
+
+async function handleSaveQualityAdjust() {
+  if (!canAdjustQuality.value || writing.value) return
+  const items = QUALITY_LABELS
+    .filter((m) => qualityAnswers[m.key] !== null)
+    .map((m) => ({ key: m.key, answer: qualityAnswers[m.key] as boolean | 'na' }))
+  if (!items.length) {
+    store.toast('请先选择至少一项测评结果', 'info')
+    return
+  }
+  busyAction.value = 'quality_save'
+  conflictMsg.value = ''
+  try {
+    const updated = await api.saveIncidentQualityReview(props.projectId, props.detail.event.id, {
+      version: props.detail.version,
+      items
+    })
+    qualityModalDirty.value = false
+    syncFromDetail(updated, !dirty.value)
+    formVersion.value = updated.version
+    emit('updated', updated)
+    showGroupReviewBox.value = true
+    store.toast('质检表人工调整已保存，可直接进入 SRE 群体评审', 'success', 3800)
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 409) {
+      conflictMsg.value = err.message || '事件报告已更新，请刷新后再保存质检调整。'
+      emit('refresh')
+    } else {
+      store.notifyError(err, '保存质检调整失败')
+    }
+  } finally {
+    busyAction.value = ''
+  }
 }
 
 const qualityRows = computed(() => {
@@ -745,7 +801,7 @@ const stageTag = computed(() => {
 function buildSavePayload(versionNum: number) {
   const quality_items = QUALITY_LABELS
     .filter((m) => qualityAnswers[m.key] !== null)
-    .map((m) => ({ key: m.key, answer: Boolean(qualityAnswers[m.key]) }))
+    .map((m) => ({ key: m.key, answer: qualityAnswers[m.key] as boolean | 'na' }))
   const cleanPlan = (items: IncidentPlanItem[]) =>
     items
       .filter((it) => it.title.trim())
@@ -872,7 +928,8 @@ async function handleSreApproveAndAiCheck() {
       store.toast('人工复核与 AI 质量评价复核均已通过，请提交 SRE 群体评审', 'success', 4200)
       showGroupReviewBox.value = true
     } else {
-      store.toast('人工复核已提交，AI 对照质量评价表发现待完善项，请查看质检建议', 'info', 4800)
+      store.toast('AI 质检已完成（存在提示项，不阻断流程），可在质检表中人工改为「不涉及」或直接进入群体评审', 'info', 5200)
+      showGroupReviewBox.value = true
       qualityModalOpen.value = true
     }
   } catch (err) {
@@ -899,7 +956,8 @@ async function handleAiQualityReview() {
       store.toast('AI 质量评价复核通过，可进入 SRE 群体评审', 'success')
       showGroupReviewBox.value = true
     } else {
-      store.toast('AI 质检发现可优化项，请对照质检表单建议完善后重检', 'info', 4500)
+      store.toast('AI 质检发现提示项（不做强制阻断），可人工改为「是 / 否 / 不涉及」或直接进入群体评审', 'info', 4800)
+      showGroupReviewBox.value = true
       qualityModalOpen.value = true
     }
   } catch (err) {
@@ -911,7 +969,6 @@ async function handleAiQualityReview() {
 
 async function handleGroupReview(decision: 'approve' | 'reject') {
   if (!canGroupReview.value || writing.value || dirty.value || stage.value !== 'ai_checked') return
-  if (decision === 'approve' && !qualityReview.value.passed) return
   if (decision === 'reject' && !reviewComment.value.trim()) {
     store.toast('退回修改时请填写评审修改意见', 'error')
     return
@@ -960,20 +1017,6 @@ function handleTasksCreated(updated: EventRemediationDetail) {
   emit('go-tasks')
 }
 
-async function copyMarkdownReport() {
-  try {
-    const resp = await fetch(api.incidentReportExportUrl(props.projectId, props.detail.event.id, 'md'), {
-      credentials: 'same-origin'
-    })
-    if (!resp.ok) throw new Error('export failed')
-    const text = await resp.text()
-    await navigator.clipboard.writeText(text)
-    store.toast('已复制规范事件报告（Markdown），可直接粘贴到 Confluence', 'success')
-  } catch {
-    store.toast('复制失败，请使用「导出 Markdown」或「导出 Word」', 'error')
-  }
-}
-
 function formatShortTime(iso: string | null | undefined): string {
   if (!iso) return ''
   const when = new Date(iso)
@@ -987,8 +1030,8 @@ function formatShortTime(iso: string | null | undefined): string {
 
 <template>
   <div class="ir-workspace">
-    <!-- 顶部操作栏（左侧内置隐藏式流程图按钮与质量测评弹窗按钮） -->
-    <section class="panel ir-toolbar-card">
+    <!-- 顶部操作栏（左侧内置隐藏式流程图按钮与质量测评弹窗按钮；会中精简模式默认隐藏） -->
+    <section v-if="!compactChrome" class="panel ir-toolbar-card">
       <div class="ir-toolbar-left">
         <!-- 隐藏式 5 步流程图触发按钮（左侧，悬浮或点击弹出完整流程图） -->
         <div
@@ -1057,14 +1100,29 @@ function formatShortTime(iso: string | null | undefined): string {
           <span class="ir-qt-badge t-num">{{ qualityTriggerMeta.badge }}</span>
         </button>
 
-        <span class="tag" :class="stageTag.cls">{{ stageTag.label }}</span>
+        <!-- 报告阶段 / 初稿来源 / 输出时间：常态隐藏，鼠标悬浮或聚焦时弹出气泡 -->
+        <div class="ir-bubble-host">
+          <button
+            type="button"
+            class="btn btn-sm ir-info-bubble-btn"
+            aria-label="查看报告状态、初稿来源与输出时间"
+          >
+            <span aria-hidden="true">ⓘ</span>
+          </button>
+          <div class="ir-hover-bubble ir-status-bubble" role="tooltip">
+            <div class="ir-bubble-row">
+              <span class="tag" :class="stageTag.cls">{{ stageTag.label }}</span>
+            </div>
+            <div v-if="detail.report_data?.model_label" class="ir-bubble-row t-xs t-2">
+              初稿来源：{{ detail.report_data.model_label }}
+            </div>
+            <div v-if="detail.report_published_at" class="ir-bubble-row t-xs t-2 t-num">
+              输出时间：{{ formatShortTime(detail.report_published_at) }}
+            </div>
+          </div>
+        </div>
+
         <span v-if="dirty" class="tag tag-warning">有未保存修改</span>
-        <span v-if="detail.report_data?.model_label" class="t-xs t-3">
-          初稿来源：{{ detail.report_data.model_label }}
-        </span>
-        <span v-if="detail.report_published_at" class="t-xs t-3 t-num">
-          输出时间：{{ formatShortTime(detail.report_published_at) }}
-        </span>
       </div>
 
       <div class="ir-toolbar-right">
@@ -1143,11 +1201,8 @@ function formatShortTime(iso: string | null | undefined): string {
           进入 SRE 群体评审
         </button>
 
-        <span v-if="dirty && viewMode === 'preview'" class="t-xs t-3">保存修改后可复制或导出</span>
+        <span v-if="dirty && viewMode === 'preview'" class="t-xs t-3">保存修改后可导出</span>
         <template v-if="!dirty && (stage === 'published' || viewMode === 'preview')">
-          <button type="button" class="btn btn-sm" @click="copyMarkdownReport">
-            复制 Confluence
-          </button>
           <a
             class="btn btn-sm"
             :href="api.incidentReportExportUrl(projectId, detail.event.id, 'docx')"
@@ -1176,19 +1231,25 @@ function formatShortTime(iso: string | null | undefined): string {
       {{ detail.report_data.notice }}
     </div>
 
-    <!-- SRE 群体评审卡片 -->
+    <!-- SRE 群体评审卡片（会中精简模式默认隐藏，状态文字做成悬浮气泡） -->
     <section
-      v-if="showGroupReviewBox || stage === 'ai_checked' || stage === 'published' || groupReview.status"
+      v-if="!compactChrome && (showGroupReviewBox || stage === 'ai_checked' || stage === 'published' || groupReview.status)"
       class="panel ir-card ir-review-card"
       :class="{ 'is-published': stage === 'published', 'is-ready': stage === 'ai_checked' }"
     >
       <div class="ir-card-hd">
-        <div class="ir-card-title-group">
+        <div class="ir-card-title-group ir-bubble-host" tabindex="0">
           <span class="ir-badge-num">评审</span>
           <h3>SRE 群体评审与报告输出</h3>
-          <span v-if="stage === 'published'" class="tag tag-success">已通过 · 报告已输出</span>
-          <span v-else-if="stage === 'ai_checked'" class="tag tag-processing">待 SRE 群体评审</span>
-          <span v-else-if="groupReview.status === 'rejected'" class="tag tag-warning">上次评审退回修改</span>
+          <div
+            v-if="stage === 'published' || stage === 'ai_checked' || groupReview.status === 'rejected'"
+            class="ir-hover-bubble"
+            role="tooltip"
+          >
+            <span v-if="stage === 'published'" class="tag tag-success">已通过 · 报告已输出</span>
+            <span v-else-if="stage === 'ai_checked'" class="tag tag-processing">待 SRE 群体评审</span>
+            <span v-else-if="groupReview.status === 'rejected'" class="tag tag-warning">上次评审退回修改</span>
+          </div>
         </div>
         <button
           v-if="canEdit && stage === 'published'"
@@ -1237,6 +1298,9 @@ function formatShortTime(iso: string | null | undefined): string {
           <span v-if="dirty" class="t-xs t-3" style="margin-right: auto">
             请先保存修改并重新复核，避免发布旧稿。
           </span>
+          <span v-else-if="qualityReview.status === 'failed'" class="t-xs ir-soft-warn" style="margin-right: auto">
+            AI 质检存在提示项（不阻断发布，可点「质量测评表单」调整为不涉及或直接通过）
+          </span>
           <button
             type="button"
             class="btn btn-sm"
@@ -1248,7 +1312,7 @@ function formatShortTime(iso: string | null | undefined): string {
           <button
             type="button"
             class="btn btn-sm btn-primary"
-            :disabled="writing || dirty || !qualityReview.passed"
+            :disabled="writing || dirty"
             @click="handleGroupReview('approve')"
           >
             {{ busyAction === 'group_review' ? '提交中…' : '评审通过 · 输出正式事件报告' }}
@@ -1282,8 +1346,8 @@ function formatShortTime(iso: string | null | undefined): string {
       :class="{ 'is-preview': viewMode === 'preview' }"
     >
       <div class="ir-doc-header" v-if="viewMode === 'preview'">
-        <h2 class="ir-doc-title t-num">
-          {{ detail.event.jira_key || `INC-${detail.event.id}` }} · {{ detail.event.title }}
+        <h2 class="ir-doc-title t-num" :title="detail.event.title">
+          {{ detail.event.jira_key || `INC-${detail.event.id}` }}
         </h2>
         <div class="t-xs t-2">
           发生时间：{{ formatShortTime(detail.event.occurred_at) || '待补录' }} ｜
@@ -1698,7 +1762,7 @@ function formatShortTime(iso: string | null | undefined): string {
     <AppModal
       :open="qualityModalOpen"
       title="质量测评表单"
-      width="840px"
+      width="900px"
       @close="qualityModalOpen = false"
     >
       <div class="ir-qm-top">
@@ -1707,17 +1771,23 @@ function formatShortTime(iso: string | null | undefined): string {
             v-if="qualityReview.status === 'passed'"
             class="tag tag-success t-num"
           >
-            AI 复核通过 · {{ qualityReview.score ?? 5 }}/{{ qualityReview.max_score ?? 5 }}
+            {{ qualityReview.manually_adjusted ? '人工确认通过' : 'AI 复核通过' }} · {{ qualityReview.score ?? 5 }}/{{ qualityReview.max_score ?? 5 }}
           </span>
           <span
             v-else-if="qualityReview.status === 'failed'"
             class="tag tag-warning t-num"
           >
-            待完善 · {{ qualityReview.score ?? 0 }}/{{ qualityReview.max_score ?? 5 }}
+            {{ qualityReview.manually_adjusted ? '已人工调整' : 'AI 质检提示' }} · {{ qualityReview.score ?? 0 }}/{{ qualityReview.max_score ?? 5 }}
           </span>
           <span v-else class="tag tag-default">待 AI 复核</span>
+          <span v-if="qualityReview.na_count" class="tag tag-outline t-num">
+            不涉及 {{ qualityReview.na_count }} 项
+          </span>
           <span v-if="qualityReview.model_label" class="t-xs t-3">
             {{ qualityReview.model_label }}
+          </span>
+          <span v-if="qualityReview.adjusted_by_name" class="t-xs t-3">
+            · {{ qualityReview.adjusted_by_name }} 人工调整
           </span>
         </div>
 
@@ -1731,6 +1801,10 @@ function formatShortTime(iso: string | null | undefined): string {
           <AiMark class="ir-ai-ico" />
           {{ busyAction === 'ai_review' ? '复核中…' : qualityReview.checked_at ? '重新 AI 质检' : 'AI 质量复核' }}
         </button>
+      </div>
+
+      <div class="ir-qm-tip">
+        AI 质检结果仅供质量参考，不做强制阻断；可随时点击下方「是 / 否 / 不涉及」进行人工调整并保存，即可直接进入下一步 SRE 群体评审。
       </div>
 
       <div
@@ -1749,8 +1823,8 @@ function formatShortTime(iso: string | null | undefined): string {
           <thead>
             <tr>
               <th style="width: 56px; text-align: center">序号</th>
-              <th style="width: 220px">质量测评项</th>
-              <th style="width: 136px; text-align: center">是 / 否</th>
+              <th style="width: 210px">质量测评项</th>
+              <th style="width: 224px; text-align: center">是 / 否 / 不涉及</th>
               <th>AI 复核依据与整改建议</th>
             </tr>
           </thead>
@@ -1759,24 +1833,33 @@ function formatShortTime(iso: string | null | undefined): string {
               <td class="t-num text-center t-2">{{ item.index }}</td>
               <td class="font-medium">{{ item.label }}</td>
               <td class="text-center">
-                <div class="ir-yn-group">
+                <div class="ir-yn-group" role="group" :aria-label="item.label">
                   <button
                     type="button"
-                    class="ir-yn-btn"
+                    class="ir-yn-btn is-yes"
                     :class="{ active: item.answer === true }"
-                    :disabled="!canEdit || viewMode === 'preview'"
+                    :disabled="!canAdjustQuality || writing"
                     @click="setQualityAnswer(item.key, true)"
                   >
                     {{ item.answer === true ? '☑' : '☐' }} 是
                   </button>
                   <button
                     type="button"
-                    class="ir-yn-btn"
+                    class="ir-yn-btn is-no"
                     :class="{ active: item.answer === false }"
-                    :disabled="!canEdit || viewMode === 'preview'"
+                    :disabled="!canAdjustQuality || writing"
                     @click="setQualityAnswer(item.key, false)"
                   >
                     {{ item.answer === false ? '☑' : '☐' }} 否
+                  </button>
+                  <button
+                    type="button"
+                    class="ir-yn-btn is-na"
+                    :class="{ active: item.answer === 'na' }"
+                    :disabled="!canAdjustQuality || writing"
+                    @click="setQualityAnswer(item.key, 'na')"
+                  >
+                    {{ item.answer === 'na' ? '☑' : '☐' }} 不涉及
                   </button>
                 </div>
               </td>
@@ -1784,15 +1867,15 @@ function formatShortTime(iso: string | null | undefined): string {
                 <div v-if="item.reason" class="ir-q-reason">
                   <span
                     class="ir-q-dot"
-                    :class="item.passed === true ? 'pass' : item.passed === false ? 'fail' : 'idle'"
+                    :class="item.answer === 'na' ? 'na' : item.passed === true ? 'pass' : item.passed === false ? 'fail' : 'idle'"
                   />
                   <span>{{ item.reason }}</span>
                 </div>
-                <div v-if="item.suggestion" class="ir-q-sug">
+                <div v-if="item.suggestion && item.answer !== 'na'" class="ir-q-sug">
                   建议：{{ item.suggestion }}
                 </div>
                 <span v-if="!item.reason && !item.suggestion" class="t-xs t-3">
-                  完成修改并提交人工复核后，由 AI 自动逐项核验
+                  可等待 AI 自动核验，或直接人工勾选「是 / 否 / 不涉及」
                 </span>
               </td>
             </tr>
@@ -1801,7 +1884,19 @@ function formatShortTime(iso: string | null | undefined): string {
       </div>
 
       <template #footer>
+        <span v-if="qualityModalDirty" class="t-xs t-primary" style="margin-right: auto">
+          质检选项已修改，点击右侧「保存人工调整」立即生效
+        </span>
         <button type="button" class="btn btn-sm" @click="qualityModalOpen = false">关闭</button>
+        <button
+          v-if="canAdjustQuality"
+          type="button"
+          class="btn btn-sm btn-primary"
+          :disabled="writing || (!qualityModalDirty && stage === 'ai_checked')"
+          @click="handleSaveQualityAdjust"
+        >
+          {{ busyAction === 'quality_save' ? '保存中…' : '保存人工调整（进入下一步）' }}
+        </button>
       </template>
     </AppModal>
 
@@ -1821,7 +1916,7 @@ function formatShortTime(iso: string | null | undefined): string {
             <span>·</span>
             <span class="t-num">{{ planJiraTargetItem.start_date }} ~ {{ planJiraTargetItem.end_date }}</span>
             <span>·</span>
-            <span>事件系统：<b class="t-1">{{ planJiraEventSystem || '未标明（请下拉选择）' }}</b></span>
+            <span>默认系统：<b class="t-num t-1">{{ planJiraOpts.defaultProjectKey.value || 'YWFW' }}</b> · 默认分类：<b class="t-1">脚本开发</b><template v-if="planJiraEventSystem"> · 事件系统：<b class="t-1">{{ planJiraEventSystem }}</b></template></span>
           </div>
         </div>
 
@@ -2294,18 +2389,41 @@ function formatShortTime(iso: string | null | undefined): string {
   padding: 9px 10px;
   vertical-align: middle;
 }
+.ir-qm-tip {
+  padding: 8px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--radius);
+  background: var(--primary-bg);
+  border: 1px solid var(--primary-border);
+  color: var(--primary-active);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+}
+.ir-soft-warn {
+  color: var(--warning-text);
+  font-weight: 500;
+}
 .ir-yn-group {
   display: inline-flex;
-  gap: 6px;
+  gap: 5px;
+  flex-wrap: nowrap;
 }
 .ir-yn-btn {
   border: 1px solid var(--border);
   background: var(--bg-card);
   color: var(--text-2);
   border-radius: var(--radius-sm);
-  padding: 2px 8px;
+  padding: 3px 8px;
   font-size: var(--fs-xs);
+  font-weight: 500;
   cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+.ir-yn-btn:not(:disabled):hover {
+  border-color: var(--primary);
+  color: var(--primary);
+  box-shadow: var(--shadow-1);
 }
 .ir-yn-btn.active {
   border-color: var(--primary);
@@ -2313,9 +2431,21 @@ function formatShortTime(iso: string | null | undefined): string {
   color: var(--primary-active);
   font-weight: 600;
 }
+.ir-yn-btn.is-no.active {
+  border-color: var(--warning);
+  background: var(--warning-bg);
+  color: var(--warning-text);
+}
+.ir-yn-btn.is-na.active {
+  border-color: #64748b;
+  background: #f1f5f9;
+  color: #334155;
+}
 .ir-yn-btn:disabled {
   cursor: default;
+  opacity: 0.65;
 }
+.ir-q-dot.na { background: #64748b; }
 .ir-q-reason {
   display: flex;
   align-items: flex-start;
@@ -2639,6 +2769,61 @@ function formatShortTime(iso: string | null | undefined): string {
   margin-top: 4px;
   color: var(--warning-text);
   line-height: 1.4;
+}
+
+/* 悬浮气泡：常态隐藏文字，鼠标悬浮或聚焦时弹出 */
+.ir-bubble-host {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.ir-info-bubble-btn {
+  min-width: 28px;
+  padding: 0 7px;
+  color: var(--text-2);
+  border-color: var(--border);
+  background: var(--bg-page);
+}
+.ir-info-bubble-btn:hover,
+.ir-info-bubble-btn:focus-visible {
+  color: var(--primary);
+  border-color: var(--primary-border);
+  background: var(--primary-bg);
+}
+.ir-hover-bubble {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 6px);
+  z-index: 60;
+  min-width: 140px;
+  padding: 8px 10px;
+  border-radius: var(--radius-lg, var(--radius));
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.14);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(-4px);
+  transition: opacity 0.14s ease, transform 0.14s ease, visibility 0.14s ease;
+  white-space: nowrap;
+}
+.ir-status-bubble {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.ir-bubble-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ir-bubble-host:hover .ir-hover-bubble,
+.ir-bubble-host:focus-within .ir-hover-bubble {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateY(0);
 }
 
 @media (max-width: 1080px) {

@@ -29,6 +29,8 @@ export const JIRA_DATE_LABELS = { start_date: '开始日期', end_date: '截止�
 export type JiraDateField = keyof typeof JIRA_DATE_LABELS
 export const JIRA_DATE_FIELDS = ['start_date', 'end_date'] as const
 export const JIRA_DATE_RANGE_ERROR = '截止日期不能早于开始日期'
+export const EVENT_DEFAULT_PROJECT_KEY = 'YWFW'
+export const EVENT_DEFAULT_CATEGORY = '脚本开发'
 
 export function normalizeEventSystemText(raw: string | null | undefined): string {
   return typeof raw === 'string' ? raw.trim() : ''
@@ -267,7 +269,8 @@ export function validateJiraGatewayRow(input: ValidateJiraGatewayRowInput): Vali
   }
 
   const rawKey = (input.draft.project_key ?? '').trim().toUpperCase()
-  const projectKey = input.isEvent ? rawKey : rawKey || input.defaultProjectKey.trim().toUpperCase()
+  const fallbackKey = input.defaultProjectKey.trim().toUpperCase() || (input.isEvent ? EVENT_DEFAULT_PROJECT_KEY : '')
+  const projectKey = rawKey || fallbackKey
   if (!projectKey) {
     setErr('project_key', '请选择系统ID', `请为「${titleLabel}」选择投产系统`)
   } else if (!isValidJiraProjectKey(projectKey)) {

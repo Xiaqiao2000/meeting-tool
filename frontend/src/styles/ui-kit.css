@@ -42,16 +42,20 @@ ul,ol{list-style:none}
 .hidden{display:none!important}
 
 /* ============================================================
-   一、按钮
+   一、按钮（高辨识度交互体系）
    ============================================================ */
 .btn{display:inline-flex;align-items:center;justify-content:center;gap:var(--sp-1);
-  min-height:var(--ctl-md);height:auto;padding:0.25em var(--sp-4);border:1px solid var(--border);
-  border-radius:var(--radius);background:var(--bg-card);color:var(--text-1);
-  font-size:var(--fs-body);line-height:1.25;cursor:pointer;transition:.15s;white-space:nowrap}
-.btn:hover{border-color:var(--primary);color:var(--primary)}
-.btn:active{opacity:.85}
-.btn-primary{background:var(--primary);border-color:var(--primary);color:#fff}
-.btn-primary:hover{background:var(--primary-hover);border-color:var(--primary-hover);color:#fff}
+  min-height:var(--ctl-md);height:auto;padding:0.28em var(--sp-4);border:1.5px solid #9eb3cc;
+  border-radius:7px;background:linear-gradient(180deg,#ffffff 0%,#f4f7fc 100%);color:#1e293b;
+  font-size:var(--fs-body);font-weight:600;line-height:1.25;cursor:pointer;transition:.15s;white-space:nowrap;
+  box-shadow:0 1px 2px rgba(15,23,42,.08),inset 0 1px 0 rgba(255,255,255,.95)}
+.btn:hover{border-color:var(--primary);background:linear-gradient(180deg,#f5faff 0%,#e8f2ff 100%);
+  color:var(--primary-active);box-shadow:0 3px 10px rgba(22,119,255,.16)}
+.btn:active{opacity:.92}
+.btn-primary{background:linear-gradient(180deg,#2d85ff 0%,#1668e8 100%);border-color:#0e5bd8;color:#fff;
+  box-shadow:0 2px 6px rgba(22,119,255,.32),inset 0 1px 0 rgba(255,255,255,.22)}
+.btn-primary:hover{background:linear-gradient(180deg,#4096ff 0%,#1677ff 100%);border-color:var(--primary);color:#fff;
+  box-shadow:0 4px 12px rgba(22,119,255,.38)}
 .btn-primary:active{background:var(--primary-active)}
 .btn-file-import{background:var(--primary-active);border-color:var(--primary-active);color:var(--bg-card);font-weight:600}
 .btn-file-export{background:var(--success-bg);border-color:var(--success-border);color:var(--success-strong)}
@@ -60,13 +64,17 @@ ul,ol{list-style:none}
 .btn-file-export:hover:not(:disabled){color:var(--success-strong);border-color:currentColor}
 .btn-file-template:hover:not(:disabled){color:var(--primary-active);border-color:currentColor}
 :is(.btn-file-import,.btn-file-export,.btn-file-template):focus-visible{outline:2px solid var(--primary-active);outline-offset:2px}
-.btn-danger{background:var(--error);border-color:var(--error);color:#fff}
-.btn-danger:hover{background:var(--error-text);color:#fff}
-.btn-text{border-color:transparent;background:transparent;color:var(--primary);padding:0.2em var(--sp-2)}
-.btn-lg{min-height:var(--ctl-lg);padding:0.3em var(--sp-6);font-size:var(--fs-h3);border-radius:var(--radius)}
-.btn-sm{min-height:var(--ctl-sm);padding:0.18em var(--sp-2);font-size:var(--fs-xs)}
+.btn-danger{background:linear-gradient(180deg,#ff5c5e 0%,#e03131 100%);border-color:#c92a2a;color:#fff;
+  box-shadow:0 2px 6px rgba(224,49,49,.28)}
+.btn-danger:hover{background:linear-gradient(180deg,#ff6b6d 0%,#cf1322 100%);border-color:#a8071a;color:#fff;
+  box-shadow:0 4px 10px rgba(207,19,34,.35)}
+.btn-text{border:1px solid #bfdbfe;background:#f0f6ff;color:var(--primary-active);font-weight:600;
+  padding:0.18em var(--sp-2);box-shadow:none}
+.btn-text:hover{background:#dbeafe;border-color:var(--primary);color:var(--primary-active)}
+.btn-lg{min-height:var(--ctl-lg);padding:0.3em var(--sp-6);font-size:var(--fs-h3);border-radius:8px}
+.btn-sm{min-height:var(--ctl-sm);padding:0.2em 10px;font-size:var(--fs-xs);border-radius:6px}
 .btn-block{width:100%}
-.btn[disabled]{background:var(--fill-muted);border-color:var(--border);color:var(--text-4);cursor:not-allowed}
+.btn[disabled]{background:var(--fill-muted);border-color:var(--border);color:var(--text-4);cursor:not-allowed;box-shadow:none}
 
 /* ============================================================
    二、表单
@@ -135,9 +143,12 @@ ul,ol{list-style:none}
 .table tbody tr:hover{background:var(--table-hover,var(--bg-hover))}
 .table tbody tr.selected{background:var(--primary-bg)}
 .table .col-op{text-align:right;white-space:nowrap}
-.table .link{color:var(--primary);cursor:pointer;margin-right:var(--sp-3)}
-.table .link:hover{text-decoration:underline}
-.table .link-danger{color:var(--error)}
+.table .link{display:inline-flex;align-items:center;padding:2px 9px;border-radius:6px;
+  background:#f0f6ff;border:1px solid #c5dcff;color:var(--primary-active);font-size:var(--fs-xs);
+  font-weight:600;cursor:pointer;margin-right:6px;line-height:1.45;transition:.15s}
+.table .link:hover{background:#dbeafe;border-color:var(--primary);text-decoration:none}
+.table .link-danger{background:#fff1f0;border-color:#ffa39e;color:var(--error-text)}
+.table .link-danger:hover{background:#ffccc7;border-color:var(--error);color:var(--error-text)}
 
 /* ============================================================
    六、分页

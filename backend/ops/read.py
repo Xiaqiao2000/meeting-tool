@@ -262,6 +262,11 @@ def agenda_locked_at(m):
 
 def meeting_projects(m):
     pinned = {row["project_id"]: row["minutes"] for row in m.agenda}
+    pinned_events = {
+        row["project_id"]: list(row["event_ids"])
+        for row in m.agenda
+        if isinstance(row.get("event_ids"), list) and row["event_ids"]
+    }
     locked_at = agenda_locked_at(m)
     exclusions = set(m.excluded_ids)
     reports = {
@@ -285,12 +290,17 @@ def meeting_projects(m):
     from .remediation import meeting_events
 
     projects = list(projects_query().filter(candidates).exclude(pk__in=exclusions))
-    incident_rows = meeting_events([p.pk for p in projects if p.group_id and p.group.kind == "events"],
-                                   m.start_date, m.end_date)
+    incident_rows = meeting_events(
+        [p.pk for p in projects if p.group_id and p.group.kind == "events"],
+        m.start_date,
+        m.end_date,
+        selected_events=pinned_events,
+    )
     for p in projects:
         row = project_detail(p, m, locked_at=locked_at)
         if row["group_kind"] == "events":
             row["meeting_events"] = incident_rows.get(p.pk, [])
+            row["selected_event_ids"] = pinned_events.get(p.pk, [])
         report = reports.get(p.pk)
         has_report = report and (report.progress or report.risk or report.plans or report.submitted)
         if p.pk not in pinned and not (row["todos"] or row.get("meeting_events") or has_report or conclusions.get(p.pk)):

@@ -25,7 +25,7 @@ import type {
 } from '@/api/types'
 import AiSummaryTrigger from '@/components/AiSummaryTrigger.vue'
 import AppModal from '@/components/AppModal.vue'
-import MeetingEventList from '../meetings/MeetingEventList.vue'
+import ProjectSingleAnalyticsPanel from '../projects/ProjectSingleAnalyticsPanel.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import JiraStatus from '@/components/JiraStatus.vue'
 import JiraSyncModal from '@/components/JiraSyncModal.vue'
@@ -580,19 +580,39 @@ function isEventGroupLegacyTodo(w: WorkItem): boolean {
 }
 
 const legacyTodoModalTarget = ref<WorkItem | null>(null)
+const expandedScreenProjectIds = ref<Set<number>>(new Set())
+const expandedScreenWorkKeys = ref<Set<string>>(new Set())
+const reportAnalyticsOpen = ref(false)
+
+function toggleScreenProjectExpand(projectId: number) {
+  const next = new Set(expandedScreenProjectIds.value)
+  if (next.has(projectId)) next.delete(projectId)
+  else next.add(projectId)
+  expandedScreenProjectIds.value = next
+}
+
+function toggleScreenWorkExpand(w: WorkItem) {
+  const key = workItemKey(w)
+  const next = new Set(expandedScreenWorkKeys.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  expandedScreenWorkKeys.value = next
+}
+
+function projectWorkItemsInScreen(projectId: number): WorkItem[] {
+  return scopedWorkItems.value.filter((w) => workItemProjectIds(w).includes(projectId))
+}
 
 function handleWorkItemActivate(w: WorkItem, event?: MouseEvent) {
+  if (event && (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0)) {
+    return
+  }
+  event?.preventDefault()
   if (isEventGroupLegacyTodo(w)) {
-    if (event && (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0)) {
-      return
-    }
-    event?.preventDefault()
     legacyTodoModalTarget.value = w
     return
   }
-  if (!event) {
-    void router.push(workItemDetailLocation(w))
-  }
+  toggleScreenWorkExpand(w)
 }
 
 function workItemProjectName(w: WorkItem): string {
@@ -1600,6 +1620,100 @@ function switchMode(nextMode: ScreenMode) {
 
 // ==================== 5. 汇报模式：事件项目列表、就地编辑与待办操作 ====================
 const isCurrentEventProject = computed(() => isEventProject(currentProject.value))
+const screenHeaderExtrasOpen = ref(false)
+const activeScreenEventId = ref<number | null>(null)
+
+const activeScreenMeetingEvents = computed(() => currentProject.value?.meeting_events || [])
+
+const activeScreenEvent = computed(() => {
+  const list = activeScreenMeetingEvents.value
+  if (!list.length) return null
+  return list.find((ev) => ev.id === activeScreenEventId.value) || list[0] || null
+})
+
+watch(
+  [() => currentProject.value?.id, () => activeScreenMeetingEvents.value],
+  ([, list]) => {
+    screenHeaderExtrasOpen.value = false
+    if (!list.length) {
+      activeScreenEventId.value = null
+      return
+    }
+    if (!activeScreenEventId.value || !list.some((ev) => ev.id === activeScreenEventId.value)) {
+      activeScreenEventId.value = list[0]!.id
+    }
+  },
+  { immediate: true }
+)
+
+const activeScreenEventSortedTasks = computed(() => {
+  const ev = activeScreenEvent.value
+  if (!ev || !Array.isArray(ev.tasks)) return []
+  const today = todayStr()
+  return ev.tasks
+    .map((t) => ({
+      ...t,
+      ...jiraFields(t),
+      overdue: Boolean(!t.done && t.due_date && t.due_date < today)
+    }))
+    .sort((a, b) => {
+      const pa = a.plan === 'short' ? 0 : 1
+      const pb = b.plan === 'short' ? 0 : 1
+      if (pa !== pb) return pa - pb
+      return a.id - b.id
+    })
+})
+
+const activeScreenShortTasks = computed(() =>
+  activeScreenEventSortedTasks.value.filter((t) => t.plan === 'short')
+)
+const activeScreenLongTasks = computed(() =>
+  activeScreenEventSortedTasks.value.filter((t) => t.plan !== 'short')
+)
+const activeScreenShortPager = useClientPagination(activeScreenShortTasks, 10)
+const activeScreenLongPager = useClientPagination(activeScreenLongTasks, 10)
+
+watch([() => currentProject.value?.id, activeScreenEventId], () => {
+  activeScreenShortPager.resetPage()
+  activeScreenLongPager.resetPage()
+})
+
+const activeScreenEventMetrics = computed(() => {
+  const shortList = activeScreenShortTasks.value
+  const longList = activeScreenLongTasks.value
+  const all = activeScreenEventSortedTasks.value
+  const total = all.length
+  const done = all.filter((t) => t.done).length
+  const open = total - done
+  const overdue = all.filter((t) => t.overdue).length
+  const blocked = all.filter((t) => !t.done && Boolean(t.block_reason)).length
+  const shortDone = shortList.filter((t) => t.done).length
+  const longDone = longList.filter((t) => t.done).length
+  return {
+    total,
+    done,
+    open,
+    overdue,
+    blocked,
+    rate: calcRate(done, total),
+    shortTotal: shortList.length,
+    shortDone,
+    longTotal: longList.length,
+    longDone
+  }
+})
+
+const hasAnyReportNarrative = computed(() => {
+  const r = currentProject.value?.report
+  if (!r) return false
+  return Boolean(
+    (r.progress || '').trim() ||
+      (r.plans || '').trim() ||
+      (r.risk || '').trim() ||
+      (r.conclusion || '').trim()
+  )
+})
+
 const availableReportTabs = computed<ReportTab[]>(() =>
   isCurrentEventProject.value ? ['events', 'carry'] : ['todos', 'milestones', 'carry']
 )
@@ -2605,17 +2719,56 @@ function protectReportOnReload(event: BeforeUnloadEvent) {
 }
 
 // ==================== 6. 右栏：上期遗留与会议链接 ====================
-const projectCarryOverItems = computed(() => {
+interface ScreenCarryOverItem {
+  id: number
+  project_id: number
+  title: string
+  assignee: string
+  assignee_name?: string
+  end_date: string | null
+  current_status: string
+  plan?: 'short' | 'long'
+  jira_key?: string | null
+  block_reason?: string
+  overdue?: boolean
+}
+
+const projectCarryOverItems = computed<ScreenCarryOverItem[]>(() => {
   const proj = currentProject.value
+  if (!proj) return []
+  if (isCurrentEventProject.value && scopeType.value === 'meeting') {
+    return activeScreenEventSortedTasks.value.map((t) => ({
+      id: t.id,
+      project_id: proj.id,
+      title: t.title,
+      assignee: t.assignee_name || '',
+      assignee_name: t.assignee_name || '—',
+      end_date: t.due_date || null,
+      plan: t.plan,
+      jira_key: t.jira_key || null,
+      block_reason: t.block_reason || '',
+      overdue: t.overdue,
+      current_status: t.done ? 'done' : 'open'
+    }))
+  }
   const rev = selectedMeeting.value?.review
-  if (!proj || !rev || !Array.isArray(rev.items)) return []
-  return rev.items.filter((it) => it.project_id === proj.id)
+  if (!rev || !Array.isArray(rev.items)) return []
+  return rev.items
+    .filter((it) => it.project_id === proj.id)
+    .map((it) => ({
+      id: it.id,
+      project_id: it.project_id,
+      title: it.title,
+      assignee: it.assignee,
+      end_date: it.end_date,
+      current_status: it.current_status
+    }))
 })
 
 const reportCarryPager = useClientPagination(projectCarryOverItems, 8)
 
 watch(
-  [() => currentProject.value?.id, scopeType, selectedMeetingId, customStart, customEnd],
+  [() => currentProject.value?.id, activeScreenEventId, scopeType, selectedMeetingId, customStart, customEnd],
   () => {
     reportMilestonesPager.resetPage()
     reportTodosPager.resetPage()
@@ -4044,14 +4197,6 @@ onBeforeUnmount(() => {
                       </button>
                     </div>
 
-                    <RouterLink
-                      v-if="drillType === 'assignee' && filterAssignee"
-                      class="btn btn-sm"
-                      :to="assigneeTodosLocation(filterAssignee)"
-                    >
-                      查看该成员全部未完成事项 ›
-                    </RouterLink>
-
                     <button type="button" class="btn btn-sm" @click="clearDrill">
                       ← 返回概览
                     </button>
@@ -4072,57 +4217,85 @@ onBeforeUnmount(() => {
                       </tr>
                     </thead>
                     <tbody>
-                      <tr
-                        v-for="p in drillProjectPager.items.value"
-                        :key="p.id"
-                        class="click-tr"
-                        @click="router.push(projectDetailLocation(p.id))"
-                      >
-                        <td class="cell-wrap">
-                          <div class="drill-proj-name">
-                            <span class="ov-cell-strong">{{ p.name }}</span>
-                            <span v-if="p.group_kind === 'events'" class="u-kind-tag is-short-fix">
-                              事件项目
+                      <template v-for="p in drillProjectPager.items.value" :key="p.id">
+                        <tr
+                          class="click-tr"
+                          :class="{ 'is-row-expanded': expandedScreenProjectIds.has(p.id) }"
+                          @click="toggleScreenProjectExpand(p.id)"
+                        >
+                          <td class="cell-wrap">
+                            <div class="drill-proj-name">
+                              <span class="ov-caret">{{ expandedScreenProjectIds.has(p.id) ? '▾' : '▸' }}</span>
+                              <span class="ov-cell-strong">{{ p.name }}</span>
+                              <span v-if="p.group_kind === 'events'" class="u-kind-tag is-short-fix">
+                                事件项目
+                              </span>
+                            </div>
+                          </td>
+                          <td class="cell-nowrap">
+                            <span class="u-health-tag" :class="healthClass(p.health)">
+                              {{ healthLabel(p.health) }}
                             </span>
-                          </div>
-                        </td>
-                        <td class="cell-nowrap">
-                          <span class="u-health-tag" :class="healthClass(p.health)">
-                            {{ healthLabel(p.health) }}
-                          </span>
-                        </td>
-                        <td class="cell-wrap ov-cell-sub">
-                          {{ p.health_reasons.join(' · ') }}
-                        </td>
-                        <td class="cell-nowrap" data-label="汇报人">{{ store.personName(p.reporter) }}</td>
-                        <td class="cell-nowrap" data-label="进度">
-                          <span v-if="p.workTotal === 0 && p.group_kind === 'events'" class="ov-cell-sub">
-                            {{ p.event_count }} 起事件
-                          </span>
-                          <ProgressBar v-else :rate="p.workRate" width="3.8em" />
-                        </td>
-                        <td class="cell-nowrap ov-num" data-label="未完 / 逾 / 阻">
-                          <span>{{ p.workOpen }}</span>
-                          <span class="ov-sep">/</span>
-                          <span :class="{ 'is-danger-text': p.workOverdue > 0 }">{{ p.workOverdue }}</span>
-                          <span class="ov-sep">/</span>
-                          <span :class="{ 'is-warn-text': p.workBlocked > 0 }">{{ p.workBlocked }}</span>
-                        </td>
-                        <td class="cell-nowrap" @click.stop>
-                          <div class="ov-table-links">
-                            <RouterLink class="ov-row-link" :to="projectDetailLocation(p.id)">
-                              详情
-                            </RouterLink>
-                            <button
-                              type="button"
-                              class="ov-row-link"
-                              @click="enterProjectReport(p.id)"
-                            >
-                              汇报
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
+                          </td>
+                          <td class="cell-wrap ov-cell-sub">
+                            {{ p.health_reasons.join(' · ') }}
+                          </td>
+                          <td class="cell-nowrap" data-label="汇报人">{{ store.personName(p.reporter) }}</td>
+                          <td class="cell-nowrap" data-label="进度">
+                            <span v-if="p.workTotal === 0 && p.group_kind === 'events'" class="ov-cell-sub">
+                              {{ p.event_count }} 起事件
+                            </span>
+                            <ProgressBar v-else :rate="p.workRate" width="3.8em" />
+                          </td>
+                          <td class="cell-nowrap ov-num" data-label="未完 / 逾 / 阻">
+                            <span>{{ p.workOpen }}</span>
+                            <span class="ov-sep">/</span>
+                            <span :class="{ 'is-danger-text': p.workOverdue > 0 }">{{ p.workOverdue }}</span>
+                            <span class="ov-sep">/</span>
+                            <span :class="{ 'is-warn-text': p.workBlocked > 0 }">{{ p.workBlocked }}</span>
+                          </td>
+                          <td class="cell-nowrap" @click.stop>
+                            <div class="ov-table-links">
+                              <button
+                                type="button"
+                                class="ov-row-link"
+                                @click="toggleScreenProjectExpand(p.id)"
+                              >
+                                {{ expandedScreenProjectIds.has(p.id) ? '收起' : '待办' }}
+                              </button>
+                              <button
+                                type="button"
+                                class="ov-row-link"
+                                @click="enterProjectReport(p.id)"
+                              >
+                                汇报
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                        <tr v-if="expandedScreenProjectIds.has(p.id)" class="ov-inline-expand-tr">
+                          <td colspan="7" class="ov-inline-expand-td">
+                            <div v-if="projectWorkItemsInScreen(p.id).length === 0" class="ov-cell-sub">
+                              该项目当前筛选范围内暂无待办事项
+                            </div>
+                            <div v-else class="ov-inline-task-list">
+                              <div
+                                v-for="tw in projectWorkItemsInScreen(p.id).slice(0, 12)"
+                                :key="workItemKey(tw)"
+                                class="ov-inline-task-row"
+                              >
+                                <span class="tag" :class="todoStatusMeta(tw).cls">{{ todoStatusMeta(tw).label }}</span>
+                                <span class="ov-inline-task-title">{{ tw.title }}</span>
+                                <span v-if="tw.block_reason && !isWorkItemDone(tw)" class="is-warn-text">阻塞：{{ tw.block_reason }}</span>
+                                <span class="ov-cell-sub">{{ workItemAssigneeName(tw) }}</span>
+                                <span class="ov-num" :class="{ 'is-danger-text': isWorkItemOverdue(tw) }">
+                                  {{ shortDate(workItemDueDate(tw)) }}
+                                </span>
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      </template>
                       <tr v-if="drillMeta.projectRows.length === 0">
                         <td colspan="7" class="ov-table-empty">当前筛选下暂无项目</td>
                       </tr>
@@ -4141,41 +4314,61 @@ onBeforeUnmount(() => {
                       </tr>
                     </thead>
                     <tbody>
-                      <tr
-                        v-for="w in drillWorkPager.items.value"
-                        :key="workItemKey(w)"
-                        class="click-tr"
-                        @click="handleWorkItemActivate(w)"
-                      >
-                        <td class="cell-wrap">
-                          <div class="ov-cell-strong">{{ w.title }}</div>
-                          <div v-if="w.block_reason && !isWorkItemDone(w)" class="ov-cell-block">
-                            阻塞：{{ w.block_reason }}
-                          </div>
-                        </td>
-                        <td class="cell-nowrap">
-                          <span class="u-kind-tag" :class="workItemKindClass(w.item_kind)">
-                            {{ workItemKindLabel(w.item_kind) }}
-                          </span>
-                        </td>
-                        <td class="cell-wrap ov-cell-sub" data-label="所属项目">{{ workItemProjectName(w) }}</td>
-                        <td class="cell-nowrap" data-label="跟进人">{{ workItemAssigneeName(w) }}</td>
-                        <td
-                          class="cell-nowrap ov-num"
-                          data-label="截止日期"
-                          :class="{ 'is-danger-text': isWorkItemOverdue(w) }"
+                      <template v-for="w in drillWorkPager.items.value" :key="workItemKey(w)">
+                        <tr
+                          class="click-tr"
+                          :class="{ 'is-row-expanded': expandedScreenWorkKeys.has(workItemKey(w)) }"
+                          @click="handleWorkItemActivate(w)"
                         >
-                          {{ shortDate(workItemDueDate(w)) }}
-                        </td>
-                        <td class="cell-wrap">
-                          <div class="ov-st-cell">
-                            <span class="tag" :class="todoStatusMeta(w).cls">
-                              {{ todoStatusMeta(w).label }}
+                          <td class="cell-wrap">
+                            <div class="ov-cell-strong">
+                              <span class="ov-caret">{{ expandedScreenWorkKeys.has(workItemKey(w)) ? '▾' : '▸' }}</span>
+                              {{ w.title }}
+                            </div>
+                            <div v-if="w.block_reason && !isWorkItemDone(w)" class="ov-cell-block">
+                              阻塞：{{ w.block_reason }}
+                            </div>
+                          </td>
+                          <td class="cell-nowrap">
+                            <span class="u-kind-tag" :class="workItemKindClass(w.item_kind)">
+                              {{ workItemKindLabel(w.item_kind) }}
                             </span>
-                            <JiraStatus v-if="w.jira_key || (w.sync_state && w.sync_state !== 'unlinked')" :item="w" />
-                          </div>
-                        </td>
-                      </tr>
+                          </td>
+                          <td class="cell-wrap ov-cell-sub" data-label="所属项目">{{ workItemProjectName(w) }}</td>
+                          <td class="cell-nowrap" data-label="跟进人">{{ workItemAssigneeName(w) }}</td>
+                          <td
+                            class="cell-nowrap ov-num"
+                            data-label="截止日期"
+                            :class="{ 'is-danger-text': isWorkItemOverdue(w) }"
+                          >
+                            {{ shortDate(workItemDueDate(w)) }}
+                          </td>
+                          <td class="cell-wrap">
+                            <div class="ov-st-cell">
+                              <span class="tag" :class="todoStatusMeta(w).cls">
+                                {{ todoStatusMeta(w).label }}
+                              </span>
+                              <JiraStatus v-if="w.jira_key || (w.sync_state && w.sync_state !== 'unlinked')" :item="w" />
+                            </div>
+                          </td>
+                        </tr>
+                        <tr v-if="expandedScreenWorkKeys.has(workItemKey(w))" class="ov-inline-expand-tr">
+                          <td colspan="6" class="ov-inline-expand-td">
+                            <div class="ov-work-expand-grid">
+                              <span><b>所属项目：</b>{{ workItemProjectName(w) }}</span>
+                              <span><b>跟进人：</b>{{ workItemAssigneeName(w) }}</span>
+                              <span><b>计划起止：</b>{{ shortDate(w.start_date) }} ~ {{ shortDate(workItemDueDate(w)) }}</span>
+                              <span v-if="w.event_title">
+                                <b>归属事件：</b>{{ w.event_title }}
+                              </span>
+                              <span v-if="w.block_reason && !isWorkItemDone(w)" class="is-warn-text">
+                                <b>阻塞原因：</b>{{ w.block_reason }}
+                              </span>
+                              <span v-if="w.description"><b>说明：</b>{{ w.description }}</span>
+                            </div>
+                          </td>
+                        </tr>
+                      </template>
                       <tr v-if="drillMeta.workRows.length === 0">
                         <td colspan="6" class="ov-table-empty">当前筛选下暂无事项</td>
                       </tr>
@@ -4238,43 +4431,69 @@ onBeforeUnmount(() => {
                   </div>
 
                   <div v-if="focusRiskProjects.length > 0" class="u-scroll u-list">
-                    <RouterLink
+                    <div
                       v-for="(p, idx) in focusRiskProjects"
                       :key="p.id"
-                      :to="projectDetailLocation(p.id)"
-                      class="u-row"
+                      class="ov-accordion-item"
                     >
-                      <span class="u-num" :class="{ 'is-top': idx < 3 }">
-                        {{ String(idx + 1).padStart(2, '0') }}
-                      </span>
-                      <span class="u-health-tag" :class="healthClass(p.health)">
-                        {{ healthLabel(p.health) }}
-                      </span>
-                      <span class="u-txt">
-                        <strong :title="p.name">{{ p.name }}</strong>
-                        <small :title="`${p.health_reasons.join(' · ')} · 汇报人 ${store.personName(p.reporter)}`">
-                          {{ p.health_reasons.join(' · ') }} · 汇报人 {{ store.personName(p.reporter) }}
-                        </small>
-                      </span>
-                      <span
-                        class="u-pill"
-                        :class="
-                          p.health === 'severe' || p.workOverdue > 0 ? 'is-danger' : 'is-warn'
-                        "
+                      <button
+                        type="button"
+                        class="u-row u-row-btn"
+                        :aria-expanded="expandedScreenProjectIds.has(p.id)"
+                        @click="toggleScreenProjectExpand(p.id)"
                       >
-                        <template v-if="p.workOverdue > 0">
-                          <b>{{ p.workOverdue }}</b>
-                          <small>逾期</small>
-                        </template>
-                        <template v-else-if="p.workBlocked > 0">
-                          <b>{{ p.workBlocked }}</b>
-                          <small>阻塞</small>
-                        </template>
-                        <template v-else>
-                          <small>详情</small>
-                        </template>
-                      </span>
-                    </RouterLink>
+                        <span class="u-num" :class="{ 'is-top': idx < 3 }">
+                          {{ String(idx + 1).padStart(2, '0') }}
+                        </span>
+                        <span class="u-health-tag" :class="healthClass(p.health)">
+                          {{ healthLabel(p.health) }}
+                        </span>
+                        <span class="u-txt">
+                          <strong :title="p.name">{{ p.name }}</strong>
+                          <small :title="`${p.health_reasons.join(' · ')} · 汇报人 ${store.personName(p.reporter)}`">
+                            {{ p.health_reasons.join(' · ') }} · 汇报人 {{ store.personName(p.reporter) }}
+                          </small>
+                        </span>
+                        <span
+                          class="u-pill"
+                          :class="
+                            p.health === 'severe' || p.workOverdue > 0 ? 'is-danger' : 'is-warn'
+                          "
+                        >
+                          <template v-if="p.workOverdue > 0">
+                            <b>{{ p.workOverdue }}</b>
+                            <small>逾期</small>
+                          </template>
+                          <template v-else-if="p.workBlocked > 0">
+                            <b>{{ p.workBlocked }}</b>
+                            <small>阻塞</small>
+                          </template>
+                          <template v-else>
+                            <small>{{ expandedScreenProjectIds.has(p.id) ? '收起' : '展开' }}</small>
+                          </template>
+                        </span>
+                      </button>
+                      <div v-if="expandedScreenProjectIds.has(p.id)" class="ov-row-inline-drawer">
+                        <div class="ov-drawer-top">
+                          <span class="ov-cell-sub">在制 {{ p.workOpen }} · 逾期 {{ p.workOverdue }} · 阻塞 {{ p.workBlocked }}</span>
+                          <button type="button" class="ov-row-link" @click="enterProjectReport(p.id)">
+                            切至大屏汇报 ›
+                          </button>
+                        </div>
+                        <div v-if="projectWorkItemsInScreen(p.id).length === 0" class="ov-cell-sub">暂无待办明细</div>
+                        <div v-else class="ov-inline-task-list">
+                          <div
+                            v-for="tw in projectWorkItemsInScreen(p.id).filter(x => !isWorkItemDone(x)).slice(0, 6)"
+                            :key="workItemKey(tw)"
+                            class="ov-inline-task-row"
+                          >
+                            <span class="tag" :class="todoStatusMeta(tw).cls">{{ todoStatusMeta(tw).label }}</span>
+                            <span class="ov-inline-task-title">{{ tw.title }}</span>
+                            <span class="ov-cell-sub">{{ workItemAssigneeName(tw) }}</span>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
                   </div>
                   <div v-else class="ov-empty-line">当前无重点风险或严重异常项目</div>
                 </section>
@@ -4295,37 +4514,52 @@ onBeforeUnmount(() => {
                   </div>
 
                   <div v-if="overdueWorkItems.length > 0" class="u-scroll u-list">
-                    <RouterLink
+                    <div
                       v-for="(w, idx) in overdueWorkItems"
                       :key="workItemKey(w)"
-                      :to="workItemDetailLocation(w)"
-                      class="u-row"
-                      @click="handleWorkItemActivate(w, $event)"
+                      class="ov-accordion-item"
                     >
-                      <span class="u-num" :class="{ 'is-top': idx < 3 }">
-                        {{ String(idx + 1).padStart(2, '0') }}
-                      </span>
-                      <span class="u-txt">
-                        <strong :title="w.title">
-                          <span
-                            v-if="w.item_kind !== 'todo'"
-                            class="u-kind-tag"
-                            :class="workItemKindClass(w.item_kind)"
-                          >
-                            {{ workItemKindLabel(w.item_kind) }}
-                          </span>
-                          {{ w.title }}
-                        </strong>
-                        <small :title="`${workItemProjectName(w)} · ${workItemAssigneeName(w)}`">
-                          {{ workItemProjectName(w) }} · {{ workItemAssigneeName(w) }} · 截止
-                          {{ shortMd(workItemDueDate(w)) }}
-                        </small>
-                      </span>
-                      <span class="u-pill is-danger">
-                        <b>{{ daysBetween(workItemDueDate(w), todayStr()) }}</b>
-                        <small>天逾期</small>
-                      </span>
-                    </RouterLink>
+                      <button
+                        type="button"
+                        class="u-row u-row-btn"
+                        :aria-expanded="expandedScreenWorkKeys.has(workItemKey(w))"
+                        @click="handleWorkItemActivate(w, $event)"
+                      >
+                        <span class="u-num" :class="{ 'is-top': idx < 3 }">
+                          {{ String(idx + 1).padStart(2, '0') }}
+                        </span>
+                        <span class="u-txt">
+                          <strong :title="w.title">
+                            <span
+                              v-if="w.item_kind !== 'todo'"
+                              class="u-kind-tag"
+                              :class="workItemKindClass(w.item_kind)"
+                            >
+                              {{ workItemKindLabel(w.item_kind) }}
+                            </span>
+                            {{ w.title }}
+                          </strong>
+                          <small :title="`${workItemProjectName(w)} · ${workItemAssigneeName(w)}`">
+                            {{ workItemProjectName(w) }} · {{ workItemAssigneeName(w) }} · 截止
+                            {{ shortMd(workItemDueDate(w)) }}
+                          </small>
+                        </span>
+                        <span class="u-pill is-danger">
+                          <b>{{ daysBetween(workItemDueDate(w), todayStr()) }}</b>
+                          <small>天逾期</small>
+                        </span>
+                      </button>
+                      <div v-if="expandedScreenWorkKeys.has(workItemKey(w))" class="ov-row-inline-drawer">
+                        <div class="ov-work-expand-grid">
+                          <span><b>状态：</b>{{ todoStatusMeta(w).label }}</span>
+                          <span><b>跟进人：</b>{{ workItemAssigneeName(w) }}</span>
+                          <span><b>截止：</b>{{ shortDate(workItemDueDate(w)) }}</span>
+                          <span v-if="w.block_reason" class="is-warn-text"><b>阻塞：</b>{{ w.block_reason }}</span>
+                          <span v-if="w.jira_key"><b>Jira：</b>{{ w.jira_key }}</span>
+                          <span v-if="w.description"><b>说明：</b>{{ w.description }}</span>
+                        </div>
+                      </div>
+                    </div>
                   </div>
                   <div v-else class="ov-empty-line">当前无逾期待办事项</div>
                 </section>
@@ -4346,37 +4580,51 @@ onBeforeUnmount(() => {
                   </div>
 
                   <div v-if="blockedWorkItems.length > 0" class="u-scroll u-list">
-                    <RouterLink
+                    <div
                       v-for="(w, idx) in blockedWorkItems"
                       :key="workItemKey(w)"
-                      :to="workItemDetailLocation(w)"
-                      class="u-row"
-                      @click="handleWorkItemActivate(w, $event)"
+                      class="ov-accordion-item"
                     >
-                      <span class="u-num" :class="{ 'is-top': idx < 3 }">
-                        {{ String(idx + 1).padStart(2, '0') }}
-                      </span>
-                      <span class="u-txt">
-                        <strong :title="w.title">
-                          <span
-                            v-if="w.item_kind !== 'todo'"
-                            class="u-kind-tag"
-                            :class="workItemKindClass(w.item_kind)"
-                          >
-                            {{ workItemKindLabel(w.item_kind) }}
-                          </span>
-                          {{ w.title }}
-                        </strong>
-                        <small :title="`${workItemProjectName(w)} · ${workItemAssigneeName(w)} · ${w.block_reason}`">
-                          {{ workItemProjectName(w) }} · {{ workItemAssigneeName(w) }} · 阻塞：{{
-                            w.block_reason
-                          }}
-                        </small>
-                      </span>
-                      <span class="u-pill is-warn">
-                        <small>阻塞中</small>
-                      </span>
-                    </RouterLink>
+                      <button
+                        type="button"
+                        class="u-row u-row-btn"
+                        :aria-expanded="expandedScreenWorkKeys.has(workItemKey(w))"
+                        @click="handleWorkItemActivate(w, $event)"
+                      >
+                        <span class="u-num" :class="{ 'is-top': idx < 3 }">
+                          {{ String(idx + 1).padStart(2, '0') }}
+                        </span>
+                        <span class="u-txt">
+                          <strong :title="w.title">
+                            <span
+                              v-if="w.item_kind !== 'todo'"
+                              class="u-kind-tag"
+                              :class="workItemKindClass(w.item_kind)"
+                            >
+                              {{ workItemKindLabel(w.item_kind) }}
+                            </span>
+                            {{ w.title }}
+                          </strong>
+                          <small :title="`${workItemProjectName(w)} · ${workItemAssigneeName(w)} · ${w.block_reason}`">
+                            {{ workItemProjectName(w) }} · {{ workItemAssigneeName(w) }} · 阻塞：{{
+                              w.block_reason
+                            }}
+                          </small>
+                        </span>
+                        <span class="u-pill is-warn">
+                          <small>阻塞中</small>
+                        </span>
+                      </button>
+                      <div v-if="expandedScreenWorkKeys.has(workItemKey(w))" class="ov-row-inline-drawer">
+                        <div class="ov-work-expand-grid">
+                          <span><b>项目：</b>{{ workItemProjectName(w) }}</span>
+                          <span><b>跟进人：</b>{{ workItemAssigneeName(w) }}</span>
+                          <span><b>截止：</b>{{ shortDate(workItemDueDate(w)) }}</span>
+                          <span class="is-warn-text"><b>阻塞原因：</b>{{ w.block_reason }}</span>
+                          <span v-if="w.jira_key"><b>Jira：</b>{{ w.jira_key }}</span>
+                        </div>
+                      </div>
+                    </div>
                   </div>
                   <div v-else class="ov-empty-line">当前无阻塞事项</div>
                 </section>
@@ -4442,36 +4690,49 @@ onBeforeUnmount(() => {
                 </div>
 
                 <div v-if="oldestTop10List.length > 0" class="u-scroll u-list">
-                  <RouterLink
+                  <div
                     v-for="(x, idx) in oldestTop10List"
                     :key="workItemKey(x.item)"
-                    :to="workItemDetailLocation(x.item)"
-                    class="u-row"
-                    @click="handleWorkItemActivate(x.item, $event)"
+                    class="ov-accordion-item"
                   >
-                    <span class="u-num" :class="{ 'is-top': idx < 3 }">
-                      {{ String(idx + 1).padStart(2, '0') }}
-                    </span>
-                    <span class="u-txt">
-                      <strong :title="x.item.title">
-                        <span
-                          v-if="x.item.item_kind !== 'todo'"
-                          class="u-kind-tag"
-                          :class="workItemKindClass(x.item.item_kind)"
-                        >
-                          {{ workItemKindLabel(x.item.item_kind) }}
-                        </span>
-                        {{ x.item.title }}
-                      </strong>
-                      <small :title="`${x.projectName} · ${x.assigneeName}`">
-                        {{ x.projectName }} · {{ x.assigneeName }}
-                      </small>
-                    </span>
-                    <span class="u-pill">
-                      <b>{{ x.ageDays }}</b>
-                      <small>天</small>
-                    </span>
-                  </RouterLink>
+                    <button
+                      type="button"
+                      class="u-row u-row-btn"
+                      :aria-expanded="expandedScreenWorkKeys.has(workItemKey(x.item))"
+                      @click="handleWorkItemActivate(x.item, $event)"
+                    >
+                      <span class="u-num" :class="{ 'is-top': idx < 3 }">
+                        {{ String(idx + 1).padStart(2, '0') }}
+                      </span>
+                      <span class="u-txt">
+                        <strong :title="x.item.title">
+                          <span
+                            v-if="x.item.item_kind !== 'todo'"
+                            class="u-kind-tag"
+                            :class="workItemKindClass(x.item.item_kind)"
+                          >
+                            {{ workItemKindLabel(x.item.item_kind) }}
+                          </span>
+                          {{ x.item.title }}
+                        </strong>
+                        <small :title="`${x.projectName} · ${x.assigneeName}`">
+                          {{ x.projectName }} · {{ x.assigneeName }}
+                        </small>
+                      </span>
+                      <span class="u-pill">
+                        <b>{{ x.ageDays }}</b>
+                        <small>天</small>
+                      </span>
+                    </button>
+                    <div v-if="expandedScreenWorkKeys.has(workItemKey(x.item))" class="ov-row-inline-drawer">
+                      <div class="ov-work-expand-grid">
+                        <span><b>状态：</b>{{ todoStatusMeta(x.item).label }}</span>
+                        <span><b>截止：</b>{{ shortDate(workItemDueDate(x.item)) }}</span>
+                        <span v-if="x.item.block_reason" class="is-warn-text"><b>阻塞：</b>{{ x.item.block_reason }}</span>
+                        <span v-if="x.item.jira_key"><b>Jira：</b>{{ x.item.jira_key }}</span>
+                      </div>
+                    </div>
+                  </div>
                 </div>
                 <div v-else class="ov-empty-line">暂无在制待办事项</div>
               </section>
@@ -4496,50 +4757,63 @@ onBeforeUnmount(() => {
                 </div>
 
                 <div v-if="dueSoonWorkItems.length > 0" class="u-scroll u-list">
-                  <RouterLink
+                  <div
                     v-for="(x, idx) in dueSoonWorkItems"
                     :key="workItemKey(x.item)"
-                    :to="workItemDetailLocation(x.item)"
-                    class="u-row"
-                    @click="handleWorkItemActivate(x.item, $event)"
+                    class="ov-accordion-item"
                   >
-                    <span class="u-num" :class="{ 'is-top': idx < 3 }">
-                      {{ String(idx + 1).padStart(2, '0') }}
-                    </span>
-                    <span class="u-txt">
-                      <strong :title="x.item.title">
-                        <span
-                          v-if="x.item.item_kind !== 'todo'"
-                          class="u-kind-tag"
-                          :class="workItemKindClass(x.item.item_kind)"
-                        >
-                          {{ workItemKindLabel(x.item.item_kind) }}
-                        </span>
-                        {{ x.item.title }}
-                      </strong>
-                      <small :title="`${x.projectName} · ${x.assigneeName}`">
-                        {{ x.projectName }} · {{ x.assigneeName }} · 截止
-                        {{ shortMd(workItemDueDate(x.item)) }}
-                      </small>
-                    </span>
-                    <span
-                      class="u-pill"
-                      :class="x.daysLeft === 0 ? 'is-danger' : 'is-warn'"
+                    <button
+                      type="button"
+                      class="u-row u-row-btn"
+                      :aria-expanded="expandedScreenWorkKeys.has(workItemKey(x.item))"
+                      @click="handleWorkItemActivate(x.item, $event)"
                     >
-                      <template v-if="x.daysLeft === 0">
-                        <b>今天</b>
-                        <small>到期</small>
-                      </template>
-                      <template v-else-if="x.daysLeft === 1">
-                        <b>明天</b>
-                        <small>到期</small>
-                      </template>
-                      <template v-else>
-                        <b>{{ x.daysLeft }}</b>
-                        <small>天后</small>
-                      </template>
-                    </span>
-                  </RouterLink>
+                      <span class="u-num" :class="{ 'is-top': idx < 3 }">
+                        {{ String(idx + 1).padStart(2, '0') }}
+                      </span>
+                      <span class="u-txt">
+                        <strong :title="x.item.title">
+                          <span
+                            v-if="x.item.item_kind !== 'todo'"
+                            class="u-kind-tag"
+                            :class="workItemKindClass(x.item.item_kind)"
+                          >
+                            {{ workItemKindLabel(x.item.item_kind) }}
+                          </span>
+                          {{ x.item.title }}
+                        </strong>
+                        <small :title="`${x.projectName} · ${x.assigneeName}`">
+                          {{ x.projectName }} · {{ x.assigneeName }} · 截止
+                          {{ shortMd(workItemDueDate(x.item)) }}
+                        </small>
+                      </span>
+                      <span
+                        class="u-pill"
+                        :class="x.daysLeft === 0 ? 'is-danger' : 'is-warn'"
+                      >
+                        <template v-if="x.daysLeft === 0">
+                          <b>今天</b>
+                          <small>到期</small>
+                        </template>
+                        <template v-else-if="x.daysLeft === 1">
+                          <b>明天</b>
+                          <small>到期</small>
+                        </template>
+                        <template v-else>
+                          <b>{{ x.daysLeft }}</b>
+                          <small>天后</small>
+                        </template>
+                      </span>
+                    </button>
+                    <div v-if="expandedScreenWorkKeys.has(workItemKey(x.item))" class="ov-row-inline-drawer">
+                      <div class="ov-work-expand-grid">
+                        <span><b>状态：</b>{{ todoStatusMeta(x.item).label }}</span>
+                        <span><b>截止：</b>{{ shortDate(workItemDueDate(x.item)) }}</span>
+                        <span v-if="x.item.block_reason" class="is-warn-text"><b>阻塞：</b>{{ x.item.block_reason }}</span>
+                        <span v-if="x.item.jira_key"><b>Jira：</b>{{ x.item.jira_key }}</span>
+                      </div>
+                    </div>
+                  </div>
                 </div>
                 <div v-else class="ov-empty-line">今天及未来 3 天无到期事项</div>
               </section>
@@ -4559,7 +4833,7 @@ onBeforeUnmount(() => {
           </div>
 
           <div v-else class="report-flow">
-            <!-- 1. 控制条与项目标题分离 -->
+            <!-- 1. 会议投屏重构版头部：聚焦项目标题 + 关键 KPI 指标带，次要链接收入「更多」折叠面板 -->
             <section class="dpanel report-header-card">
               <div class="report-control-bar">
                 <div class="report-ctrl-left">
@@ -4596,15 +4870,6 @@ onBeforeUnmount(() => {
                 </div>
 
                 <div class="report-ctrl-right">
-                  <template v-if="canShareMeetingReport">
-                    <RouterLink class="btn btn-sm" :to="meetingReportRelativePath">
-                      打开会议汇报
-                    </RouterLink>
-                    <button type="button" class="btn btn-sm" @click="copyMeetingReportLink">
-                      复制汇报链接
-                    </button>
-                  </template>
-
                   <button
                     v-if="canPresentCurrentProject"
                     type="button"
@@ -4622,156 +4887,191 @@ onBeforeUnmount(() => {
                     }}
                   </button>
 
-                  <span v-if="scopeType === 'meeting'" class="t-sm t-2">预计用时 {{ currentProject.minutes }} 分钟</span>
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    :class="{ 'btn-primary': reportAnalyticsOpen }"
+                    :aria-expanded="reportAnalyticsOpen"
+                    @click="reportAnalyticsOpen = !reportAnalyticsOpen"
+                  >
+                    {{ reportAnalyticsOpen ? '收起待办分析 ▴' : '项目待办分析 ▾' }}
+                  </button>
+
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    :class="{ 'btn-primary': screenHeaderExtrasOpen }"
+                    :aria-expanded="screenHeaderExtrasOpen"
+                    @click="screenHeaderExtrasOpen = !screenHeaderExtrasOpen"
+                  >
+                    {{ screenHeaderExtrasOpen ? '收起更多 ▴' : '更多信息 ▾' }}
+                  </button>
+
                   <span v-if="isMeetingEnded" class="tag tag-default">已结束 · 只读快照</span>
                 </div>
               </div>
 
               <div class="report-identity">
-                <div class="report-title-row">
-                  <div class="report-title-main">
-                    <h1 class="report-proj-heading">{{ currentProject.name }}</h1>
-                    <span v-if="isCurrentEventProject" class="tag tag-processing">事件项目</span>
-                    <span v-else class="tag" :class="projectStatusTagClass(currentProject.status)">
-                      {{ projectStatusLabel(currentProject.status) }}
-                    </span>
-                    <span class="tag tag-default">
-                      {{ store.groupName(currentProject.group_id) }}
-                    </span>
-                  </div>
-
-                  <div class="report-title-actions">
-                    <span
-                      v-if="scopeType === 'meeting'"
-                      class="tag"
-                      :class="currentProject.report.submitted ? 'tag-success' : 'tag-default'"
-                    >
-                      {{ currentProject.report.submitted ? '汇报已提交' : '草稿 / 待补充' }}
-                    </span>
-                    <RouterLink
-                      class="btn btn-sm"
-                      :to="projectDetailLocation(currentProject.id)"
-                    >
-                      项目详情
-                    </RouterLink>
-                  </div>
-                </div>
-
-                <div class="report-meta-strip">
-                  <span class="report-meta-item">
-                    <span class="meta-k">汇报人</span>
-                    <span class="meta-v">{{ store.personName(currentProject.reporter) }}</span>
-                  </span>
-                  <span class="report-meta-item">
-                    <span class="meta-k">周期</span>
-                    <span class="meta-v t-num">
-                      {{
-                        currentProject.start_date || currentProject.end_date
-                          ? `${shortDate(currentProject.start_date)} ~ ${shortDate(currentProject.end_date)}`
-                          : '未设置'
-                      }}
-                    </span>
-                  </span>
-
-                  <template v-if="isCurrentEventProject">
-                    <span class="report-meta-item">
-                      <span class="meta-k">关联事件</span>
-                      <span class="meta-v t-num">{{ currentEventStats.total }} 条</span>
-                    </span>
-                    <span class="report-meta-item">
-                      <span class="meta-k">最近事件</span>
-                      <span
-                        class="meta-v t-num"
-                        :title="currentEventStats.latestAt ? formatDateTime(currentEventStats.latestAt) : ''"
-                      >
-                        {{ formatEventTimeCompact(currentEventStats.latestAt) }}
+                <div class="screen-hero-main">
+                  <div class="screen-hero-left">
+                    <div class="report-title-main">
+                      <h1 class="report-proj-heading">{{ currentProject.name }}</h1>
+                      <span v-if="isCurrentEventProject" class="tag tag-processing">事件维护</span>
+                      <span v-else class="tag" :class="projectStatusTagClass(currentProject.status)">
+                        {{ projectStatusLabel(currentProject.status) }}
                       </span>
-                    </span>
-                    <span v-if="currentEventStats.pendingTime > 0" class="report-meta-item">
-                      <span class="meta-k">待补录</span>
-                      <span class="meta-v t-num t-warning">{{ currentEventStats.pendingTime }}</span>
-                    </span>
-                    <span
-                      v-if="currentProject.event_system_ids.length > 0"
-                      class="report-meta-item"
-                    >
-                      <span class="meta-k">采集系统</span>
-                      <span class="sys-chips">
-                        <span
-                          v-for="sysId in currentProject.event_system_ids"
-                          :key="sysId"
-                          class="sys-chip"
-                        >
-                          {{ sysId }}
+                      <span class="tag tag-default">
+                        {{ store.groupName(currentProject.group_id) }}
+                      </span>
+                      <span
+                        v-if="scopeType === 'meeting'"
+                        class="tag"
+                        :class="currentProject.report.submitted ? 'tag-success' : 'tag-default'"
+                      >
+                        {{ currentProject.report.submitted ? '汇报已提交' : '待补充汇报' }}
+                      </span>
+                    </div>
+                    <div class="report-meta-strip">
+                      <span class="report-meta-item">
+                        <span class="meta-k">汇报人</span>
+                        <span class="meta-v">{{ store.personName(currentProject.reporter) }}</span>
+                      </span>
+                      <span class="report-meta-item">
+                        <span class="meta-k">周期</span>
+                        <span class="meta-v t-num">
+                          {{
+                            currentProject.start_date || currentProject.end_date
+                              ? `${shortDate(currentProject.start_date)} ~ ${shortDate(currentProject.end_date)}`
+                              : '未设置'
+                          }}
                         </span>
                       </span>
-                    </span>
-                  </template>
-
-                  <template v-else>
-                    <span class="report-meta-item">
-                      <span class="meta-k">进度</span>
-                      <span class="meta-v t-num">
-                        <b class="t-primary">
-                          {{
-                            currentProject.stats.rate === null
-                              ? '—'
-                              : `${currentProject.stats.rate}%`
-                          }}
-                        </b>
-                        （{{ currentProject.stats.done }}/{{ currentProject.stats.total }}）
+                      <span v-if="scopeType === 'meeting'" class="report-meta-item">
+                        <span class="meta-k">预计用时</span>
+                        <span class="meta-v t-num">{{ currentProject.minutes }} 分钟</span>
                       </span>
-                    </span>
-                    <span class="report-meta-item">
-                      <span class="meta-k">逾期</span>
-                      <span
-                        class="meta-v t-num"
-                        :class="{ 't-error': currentProject.stats.overdue > 0 }"
-                      >
-                        {{ currentProject.stats.overdue }}
-                      </span>
-                    </span>
-                    <span class="report-meta-item">
-                      <span class="meta-k">阻塞</span>
-                      <span
-                        class="meta-v t-num"
-                        :class="{ 't-warning': currentProject.stats.blocked > 0 }"
-                      >
-                        {{ currentProject.stats.blocked }}
-                      </span>
-                    </span>
-                  </template>
-                </div>
-
-                <details
-                  v-if="hasCurrentProjectDetails"
-                  :key="`details-${currentProject.id}`"
-                  class="report-meta-details"
-                >
-                  <summary>
-                    <span>跟进人：{{ currentProjectFollowersPreview }}</span>
-                    <span v-if="currentProject.risk" class="tag tag-error">含长期风险说明</span>
-                  </summary>
-                  <div class="report-details-body">
-                    <div v-if="currentProjectFollowersNames.length > 0" class="report-details-row">
-                      <span class="meta-k">全部跟进人</span>
-                      <span class="meta-v">{{ currentProjectFollowersNames.join('、') }}</span>
-                    </div>
-                    <div v-if="currentProject.risk" class="report-details-row">
-                      <span class="meta-k">项目长期风险</span>
-                      <span class="meta-v report-details-risk">{{ currentProject.risk }}</span>
                     </div>
                   </div>
-                </details>
+
+                  <!-- 高对比度投屏核心 KPI 指标带（5米外一眼清晰可读） -->
+                  <div class="screen-kpi-pills">
+                    <template v-if="isCurrentEventProject && scopeType === 'meeting'">
+                      <div class="skpi-card">
+                        <span class="skpi-lbl">本场事件</span>
+                        <b class="skpi-val t-num">{{ currentEventStats.total }} 起</b>
+                      </div>
+                      <div class="skpi-card is-primary">
+                        <span class="skpi-lbl">当前事件闭环</span>
+                        <b class="skpi-val t-num">
+                          {{ activeScreenEventMetrics.done }}/{{ activeScreenEventMetrics.total }}
+                          <small v-if="activeScreenEventMetrics.rate !== null">
+                            ({{ activeScreenEventMetrics.rate }}%)
+                          </small>
+                        </b>
+                      </div>
+                      <div class="skpi-card">
+                        <span class="skpi-lbl">短期 / 长期</span>
+                        <b class="skpi-val t-num">
+                          {{ activeScreenEventMetrics.shortDone }}/{{ activeScreenEventMetrics.shortTotal }}
+                          <span class="skpi-sep">·</span>
+                          {{ activeScreenEventMetrics.longDone }}/{{ activeScreenEventMetrics.longTotal }}
+                        </b>
+                      </div>
+                      <div
+                        class="skpi-card"
+                        :class="{ 'is-danger': activeScreenEventMetrics.overdue > 0 }"
+                      >
+                        <span class="skpi-lbl">逾期整改</span>
+                        <b class="skpi-val t-num">{{ activeScreenEventMetrics.overdue }} 项</b>
+                      </div>
+                    </template>
+                    <template v-else-if="isCurrentEventProject">
+                      <div class="skpi-card">
+                        <span class="skpi-lbl">关联事件</span>
+                        <b class="skpi-val t-num">{{ currentEventStats.total }} 条</b>
+                      </div>
+                      <div class="skpi-card">
+                        <span class="skpi-lbl">最近事件</span>
+                        <b class="skpi-val t-num">{{ formatEventTimeCompact(currentEventStats.latestAt) }}</b>
+                      </div>
+                    </template>
+                    <template v-else>
+                      <div class="skpi-card is-primary">
+                        <span class="skpi-lbl">完成率</span>
+                        <b class="skpi-val t-num">
+                          {{ currentProject.stats.rate === null ? '—' : `${currentProject.stats.rate}%` }}
+                          <small>({{ currentProject.stats.done }}/{{ currentProject.stats.total }})</small>
+                        </b>
+                      </div>
+                      <div class="skpi-card">
+                        <span class="skpi-lbl">未完成</span>
+                        <b class="skpi-val t-num">{{ currentProject.stats.open }} 条</b>
+                      </div>
+                      <div
+                        class="skpi-card"
+                        :class="{ 'is-danger': currentProject.stats.overdue > 0 }"
+                      >
+                        <span class="skpi-lbl">逾期</span>
+                        <b class="skpi-val t-num">{{ currentProject.stats.overdue }} 条</b>
+                      </div>
+                      <div
+                        class="skpi-card"
+                        :class="{ 'is-warn': currentProject.stats.blocked > 0 }"
+                      >
+                        <span class="skpi-lbl">阻塞</span>
+                        <b class="skpi-val t-num">{{ currentProject.stats.blocked }} 条</b>
+                      </div>
+                    </template>
+                  </div>
+                </div>
+
+                <!-- 折叠的次要操作与项目背景资料（默认隐藏，避免挤占大屏空间） -->
+                <div v-if="screenHeaderExtrasOpen" class="screen-extras-drawer">
+                  <div v-if="canShareMeetingReport" class="flex items-center gap-2 flex-wrap">
+                    <RouterLink class="btn btn-sm" :to="meetingReportRelativePath">
+                      打开会议汇报页
+                    </RouterLink>
+                    <button type="button" class="btn btn-sm" @click="copyMeetingReportLink">
+                      复制汇报链接
+                    </button>
+                  </div>
+                  <div v-if="currentProjectFollowersNames.length > 0" class="report-details-row">
+                    <span class="meta-k">全部跟进人</span>
+                    <span class="meta-v">{{ currentProjectFollowersNames.join('、') }}</span>
+                  </div>
+                  <div v-if="currentProject.risk" class="report-details-row">
+                    <span class="meta-k">项目长期风险</span>
+                    <span class="meta-v report-details-risk">{{ currentProject.risk }}</span>
+                  </div>
+                  <div
+                    v-if="isCurrentEventProject && currentProject.event_system_ids.length > 0"
+                    class="report-details-row"
+                  >
+                    <span class="meta-k">采集系统</span>
+                    <span class="sys-chips">
+                      <span
+                        v-for="sysId in currentProject.event_system_ids"
+                        :key="sysId"
+                        class="sys-chip"
+                      >
+                        {{ sysId }}
+                      </span>
+                    </span>
+                  </div>
+                </div>
+
+                <div v-if="reportAnalyticsOpen && currentProject" class="mt-3">
+                  <ProjectSingleAnalyticsPanel :project="(currentProject as unknown as Project)" compact />
+                </div>
               </div>
             </section>
 
-            <!-- 2. 第一阅读区：本期进展（标题去重）、风险与协调、会议结论 -->
-            <section class="dpanel report-reading-card">
+            <!-- 2. 智能汇报摘要区：无内容时自动收成单行提示条，有内容时以高对比度分块呈现 -->
+            <section v-if="hasAnyReportNarrative" class="dpanel report-reading-card">
               <div class="report-reading-head">
                 <h2 class="report-reading-title">
                   <span class="title-accent" />
-                  <span>本期进展</span>
+                  <span>本期汇报与会议结论</span>
                 </h2>
                 <button
                   v-if="canEditMeetingReport"
@@ -4783,57 +5083,38 @@ onBeforeUnmount(() => {
                 </button>
               </div>
 
-              <div class="report-primary-progress">
-                <div
-                  class="report-progress-text"
-                  :class="{ 'is-empty': !currentProject.report.progress }"
-                >
-                  {{
-                    currentProject.report.progress ||
-                    (scopeType === 'meeting' ? '暂无本期进展记录' : '选择指定会议查看本期进展')
-                  }}
+              <div class="screen-narrative-grid">
+                <div v-if="(currentProject.report.progress || '').trim()" class="sn-card is-progress">
+                  <div class="sn-label">本期进展</div>
+                  <div class="sn-text">{{ currentProject.report.progress }}</div>
                 </div>
-              </div>
-
-              <div
-                class="report-secondary-grid"
-                :class="{ 'has-plans-col': Boolean(currentProject.report.plans?.trim()) }"
-              >
-                <div
-                  v-if="currentProject.report.plans && currentProject.report.plans.trim()"
-                  class="report-secondary-item has-plans"
-                >
-                  <div class="report-section-label">后续计划</div>
-                  <div class="report-secondary-text">
-                    {{ currentProject.report.plans }}
-                  </div>
+                <div v-if="(currentProject.report.plans || '').trim()" class="sn-card is-plans">
+                  <div class="sn-label">后续计划</div>
+                  <div class="sn-text">{{ currentProject.report.plans }}</div>
                 </div>
-                <div
-                  class="report-secondary-item"
-                  :class="{ 'has-risk': Boolean(currentProject.report.risk) }"
-                >
-                  <div class="report-section-label">风险与需协调事项</div>
-                  <div
-                    class="report-secondary-text"
-                    :class="{ 'is-empty': !currentProject.report.risk }"
-                  >
-                    {{ currentProject.report.risk || '暂无风险说明' }}
-                  </div>
+                <div v-if="(currentProject.report.risk || '').trim()" class="sn-card is-risk">
+                  <div class="sn-label">风险与需协调事项</div>
+                  <div class="sn-text">{{ currentProject.report.risk }}</div>
                 </div>
-                <div
-                  class="report-secondary-item"
-                  :class="{ 'has-conclusion': Boolean(currentProject.report.conclusion) }"
-                >
-                  <div class="report-section-label">会议结论与行动要求</div>
-                  <div
-                    class="report-secondary-text"
-                    :class="{ 'is-empty': !currentProject.report.conclusion }"
-                  >
-                    {{ currentProject.report.conclusion || '暂无会议结论' }}
-                  </div>
+                <div v-if="(currentProject.report.conclusion || '').trim()" class="sn-card is-conclusion">
+                  <div class="sn-label">会议结论与行动要求</div>
+                  <div class="sn-text">{{ currentProject.report.conclusion }}</div>
                 </div>
               </div>
             </section>
+            <div v-else class="dpanel screen-narrative-empty-bar">
+              <span class="t-sm t-3">
+                {{ scopeType === 'meeting' ? '本期汇报暂未填写进展、风险或结论' : '选择指定会议查看本期进展与结论' }}
+              </span>
+              <button
+                v-if="canEditMeetingReport"
+                type="button"
+                class="btn btn-sm"
+                @click="openEditReportModal"
+              >
+                + 填写本期汇报
+              </button>
+            </div>
 
             <!-- 3. 宽明细工作区（按项目类型单面板标签切换） -->
             <section class="dpanel report-workspace-card">
@@ -4979,17 +5260,11 @@ onBeforeUnmount(() => {
                     >
                       {{ currentProjectEventsLoading ? '刷新中…' : '刷新事件' }}
                     </button>
-                    <RouterLink
-                      class="btn btn-sm"
-                      :to="projectDetailLocation(currentProject.id)"
-                    >
-                      维护事件 ›
-                    </RouterLink>
                   </template>
                 </div>
               </div>
 
-              <!-- 面板：事件项目 · 关联生产事件（去除重复统计条） -->
+              <!-- 面板：事件项目 · 会议大屏清晰投屏看板（自动展开当前事件，短期与长期方案分栏有序编号展示） -->
               <section
                 v-if="isCurrentEventProject"
                 id="report-panel-events"
@@ -4999,11 +5274,305 @@ onBeforeUnmount(() => {
                 data-report-panel="events"
                 :hidden="activeReportTab !== 'events'"
               >
-                <MeetingEventList v-if="scopeType === 'meeting'" :key="currentProject.id" :events="currentProject.meeting_events">
-                  <template #event-actions="{ event }">
-                    <button v-if="canFillCollectedEventTime(event)" type="button" class="btn btn-sm" @click="openEventTimeModal(event)">补录发生时间</button>
+                <div v-if="scopeType === 'meeting'" class="proj-ev-stage">
+                  <div v-if="!currentProject.meeting_events" class="panel-empty">
+                    这场会议的历史快照未保存事件明细
+                  </div>
+                  <div v-else-if="activeScreenMeetingEvents.length === 0" class="panel-empty">
+                    本周期没有符合拉取条件的事件
+                  </div>
+                  <template v-else>
+                    <!-- 多事件快速切换条 -->
+                    <div
+                      v-if="activeScreenMeetingEvents.length > 1"
+                      class="proj-ev-switcher"
+                      role="tablist"
+                      aria-label="切换本场投屏事件"
+                    >
+                      <button
+                        v-for="ev in activeScreenMeetingEvents"
+                        :key="ev.id"
+                        type="button"
+                        role="tab"
+                        class="proj-ev-tab"
+                        :class="{ active: activeScreenEvent?.id === ev.id }"
+                        :aria-selected="activeScreenEvent?.id === ev.id"
+                        @click="activeScreenEventId = ev.id"
+                      >
+                        <span v-if="ev.level" class="tag" :class="eventLevelTagClass(ev.level)">{{ ev.level }}</span>
+                        <b class="t-num">{{ ev.jira_key || `INC-${ev.id}` }}</b>
+                        <span v-if="normalizeEventSystemText(ev.system)" class="tag tag-default">
+                          {{ normalizeEventSystemText(ev.system) }}
+                        </span>
+                        <span class="tag t-num" :class="ev.overdue > 0 ? 'tag-error' : 'tag-default'">
+                          {{ ev.done }}/{{ ev.total }}
+                        </span>
+                      </button>
+                    </div>
+
+                    <!-- 当前投屏事件核心聚焦区 -->
+                    <div v-if="activeScreenEvent" class="proj-ev-spotlight">
+                      <div class="proj-ev-hero">
+                        <div class="proj-ev-hero-top">
+                          <div class="proj-ev-hero-id">
+                            <span
+                              v-if="activeScreenEvent.level"
+                              class="tag"
+                              :class="eventLevelTagClass(activeScreenEvent.level)"
+                            >
+                              {{ activeScreenEvent.level }}
+                            </span>
+                            <h2 class="proj-ev-code t-num">
+                              {{ activeScreenEvent.jira_key || `INC-${activeScreenEvent.id}` }}
+                            </h2>
+                            <span
+                              v-if="normalizeEventSystemText(activeScreenEvent.system)"
+                              class="tag tag-processing"
+                            >
+                              {{ normalizeEventSystemText(activeScreenEvent.system) }}
+                            </span>
+                            <span
+                              v-for="reason in activeScreenEvent.reasons"
+                              :key="reason"
+                              class="tag"
+                              :class="reason === '仍有逾期待办' ? 'tag-error' : 'tag-default'"
+                            >
+                              {{ reason }}
+                            </span>
+                          </div>
+                          <div class="proj-ev-hero-right">
+                            <button
+                              v-if="canFillCollectedEventTime(activeScreenEvent)"
+                              type="button"
+                              class="btn btn-sm btn-primary"
+                              @click="openEventTimeModal(activeScreenEvent)"
+                            >
+                              补录发生时间
+                            </button>
+                            <div class="proj-ev-progress-box">
+                              <span class="t-xs t-3">整改闭环</span>
+                              <ProgressBar :rate="activeScreenEventMetrics.rate" width="96px" />
+                              <b class="t-num t-sm">
+                                {{ activeScreenEventMetrics.done }}/{{ activeScreenEventMetrics.total }}
+                              </b>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div class="proj-ev-facts">
+                          <span>
+                            <em class="meta-k">发生时间</em>
+                            <b class="t-num">
+                              {{
+                                activeScreenEvent.occurred_at
+                                  ? formatDateTime(activeScreenEvent.occurred_at)
+                                  : '待补录'
+                              }}
+                            </b>
+                          </span>
+                          <span>
+                            <em class="meta-k">事件负责人</em>
+                            <b>{{ activeScreenEvent.owner_name || '待指派' }}</b>
+                          </span>
+                          <span v-if="activeScreenEvent.affected_service">
+                            <em class="meta-k">影响服务</em>
+                            <b>{{ activeScreenEvent.affected_service }}</b>
+                          </span>
+                        </div>
+
+                        <div v-if="activeScreenEvent.handle_process" class="proj-ev-handle">
+                          <div class="proj-ev-sub-lbl">现场应急处置摘要</div>
+                          <div class="proj-ev-handle-text">{{ activeScreenEvent.handle_process }}</div>
+                        </div>
+                      </div>
+
+                      <!-- 短期 / 长期方案分栏有序展示（先短期 1,2,3… 后长期 1,2,3…） -->
+                      <div class="proj-ev-plans">
+                        <!-- 区块一：短期解决方案与整改待办 -->
+                        <section class="proj-plan-block is-short">
+                          <div class="proj-plan-hd">
+                            <div class="flex items-center gap-2">
+                              <span class="proj-plan-pill is-short">短期解决方案</span>
+                              <span class="t-sm t-2 t-num">
+                                已完成 <b>{{ activeScreenEventMetrics.shortDone }}</b> /
+                                {{ activeScreenEventMetrics.shortTotal }} 项
+                              </span>
+                            </div>
+                            <span
+                              v-if="activeScreenShortTasks.some((t) => t.overdue)"
+                              class="tag tag-error t-num"
+                            >
+                              逾期 {{ activeScreenShortTasks.filter((t) => t.overdue).length }} 项
+                            </span>
+                          </div>
+
+                          <div v-if="(activeScreenEvent.short_plan || '').trim()" class="proj-plan-summary">
+                            {{ activeScreenEvent.short_plan }}
+                          </div>
+
+                          <div v-if="activeScreenShortTasks.length > 0" class="proj-plan-table-wrap">
+                            <table class="dtable proj-plan-table">
+                              <thead>
+                                <tr>
+                                  <th style="width: 3.5em; text-align: center">序号</th>
+                                  <th>短期整改事项</th>
+                                  <th style="width: 7em">跟进人</th>
+                                  <th style="width: 8em">截止日期</th>
+                                  <th style="width: 11em">状态 / Jira</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                <tr
+                                  v-for="(t, i) in activeScreenShortPager.items.value"
+                                  :key="t.id"
+                                  :class="{ 'row-done': t.done, 'row-overdue': t.overdue }"
+                                >
+                                  <td class="t-num text-center proj-seq-cell">
+                                    {{
+                                      (activeScreenShortPager.page.value - 1) *
+                                        activeScreenShortPager.pageSize.value +
+                                      i +
+                                      1
+                                    }}
+                                  </td>
+                                  <td class="cell-wrap">
+                                    <div class="proj-task-title">{{ t.title }}</div>
+                                    <div v-if="t.block_reason && !t.done" class="proj-task-block">
+                                      ⛔ 阻塞：{{ t.block_reason }}
+                                    </div>
+                                  </td>
+                                  <td class="cell-nowrap">{{ t.assignee_name || '—' }}</td>
+                                  <td class="cell-nowrap t-num" :class="{ 't-error font-medium': t.overdue }">
+                                    {{ shortDate(t.due_date) }}
+                                  </td>
+                                  <td>
+                                    <div class="report-jira-cell">
+                                      <span
+                                        class="tag"
+                                        :class="
+                                          t.done
+                                            ? 'tag-success'
+                                            : t.overdue
+                                              ? 'tag-error'
+                                              : 'tag-warning'
+                                        "
+                                      >
+                                        {{ t.done ? '已完成' : t.overdue ? '已逾期' : '未完成' }}
+                                      </span>
+                                      <JiraStatus v-if="t.jira_key" :item="t" />
+                                    </div>
+                                  </td>
+                                </tr>
+                              </tbody>
+                            </table>
+                          </div>
+                          <div v-else class="proj-plan-empty">暂无短期整改待办</div>
+                          <div v-if="activeScreenShortPager.totalPages.value > 1" class="screen-pager">
+                            <CompactPagination
+                              v-model:page="activeScreenShortPager.page.value"
+                              :page-size="activeScreenShortPager.pageSize.value"
+                              :total="activeScreenShortTasks.length"
+                              compact
+                              hide-single-page
+                              unit="条短期待办"
+                            />
+                          </div>
+                        </section>
+
+                        <!-- 区块二：长期解决方案与整改待办 -->
+                        <section class="proj-plan-block is-long">
+                          <div class="proj-plan-hd">
+                            <div class="flex items-center gap-2">
+                              <span class="proj-plan-pill is-long">长期解决方案</span>
+                              <span class="t-sm t-2 t-num">
+                                已完成 <b>{{ activeScreenEventMetrics.longDone }}</b> /
+                                {{ activeScreenEventMetrics.longTotal }} 项
+                              </span>
+                            </div>
+                            <span
+                              v-if="activeScreenLongTasks.some((t) => t.overdue)"
+                              class="tag tag-error t-num"
+                            >
+                              逾期 {{ activeScreenLongTasks.filter((t) => t.overdue).length }} 项
+                            </span>
+                          </div>
+
+                          <div v-if="(activeScreenEvent.long_plan || '').trim()" class="proj-plan-summary">
+                            {{ activeScreenEvent.long_plan }}
+                          </div>
+
+                          <div v-if="activeScreenLongTasks.length > 0" class="proj-plan-table-wrap">
+                            <table class="dtable proj-plan-table">
+                              <thead>
+                                <tr>
+                                  <th style="width: 3.5em; text-align: center">序号</th>
+                                  <th>长期整改事项</th>
+                                  <th style="width: 7em">跟进人</th>
+                                  <th style="width: 8em">截止日期</th>
+                                  <th style="width: 11em">状态 / Jira</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                <tr
+                                  v-for="(t, i) in activeScreenLongPager.items.value"
+                                  :key="t.id"
+                                  :class="{ 'row-done': t.done, 'row-overdue': t.overdue }"
+                                >
+                                  <td class="t-num text-center proj-seq-cell">
+                                    {{
+                                      (activeScreenLongPager.page.value - 1) *
+                                        activeScreenLongPager.pageSize.value +
+                                      i +
+                                      1
+                                    }}
+                                  </td>
+                                  <td class="cell-wrap">
+                                    <div class="proj-task-title">{{ t.title }}</div>
+                                    <div v-if="t.block_reason && !t.done" class="proj-task-block">
+                                      ⛔ 阻塞：{{ t.block_reason }}
+                                    </div>
+                                  </td>
+                                  <td class="cell-nowrap">{{ t.assignee_name || '—' }}</td>
+                                  <td class="cell-nowrap t-num" :class="{ 't-error font-medium': t.overdue }">
+                                    {{ shortDate(t.due_date) }}
+                                  </td>
+                                  <td>
+                                    <div class="report-jira-cell">
+                                      <span
+                                        class="tag"
+                                        :class="
+                                          t.done
+                                            ? 'tag-success'
+                                            : t.overdue
+                                              ? 'tag-error'
+                                              : 'tag-processing'
+                                        "
+                                      >
+                                        {{ t.done ? '已完成' : t.overdue ? '已逾期' : '未完成' }}
+                                      </span>
+                                      <JiraStatus v-if="t.jira_key" :item="t" />
+                                    </div>
+                                  </td>
+                                </tr>
+                              </tbody>
+                            </table>
+                          </div>
+                          <div v-else class="proj-plan-empty">暂无长期整改待办</div>
+                          <div v-if="activeScreenLongPager.totalPages.value > 1" class="screen-pager">
+                            <CompactPagination
+                              v-model:page="activeScreenLongPager.page.value"
+                              :page-size="activeScreenLongPager.pageSize.value"
+                              :total="activeScreenLongTasks.length"
+                              compact
+                              hide-single-page
+                              unit="条长期待办"
+                            />
+                          </div>
+                        </section>
+                      </div>
+                    </div>
                   </template>
-                </MeetingEventList>
+                </div>
                 <div
                   v-else-if="currentProjectEventsLoading && sortedCurrentEvents.length === 0"
                   class="panel-empty"
@@ -5468,7 +6037,7 @@ onBeforeUnmount(() => {
                 </section>
               </template>
 
-              <!-- 面板：上期遗留（普通项目与事件项目通用） -->
+              <!-- 面板：上期遗留（事件项目仅回顾当前事件本身的整改待办；普通项目回顾本项目上期遗留） -->
               <section
                 id="report-panel-carry"
                 class="report-panel"
@@ -5478,7 +6047,85 @@ onBeforeUnmount(() => {
                 :hidden="activeReportTab !== 'carry'"
               >
                 <template v-if="scopeType === 'meeting' && selectedMeeting">
-                  <template v-if="selectedMeeting.review?.meeting_id">
+                  <template v-if="isCurrentEventProject">
+                    <div class="report-panel-toolbar">
+                      <div class="report-panel-metrics">
+                        <span v-if="activeScreenEvent" class="tag tag-processing t-num">
+                          仅当前事件 {{ activeScreenEvent.jira_key || `INC-${activeScreenEvent.id}` }}
+                        </span>
+                        <span class="t-num">
+                          待办总数 <b>{{ meetingCarrySummary.total }}</b>
+                        </span>
+                        <span class="t-num">
+                          已闭环 <b class="t-success">{{ meetingCarrySummary.closed }}</b>
+                        </span>
+                        <span class="t-num">
+                          未闭环
+                          <b :class="{ 't-error': meetingCarrySummary.remaining > 0 }">
+                            {{ meetingCarrySummary.remaining }}
+                          </b>
+                        </span>
+                      </div>
+                    </div>
+
+                    <template v-if="projectCarryOverItems.length > 0">
+                      <div class="report-table-wrap">
+                        <ResponsiveTable :stack-below="600" class="dtable report-carry-table">
+                          <thead>
+                            <tr>
+                              <th style="width: 3.5em; text-align: center">序号</th>
+                              <th style="width: 6.5em">方案类型</th>
+                              <th data-full class="col-carry-title">本事件整改待办</th>
+                              <th class="col-carry-assignee">跟进人</th>
+                              <th class="col-carry-due">截止日期</th>
+                              <th class="col-carry-status">状态</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            <tr
+                              v-for="(item, idx) in reportCarryPager.items.value"
+                              :key="item.id"
+                              :class="{ 'row-done': item.current_status === 'done' }"
+                            >
+                              <td class="t-num text-center">
+                                {{ (reportCarryPager.page.value - 1) * reportCarryPager.pageSize.value + idx + 1 }}
+                              </td>
+                              <td class="cell-nowrap">
+                                <span
+                                  class="tag"
+                                  :class="(item as { plan?: string }).plan === 'short' ? 'tag-warning' : 'tag-processing'"
+                                >
+                                  {{ (item as { plan?: string }).plan === 'short' ? '短期方案' : '长期方案' }}
+                                </span>
+                              </td>
+                              <td class="cell-wrap carry-title-cell">{{ item.title }}</td>
+                              <td class="cell-nowrap">{{ (item as { assignee_name?: string }).assignee_name || store.personName(item.assignee) }}</td>
+                              <td class="cell-nowrap t-num t-2">{{ shortDate(item.end_date) }}</td>
+                              <td class="cell-nowrap">
+                                <span :class="carryStatusBadge(item.current_status).cls">
+                                  {{ carryStatusBadge(item.current_status).text }}
+                                </span>
+                              </td>
+                            </tr>
+                          </tbody>
+                        </ResponsiveTable>
+                      </div>
+                      <div v-if="reportCarryPager.totalPages.value > 1" class="screen-pager">
+                        <CompactPagination
+                          v-model:page="reportCarryPager.page.value"
+                          :page-size="reportCarryPager.pageSize.value"
+                          :total="reportCarryPager.total.value"
+                          compact
+                          hide-single-page
+                          unit="条"
+                        />
+                      </div>
+                    </template>
+                    <div v-else class="panel-empty">
+                      当前事件暂无整改待办任务
+                    </div>
+                  </template>
+                  <template v-else-if="selectedMeeting.review?.meeting_id">
                     <div class="report-panel-toolbar">
                       <div class="report-panel-metrics">
                         <span class="t-num">
@@ -6013,14 +6660,6 @@ onBeforeUnmount(() => {
       </template>
       <template #footer>
         <button type="button" class="btn" @click="legacyTodoModalTarget = null">关闭</button>
-        <RouterLink
-          v-if="legacyTodoModalTarget"
-          class="btn btn-primary"
-          :to="workItemDetailLocation(legacyTodoModalTarget)"
-          @click="legacyTodoModalTarget = null"
-        >
-          进入项目概览
-        </RouterLink>
       </template>
     </AppModal>
 
@@ -8774,6 +9413,407 @@ onBeforeUnmount(() => {
   .ov-link-btn {
     transition: none !important;
     transform: none !important;
+  }
+}
+
+.ov-accordion-item {
+  display: flex;
+  flex-direction: column;
+}
+.u-row-btn {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+.ov-caret {
+  display: inline-block;
+  width: 14px;
+  color: var(--text-3);
+}
+.ov-row-inline-drawer {
+  margin: 2px 6px 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  font-size: var(--fs-xs);
+}
+.ov-drawer-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.ov-inline-expand-tr td.ov-inline-expand-td {
+  padding: 8px 14px;
+  background: var(--bg-page);
+}
+.ov-inline-task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.ov-inline-task-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: var(--fs-xs);
+}
+.ov-inline-task-title {
+  flex: 1 1 160px;
+  min-width: 0;
+  color: var(--text-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ov-work-expand-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+}
+
+/* ==================== 会议 OPS 投屏清晰度重构样式（Chrome 80+ 兼容） ==================== */
+.screen-hero-main {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--sp-4);
+  flex-wrap: wrap;
+}
+.screen-hero-left {
+  flex: 1 1 360px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.screen-kpi-pills {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.skpi-card {
+  min-width: 108px;
+  padding: 8px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-page);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.skpi-card.is-primary {
+  border-color: var(--primary-border);
+  background: var(--primary-bg);
+}
+.skpi-card.is-danger {
+  border-color: var(--error-border, #fecaca);
+  background: var(--error-bg, #fef2f2);
+}
+.skpi-card.is-warn {
+  border-color: var(--warning-border, #fde68a);
+  background: var(--warning-bg, #fffbeb);
+}
+.skpi-lbl {
+  font-size: 12px;
+  color: var(--text-3);
+  font-weight: 500;
+}
+.skpi-val {
+  font-size: 18px;
+  line-height: 1.25;
+  color: var(--text-1);
+  font-weight: 700;
+}
+.skpi-card.is-primary .skpi-val {
+  color: var(--primary-active, var(--primary));
+}
+.skpi-card.is-danger .skpi-val {
+  color: var(--error-text, var(--error));
+}
+.skpi-card.is-warn .skpi-val {
+  color: var(--warning-text, var(--warning));
+}
+.skpi-val small {
+  font-size: 12px;
+  font-weight: 500;
+  margin-left: 3px;
+}
+.skpi-sep {
+  margin: 0 3px;
+  color: var(--text-3);
+}
+.screen-extras-drawer {
+  margin-top: var(--sp-2);
+  padding: var(--sp-3);
+  border-radius: var(--radius);
+  border: 1px solid var(--border-2);
+  background: var(--bg-page);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.screen-narrative-empty-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px var(--screen-gap);
+  border-style: dashed;
+}
+.screen-narrative-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--sp-3);
+}
+.sn-card {
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  background: var(--bg-page);
+  border: 1px solid var(--border-2);
+  border-left: 4px solid var(--border);
+}
+.sn-card.is-progress {
+  border-left-color: var(--primary);
+}
+.sn-card.is-plans {
+  border-left-color: var(--success);
+}
+.sn-card.is-risk {
+  border-left-color: var(--error);
+  background: var(--error-bg, #fff7f7);
+}
+.sn-card.is-conclusion {
+  border-left-color: var(--primary-active, var(--primary));
+  background: var(--primary-bg);
+}
+.sn-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-2);
+  margin-bottom: 6px;
+}
+.sn-text {
+  font-size: var(--fs-body);
+  color: var(--text-1);
+  line-height: 1.68;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* 事件投屏聚焦舞台 */
+.proj-ev-stage {
+  padding: var(--sp-4) var(--screen-gap);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+}
+.proj-ev-switcher {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.proj-ev-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-page);
+  color: var(--text-1);
+  font-size: var(--fs-sm);
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, box-shadow 0.14s;
+}
+.proj-ev-tab:hover {
+  border-color: var(--primary);
+  background: var(--primary-bg);
+}
+.proj-ev-tab.active {
+  border-color: var(--primary);
+  background: var(--primary-bg);
+  box-shadow: 0 0 0 2px rgba(22, 119, 255, 0.16);
+}
+.proj-ev-spotlight {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+}
+.proj-ev-hero {
+  padding: 16px 18px;
+  border-radius: var(--radius-lg, var(--radius));
+  border: 1px solid var(--border);
+  background: var(--bg-page);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.proj-ev-hero-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.proj-ev-hero-id {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.proj-ev-code {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 700;
+  color: var(--text-1);
+  line-height: 1.25;
+}
+.proj-ev-hero-right {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.proj-ev-progress-box {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+}
+.proj-ev-facts {
+  display: flex;
+  align-items: center;
+  gap: 10px 24px;
+  flex-wrap: wrap;
+  font-size: var(--fs-sm);
+  color: var(--text-1);
+}
+.proj-ev-facts .meta-k {
+  font-style: normal;
+  color: var(--text-3);
+  margin-right: 6px;
+}
+.proj-ev-handle {
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border-2);
+  background: var(--bg-card);
+}
+.proj-ev-sub-lbl {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-3);
+  margin-bottom: 4px;
+}
+.proj-ev-handle-text {
+  font-size: var(--fs-sm);
+  color: var(--text-1);
+  line-height: 1.65;
+  white-space: pre-wrap;
+}
+.proj-ev-plans {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-4);
+}
+.proj-plan-block {
+  border-radius: var(--radius-lg, var(--radius));
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--border);
+  background: var(--bg-card);
+  overflow: hidden;
+}
+.proj-plan-block.is-short {
+  border-left-color: var(--warning);
+}
+.proj-plan-block.is-long {
+  border-left-color: var(--primary);
+}
+.proj-plan-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  background: var(--bg-page);
+  border-bottom: 1px solid var(--border-2);
+}
+.proj-plan-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 700;
+}
+.proj-plan-pill.is-short {
+  background: var(--warning-bg, #fffbeb);
+  color: var(--warning-text, #b45309);
+  border: 1px solid var(--warning-border, #fde68a);
+}
+.proj-plan-pill.is-long {
+  background: var(--primary-bg);
+  color: var(--primary-active, var(--primary));
+  border: 1px solid var(--primary-border);
+}
+.proj-plan-summary {
+  padding: 10px 16px;
+  font-size: var(--fs-sm);
+  color: var(--text-2);
+  background: var(--bg-card);
+  border-bottom: 1px solid var(--border-2);
+  white-space: pre-wrap;
+  line-height: 1.6;
+}
+.proj-plan-table-wrap {
+  overflow-x: auto;
+}
+.proj-plan-table th,
+.proj-plan-table td {
+  padding: 11px 14px;
+  font-size: var(--fs-body);
+}
+.proj-plan-table tr.row-overdue td {
+  background: rgba(239, 68, 68, 0.04);
+}
+.proj-seq-cell {
+  font-weight: 700;
+  color: var(--text-2);
+}
+.proj-task-title {
+  font-weight: 600;
+  color: var(--text-1);
+  line-height: 1.5;
+}
+.proj-task-block {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--error-text, var(--error));
+}
+.proj-plan-empty {
+  padding: 18px 16px;
+  text-align: center;
+  color: var(--text-3);
+  font-size: var(--fs-sm);
+}
+@media (max-width: 960px) {
+  .screen-narrative-grid {
+    grid-template-columns: 1fr;
   }
 }
 </style>

@@ -57,6 +57,7 @@ urlpatterns = [
     path("api/projects/<int:project_id>/events/<int:pk>/report/ai-draft", incident_report.ai_draft),
     path("api/projects/<int:project_id>/events/<int:pk>/report/sre-approve", incident_report.sre_approve),
     path("api/projects/<int:project_id>/events/<int:pk>/report/ai-review", incident_report.ai_review),
+    path("api/projects/<int:project_id>/events/<int:pk>/report/quality-review", incident_report.save_quality_review),
     path("api/projects/<int:project_id>/events/<int:pk>/report/group-review", incident_report.group_review),
     path("api/projects/<int:project_id>/events/<int:pk>/report/ai-tasks", incident_report.ai_tasks),
     path("api/projects/<int:project_id>/events/<int:pk>/report/plan-item-task", incident_report.create_plan_item_task),

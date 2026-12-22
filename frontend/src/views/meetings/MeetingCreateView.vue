@@ -8,6 +8,7 @@ import MeetingEventList from './MeetingEventList.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import { api } from '@/api/client'
 import type {
+  EventRemediationListItem,
   MeetingKind,
   MeetingProject,
   Project,
@@ -99,6 +100,68 @@ const manualAddedIds = ref<number[]>([])
 const summaryAutoAddedIds = ref<number[]>([])
 const manualExcludedIds = ref<number[]>([])
 const customMinutes = reactive<Record<number, number>>({})
+const selectedEventIdsByProject = reactive<Record<number, number[]>>({})
+const eventCatalogByProject = reactive<Record<number, EventRemediationListItem[]>>({})
+const eventPickerProjectId = ref<number | null>(null)
+const eventPickerLoading = ref(false)
+const eventPickerError = ref('')
+const eventPickerDraft = ref<number[]>([])
+
+function isEventProjectId(projectId: number, groupId: number | null, explicitKind?: string): boolean {
+  if (explicitKind === 'events') return true
+  const fromAll = allProjects.value.find((x) => x.id === projectId)
+  if (fromAll?.group_kind === 'events') return true
+  const fromAuto = autoPulledProjects.value.find((x) => x.id === projectId)
+  if (fromAuto?.group_kind === 'events') return true
+  const grp = groupId ? store.state.groups.find((g) => g.id === groupId) : null
+  return grp?.kind === 'events'
+}
+
+const eventPickerRow = computed(() =>
+  effectiveRows.value.find((r) => r.id === eventPickerProjectId.value) || null
+)
+
+const eventPickerItems = computed<EventRemediationListItem[]>(() => {
+  const pid = eventPickerProjectId.value
+  return pid ? eventCatalogByProject[pid] || [] : []
+})
+
+async function openEventPicker(projectId: number) {
+  eventPickerProjectId.value = projectId
+  eventPickerError.value = ''
+  eventPickerDraft.value = [...(selectedEventIdsByProject[projectId] || [])]
+  if (eventCatalogByProject[projectId]) return
+  eventPickerLoading.value = true
+  try {
+    const list = await api.listProjectRemediations(projectId)
+    eventCatalogByProject[projectId] = Array.isArray(list) ? list : []
+  } catch (err) {
+    eventPickerError.value = err instanceof Error ? err.message : '加载事件列表失败'
+  } finally {
+    eventPickerLoading.value = false
+  }
+}
+
+function toggleEventPickerDraft(eventId: number) {
+  const idx = eventPickerDraft.value.indexOf(eventId)
+  if (idx >= 0) eventPickerDraft.value.splice(idx, 1)
+  else eventPickerDraft.value.push(eventId)
+}
+
+function saveEventPickerSelection() {
+  const pid = eventPickerProjectId.value
+  if (!pid) return
+  if (eventPickerDraft.value.length > 0) {
+    selectedEventIdsByProject[pid] = Array.from(new Set(eventPickerDraft.value))
+  } else {
+    delete selectedEventIdsByProject[pid]
+  }
+  eventPickerProjectId.value = null
+}
+
+function clearEventSelectionFor(projectId: number) {
+  delete selectedEventIdsByProject[projectId]
+}
 
 function cleanupSummaryAutoAdded(projectId?: number) {
   const targets =
@@ -428,6 +491,9 @@ interface PreviewRow {
   id: number
   name: string
   group_id: number | null
+  isEventProject: boolean
+  autoEventCount: number
+  selectedEventIds: number[]
   reporter: string
   stats: StatsSummary
   submitted: boolean
@@ -444,10 +510,14 @@ const effectiveRows = computed<PreviewRow[]>(() => {
   for (const p of autoPulledProjects.value) {
     if (excludedSet.has(p.id)) continue
     seen.add(p.id)
+    const isEv = isEventProjectId(p.id, p.group_id, p.group_kind)
     rows.push({
       id: p.id,
       name: p.name,
       group_id: p.group_id,
+      isEventProject: isEv,
+      autoEventCount: p.meeting_events?.length ?? 0,
+      selectedEventIds: selectedEventIdsByProject[p.id] || [],
       reporter: p.reporter,
       stats: p.stats || emptyStats(),
       submitted: Boolean(p.report?.submitted),
@@ -468,6 +538,9 @@ const effectiveRows = computed<PreviewRow[]>(() => {
         id: base.id,
         name: base.name,
         group_id: base.group_id,
+        isEventProject: isEventProjectId(base.id, base.group_id, base.group_kind),
+        autoEventCount: 0,
+        selectedEventIds: selectedEventIdsByProject[base.id] || [],
         reporter: base.reporter,
         stats: base.stats || emptyStats(),
         submitted: Boolean(selectedSummaryByProject[base.id]),
@@ -483,6 +556,9 @@ const effectiveRows = computed<PreviewRow[]>(() => {
         id: pid,
         name: matchedSummary.project_name || `项目 #${pid}`,
         group_id: null,
+        isEventProject: false,
+        autoEventCount: 0,
+        selectedEventIds: [],
         reporter: '',
         stats: emptyStats(),
         submitted: true,
@@ -600,6 +676,7 @@ async function includeProject(project: Project) {
 
 const hasAgendaCustomization = computed(() => {
   if (manualAddedIds.value.length > 0 || manualExcludedIds.value.length > 0) return true
+  if (effectiveRows.value.some((r) => r.selectedEventIds.length > 0)) return true
   return effectiveRows.value.some((r) => customMinutes[r.id] !== undefined && customMinutes[r.id] !== 5)
 })
 
@@ -647,7 +724,8 @@ async function handleSubmit() {
     if (hasAgendaCustomization.value) {
       const items = effectiveRows.value.map((r) => ({
         project_id: r.id,
-        minutes: clampMinutes(r.minutes)
+        minutes: clampMinutes(r.minutes),
+        ...(r.selectedEventIds.length > 0 ? { event_ids: r.selectedEventIds } : {})
       }))
       const itemIds = new Set(items.map((it) => it.project_id))
       const excludedIds = Array.from(new Set(manualExcludedIds.value)).filter((id) => !itemIds.has(id))
@@ -1056,7 +1134,37 @@ async function handleSubmit() {
                         <span v-if="row.isManual" class="tag tag-processing">手动加入</span>
                       </div>
                       <div class="t-xs t-3">{{ store.groupName(row.group_id) }}</div>
-                      <button v-if="row.eventReason" type="button" class="btn btn-sm" @click="previewEventProjectId = row.id">{{ row.eventReason }}</button>
+                      <div v-if="row.isEventProject || row.eventReason" class="flex items-center gap-2 flex-wrap mt-1">
+                        <button
+                          v-if="row.eventReason && row.selectedEventIds.length === 0"
+                          type="button"
+                          class="btn btn-sm"
+                          @click="previewEventProjectId = row.id"
+                        >
+                          {{ row.eventReason }}
+                        </button>
+                        <button
+                          v-if="row.isEventProject"
+                          type="button"
+                          class="btn btn-sm"
+                          :class="{ 'btn-primary': row.selectedEventIds.length > 0 }"
+                          @click="openEventPicker(row.id)"
+                        >
+                          {{
+                            row.selectedEventIds.length > 0
+                              ? `已指定 ${row.selectedEventIds.length} 起事件 · 修改`
+                              : '指定拉取事件'
+                          }}
+                        </button>
+                        <button
+                          v-if="row.selectedEventIds.length > 0"
+                          type="button"
+                          class="btn btn-sm"
+                          @click="clearEventSelectionFor(row.id)"
+                        >
+                          恢复全部
+                        </button>
+                      </div>
                     </td>
                     <td class="t-2">{{ store.personName(row.reporter) }}</td>
                     <td class="t-num" style="text-align: right">{{ row.stats.total }}</td>
@@ -1199,6 +1307,68 @@ async function handleSubmit() {
   </div>
   <AppModal :open="Boolean(previewEventProject)" :title="previewEventProject?.name || '事件明细'" width="820px" @close="previewEventProjectId = null">
     <MeetingEventList v-if="previewEventProject" :key="previewEventProject.id" :events="previewEventProject.meeting_events" />
+  </AppModal>
+
+  <AppModal
+    :open="Boolean(eventPickerProjectId)"
+    :title="`指定本场拉取的事件 · ${eventPickerRow?.name || ''}`"
+    width="760px"
+    @close="eventPickerProjectId = null"
+  >
+    <div class="t-xs t-2 mb-3">
+      勾选本次会议需要过会的单起或多起事件；若不勾选任何事件，将按统计周期自动拉取全部符合条件的事件。
+    </div>
+    <div v-if="eventPickerLoading" class="t-sm t-3" style="padding: 16px 0">正在加载项目事件列表…</div>
+    <div v-else-if="eventPickerError" class="t-sm t-error" style="padding: 12px 0">{{ eventPickerError }}</div>
+    <div v-else-if="eventPickerItems.length === 0" class="t-sm t-3" style="padding: 12px 0">
+      该事件专项下暂无事件记录
+    </div>
+    <div v-else class="ev-picker-list">
+      <label
+        v-for="ev in eventPickerItems"
+        :key="ev.id"
+        class="ev-picker-item"
+        :class="{ checked: eventPickerDraft.includes(ev.id) }"
+      >
+        <input
+          type="checkbox"
+          :checked="eventPickerDraft.includes(ev.id)"
+          @change="toggleEventPickerDraft(ev.id)"
+        />
+        <div class="ev-picker-body">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span v-if="ev.level" class="tag tag-warning">{{ ev.level }}</span>
+            <span v-if="ev.jira_key" class="tag tag-processing t-num">{{ ev.jira_key }}</span>
+            <b class="t-sm t-1">{{ ev.title }}</b>
+          </div>
+          <div class="t-xs t-3 mt-1">
+            负责人：{{ ev.owner_name || '待指派' }} · 整改待办 {{ ev.done }}/{{ ev.total }}
+            <template v-if="ev.occurred_at"> · 发生于 {{ ev.occurred_at.slice(0, 16).replace('T', ' ') }}</template>
+          </div>
+        </div>
+      </label>
+    </div>
+    <template #footer>
+      <div class="flex items-center justify-between" style="width: 100%">
+        <span class="t-xs t-2">
+          {{ eventPickerDraft.length > 0 ? `已选 ${eventPickerDraft.length} 起指定事件` : '未指定（按周期自动拉取全部）' }}
+        </span>
+        <div class="flex items-center gap-2">
+          <button
+            v-if="eventPickerDraft.length > 0"
+            type="button"
+            class="btn btn-sm"
+            @click="eventPickerDraft = []"
+          >
+            清空（恢复自动拉取全部）
+          </button>
+          <button type="button" class="btn btn-sm" @click="eventPickerProjectId = null">取消</button>
+          <button type="button" class="btn btn-sm btn-primary" @click="saveEventPickerSelection">
+            确认选择
+          </button>
+        </div>
+      </div>
+    </template>
   </AppModal>
 </template>
 
@@ -1479,5 +1649,36 @@ async function handleSubmit() {
   overflow: hidden;
   text-overflow: ellipsis;
   line-height: 1.5;
+}
+
+.ev-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 52vh;
+  overflow-y: auto;
+}
+
+.ev-picker-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+
+.ev-picker-item:hover,
+.ev-picker-item.checked {
+  border-color: var(--primary);
+  background: var(--primary-bg);
+}
+
+.ev-picker-body {
+  flex: 1;
+  min-width: 0;
 }
 </style>

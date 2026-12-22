@@ -190,14 +190,15 @@ const SYNTH_SYSTEMS = [
   { systemId: 'SETTLE_V2', systemName: '清算中心' }
 ]
 
-test('整改待办按 system ID / 名称自动匹配默认且可修改，异步加载不覆盖用户手工选择', async t => {
-  // 1) 按 system ID（不区分大小写）自动匹配并可手动修改
-  const m1 = mountModal(t, { systems: SYNTH_SYSTEMS })
+test('整改待办默认系统 ID 为 YWFW、分类为脚本开发且支持手动修改，异步加载不覆盖用户手工选择', async t => {
+  // 1) 默认预填 YWFW，可手动修改为其他目录系统
+  const m1 = mountModal(t, { systems: SYNTH_SYSTEMS, categories: ['脚本开发', '演示'] })
   await m1.open(
     [row(1, 2, true, { system: 'pay_core' })],
     { ...remediation, eventSystem: 'pay_core' }
   )
-  assert.equal(m1.vm.draft.value[1].project_key, 'PAY_CORE')
+  assert.equal(m1.vm.draft.value[1].project_key, 'YWFW')
+  assert.equal(m1.vm.draft.value[1].category, '脚本开发')
   assert.equal(m1.vm.remediationEventSystem.value, 'pay_core')
   m1.vm.draft.value[1].project_key = 'SETTLE_V2'
   m1.vm.onProjectKeyChange(1)
@@ -206,7 +207,7 @@ test('整改待办按 system ID / 名称自动匹配默认且可修改，异步�
   assert.equal(m1.requests.length, 1)
   assert.equal(m1.requests[0].options.project_key, 'SETTLE_V2')
 
-  // 2) 按系统名称自动匹配，且目录延迟返回时不覆盖用户已修改值
+  // 2) 目录延迟返回时不覆盖用户已修改值
   let resolveSystems
   const deferredSystems = new Promise(resolve => { resolveSystems = resolve })
   const m2 = mountModal(t, { listJiraSystems: () => deferredSystems })
@@ -214,7 +215,7 @@ test('整改待办按 system ID / 名称自动匹配默认且可修改，异步�
     [row(1, 2, true, { system: '支付核心系统' })],
     { ...remediation, eventSystem: '支付核心系统' }
   )
-  assert.equal(m2.vm.draft.value[1].project_key, '')
+  assert.equal(m2.vm.draft.value[1].project_key, 'YWFW')
   m2.vm.draft.value[1].project_key = 'SETTLE_V2'
   m2.vm.onProjectKeyChange(1)
   resolveSystems({ configured: true, systems: SYNTH_SYSTEMS })
@@ -222,34 +223,28 @@ test('整改待办按 system ID / 名称自动匹配默认且可修改，异步�
   assert.equal(m2.vm.draft.value[1].project_key, 'SETTLE_V2')
 })
 
-test('整改待办 system 缺失或不匹配时不回填 YWFW 且阻断空系统提交', async t => {
-  const { vm, requests, open, close } = mountModal(t, { systems: SYNTH_SYSTEMS })
+test('整改待办 system 缺失或不匹配时默认回填 YWFW 与脚本开发并支持手动选择覆盖', async t => {
+  const { vm, requests, open, close } = mountModal(t, { systems: SYNTH_SYSTEMS, categories: ['脚本开发', '演示'] })
 
-  // 缺失 system
+  // 缺失 system -> 默认 YWFW + 脚本开发
   await open([row(1, 2, true)], { ...remediation, eventSystem: '' })
-  assert.equal(vm.draft.value[1].project_key, '')
-  assert.equal(vm.rowSystemResolution(vm.displayRows.value[0].todo)?.status, 'missing')
-  vm.draft.value[1].category = '演示'
-  await vm.runSubmit()
-  assert.equal(requests.length, 0)
-  assert.equal(vm.fieldErrors.value[1]?.project_key, '请选择系统ID')
-
-  // 不匹配目录的 system
-  await close()
-  await open([row(1, 2, true, { system: '未知模拟系统' })], { ...remediation, eventSystem: '未知模拟系统' })
-  assert.equal(vm.draft.value[1].project_key, '')
-  assert.equal(vm.rowSystemResolution(vm.displayRows.value[0].todo)?.status, 'unmatched')
-  vm.draft.value[1].category = '演示'
-  await vm.runSubmit()
-  assert.equal(requests.length, 0)
-  assert.equal(vm.fieldErrors.value[1]?.project_key, '请选择系统ID')
-
-  // 手动选择目录系统后可提交
-  vm.draft.value[1].project_key = 'PAY_CORE'
-  vm.onProjectKeyChange(1)
+  assert.equal(vm.draft.value[1].project_key, 'YWFW')
+  assert.equal(vm.draft.value[1].category, '脚本开发')
   await vm.runSubmit()
   assert.equal(requests.length, 1)
-  assert.equal(requests[0].options.project_key, 'PAY_CORE')
+  assert.equal(requests[0].options.project_key, 'YWFW')
+  assert.equal(requests[0].options.category, '脚本开发')
+
+  // 手动覆盖为目录系统后按手工值提交
+  await close()
+  await open([row(1, 2, true, { system: '未知模拟系统' })], { ...remediation, eventSystem: '未知模拟系统' })
+  assert.equal(vm.draft.value[1].project_key, 'YWFW')
+  vm.draft.value[1].project_key = 'PAY_CORE'
+  vm.onProjectKeyChange(1)
+  vm.draft.value[1].category = '演示'
+  await vm.runSubmit()
+  assert.equal(requests.length, 2)
+  assert.equal(requests[1].options.project_key, 'PAY_CORE')
 })
 
 test('普通待办仍回落 defaultProjectKey（YWFW），失败重试与未配置阻断符合预期', async t => {
@@ -286,7 +281,7 @@ test('普通待办仍回落 defaultProjectKey（YWFW），失败重试与未配�
   assert.equal(m2.requests[0].options, undefined)
 })
 
-test('refreshTodoStates 拉取整改详情时透传 event.system 补齐缺失系统', async t => {
+test('refreshTodoStates 拉取整改详情时透传 event.system 且默认系统保持 YWFW', async t => {
   const { vm, open } = mountModal(t, {
     systems: SYNTH_SYSTEMS,
     getEventRemediation: async () => ({
@@ -295,25 +290,22 @@ test('refreshTodoStates 拉取整改详情时透传 event.system 补齐缺失系
     })
   })
   await open([row(1, 2, true)], { ...remediation, eventSystem: '' })
-  assert.equal(vm.draft.value[1].project_key, '')
+  assert.equal(vm.draft.value[1].project_key, 'YWFW')
   await vm.refreshTodoStates(false)
   assert.equal(vm.displayRows.value[0].todo.system, '清算中心')
-  assert.equal(vm.draft.value[1].project_key, 'SETTLE_V2')
+  assert.equal(vm.draft.value[1].project_key, 'YWFW')
 })
 
-test('刷新事件系统时替换旧预填，未匹配则清空，并保留用户选定的系统', async t => {
+test('刷新事件系统时默认维持 YWFW 并保留用户手工选定的系统', async t => {
   let system = '清算中心'
   const { vm, open } = mountModal(t, {
     systems: SYNTH_SYSTEMS,
     getEventRemediation: async () => ({ event: { id: 3, system }, tasks: [row(1, 2, true, { system })] })
   })
   await open([row(1, 2, true, { system: 'PAY_CORE' })], { ...remediation, eventSystem: 'PAY_CORE' })
-  assert.equal(vm.draft.value[1].project_key, 'PAY_CORE')
+  assert.equal(vm.draft.value[1].project_key, 'YWFW')
   await vm.refreshTodoStates()
-  assert.equal(vm.draft.value[1].project_key, 'SETTLE_V2')
-  system = '未知系统'
-  await vm.refreshTodoStates()
-  assert.equal(vm.draft.value[1].project_key, '')
+  assert.equal(vm.draft.value[1].project_key, 'YWFW')
   vm.draft.value[1].project_key = 'PAY_CORE'
   vm.onProjectKeyChange(1)
   system = '清算中心'

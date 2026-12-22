@@ -132,26 +132,30 @@ dialog::backdrop {
   min-height: clamp(30px, 1.65rem + 0.3vw, 42px);
   height: auto;
   padding: 0.25em var(--sp-3);
-  border: 1px solid var(--border);
+  border: 1.5px solid #b8c7da;
   border-radius: var(--radius-full);
   background: var(--bg-card);
-  color: var(--text-2);
+  color: var(--text-1);
   font-size: var(--fs-sm);
+  font-weight: 500;
   line-height: 1.25;
   cursor: pointer;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
   transition: 0.15s;
 }
 
 .chip:hover {
   border-color: var(--primary);
-  color: var(--primary);
+  background: #f0f7ff;
+  color: var(--primary-active);
 }
 
 .chip.active {
   background: var(--primary-bg);
   border-color: var(--primary);
-  color: var(--primary);
-  font-weight: 500;
+  color: var(--primary-active);
+  font-weight: 600;
+  box-shadow: 0 2px 6px rgba(22, 119, 255, 0.16);
 }
 
 .chip .cnt {
@@ -292,7 +296,53 @@ dialog::backdrop {
 }
 
 .btn:not(:disabled):not([disabled]):not([aria-disabled="true"]):hover {
-  box-shadow: var(--shadow-1);
+  transform: translateY(-0.5px);
+}
+
+/* Content-first clean enterprise card & surface polish */
+.layout:not(.screen-layout) .panel,
+.layout:not(.screen-layout) .card {
+  border: 1px solid #d5e0ec;
+  border-radius: 10px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.045);
+}
+
+.layout:not(.screen-layout) .topbar {
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
+}
+
+/* Inline secondary action buttons outside tables (e.g. 转派负责人) */
+.link-action {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 6px;
+  border: 1px solid #bfdbfe;
+  background: #f0f6ff;
+  color: var(--primary-active);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  cursor: pointer;
+  transition: 0.15s;
+}
+
+.link-action:hover {
+  background: #dbeafe;
+  border-color: var(--primary);
+}
+
+/* Keep OPS dark screen buttons high-contrast on dark canvas */
+.screen-stage .btn:not(.btn-primary):not(.btn-danger) {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(110, 185, 255, 0.45);
+  color: #e8f3ff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+}
+
+.screen-stage .btn:not(.btn-primary):not(.btn-danger):hover {
+  background: rgba(64, 158, 255, 0.22);
+  border-color: var(--screen-cyan);
+  color: #ffffff;
 }
 
 .btn:not(:disabled):not([disabled]):not([aria-disabled="true"]):active,

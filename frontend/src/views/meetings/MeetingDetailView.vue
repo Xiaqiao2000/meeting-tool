@@ -539,7 +539,7 @@ function onMeetingUpdated(updated: Meeting) {
 
 // Agenda update in Preview tab
 async function handleUpdateAgenda(payload: {
-  items: Array<{ project_id: number; minutes: number }>
+  items: Array<{ project_id: number; minutes: number; event_ids?: number[] }>
   excluded_ids: number[]
 }) {
   const m = meeting.value

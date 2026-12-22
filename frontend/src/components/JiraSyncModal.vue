@@ -14,6 +14,8 @@ import { useAppStore } from '@/stores/app'
 import JiraStatus from '@/components/JiraStatus.vue'
 import { jiraAssigneeText, jiraReadFailed, jiraStatusText, priorityLabel, priorityTagClass, shortDate, syncStateMeta } from '@/utils/format'
 import {
+  EVENT_DEFAULT_CATEGORY,
+  EVENT_DEFAULT_PROJECT_KEY,
   JIRA_DATE_FIELDS,
   JIRA_DATE_LABELS,
   JIRA_DATE_RANGE_ERROR,
@@ -106,14 +108,20 @@ function rowSystemResolution(todo: JiraTodo): EventJiraSystemResolution | null {
 
 function applyEventDefaultSystems() {
   if (!isRemediationMode.value) return
+  const defKey = (defaultProjectKey.value || EVENT_DEFAULT_PROJECT_KEY).trim().toUpperCase()
+  const defCat = categories.value.includes(EVENT_DEFAULT_CATEGORY) ? EVENT_DEFAULT_CATEGORY : ''
   for (const { todo } of displayRows.value) {
     if (!isRowGatewayEditable(todo)) continue
     const row = draft.value[todo.id]
-    if (!row || userEditedProjectKey.value[todo.id]) continue
-    const resolution = rowSystemResolution(todo)
-    if (!resolution || resolution.status === 'loading') continue
-    row.project_key = resolution.matchedId
-    if (row.project_key) clearFieldError(todo.id, 'project_key')
+    if (!row) continue
+    if (!userEditedProjectKey.value[todo.id]) {
+      row.project_key = defKey
+      if (row.project_key) clearFieldError(todo.id, 'project_key')
+    }
+    if (!row.category && defCat) {
+      row.category = defCat
+      clearFieldError(todo.id, 'category')
+    }
   }
 }
 
@@ -238,13 +246,23 @@ async function loadOptions() {
     batchCategory.value = ''
   }
 
-  const defKey = defaultProjectKey.value
+  const defKey = (defaultProjectKey.value || EVENT_DEFAULT_PROJECT_KEY).trim().toUpperCase()
+  const defEventCat =
+    isRemediationMode.value && categories.value.includes(EVENT_DEFAULT_CATEGORY)
+      ? EVENT_DEFAULT_CATEGORY
+      : ''
+  if (defEventCat && !batchCategory.value) {
+    batchCategory.value = defEventCat
+  }
   const nextInvalidOrig: Record<number, string> = {}
   for (const todo of frozenBatch.value) {
     const row = draft.value[todo.id]
     if (!row) continue
-    if (!isRemediationMode.value && !row.project_key && !userEditedProjectKey.value[todo.id]) {
+    if (!row.project_key && !userEditedProjectKey.value[todo.id]) {
       row.project_key = defKey
+    }
+    if (defEventCat && !row.category) {
+      row.category = defEventCat
     }
     if (todo.jira_gateway && isTodoJiraUnlinked(todo)) {
       const allowed = jiraOpts.membersForProject(todo.project_id)
@@ -813,8 +831,8 @@ watch(
           {
             assignee: t.assignee,
             estimate_hours: '',
-            category: '',
-            project_key: '',
+            category: isRemediationMode.value ? EVENT_DEFAULT_CATEGORY : '',
+            project_key: isRemediationMode.value ? EVENT_DEFAULT_PROJECT_KEY : '',
             start_date: '',
             end_date: ''
           }
@@ -1116,7 +1134,8 @@ function rowResultBadge(todo: JiraTodo, res?: JiraSubmitResultItem) {
         </span>
         <span class="jira-meta-sep" aria-hidden="true">·</span>
         <span v-if="isRemediationMode" class="jira-meta-item t-2">
-          事件系统 <b class="t-1">{{ remediationEventSystem || '未标明（请下拉选择）' }}</b>
+          默认系统 <b class="t-num t-1">{{ defaultProjectKey || 'YWFW' }}</b> · 默认分类 <b class="t-1">脚本开发</b>
+          <template v-if="remediationEventSystem"> · 事件系统 <b class="t-1">{{ remediationEventSystem }}</b></template>
         </span>
         <span v-else class="jira-meta-item t-2">
           默认系统 <b class="t-num t-1">{{ defaultProjectKey || 'YWFW' }}</b>
