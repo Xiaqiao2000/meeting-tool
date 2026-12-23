@@ -52,6 +52,7 @@ npm run build
 
 ## 增量升级包
 
+- [r22 后端与 r22.1 前端 → r23](scripts/r23_increment/README.md) 更新事件报告权限、质检、建单、会议与分析，含升级、校验和回退，沿用 r22 数据库结构。
 - [r22 → r22.1 前端兼容补丁](scripts/r22_1_increment/README.md) 只替换前端资源，保留后端 r22 和数据库，带版本核对、备份及回退脚本。
 - [r21 → r22 构建与验证](scripts/r22_increment/README.md) 使用提交 `fbb3ebb` 的源码和单独保存的 r21 原包，生成带一键升级、回退脚本及两份数据库 SQL 的 r22 增量包。常规源码开发无需准备历史安装包。
 
