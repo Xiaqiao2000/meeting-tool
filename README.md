@@ -2,7 +2,7 @@
 
 项目主线（ops-meetings）用于项目跟进和会议协作。按里程碑查看待办与 Jira 状态，在会议中跟进议程、纪要和结论，整理工作总结、季度总结与经验知识库。工具助手可查询授权范围内的记录，写作功能可生成供人工核对的草稿。
 
-[操作手册](frontend/src/content/使用手册.md) · [Jira 网关配置示例](backend/config/jira-gateway.example.json) · [r22 修复清单](docs/2026-12-21-r22.md) · [2026-12-20 更新清单](docs/2026-12-20-update.md)
+[操作手册](frontend/src/content/使用手册.md) · [Jira 网关配置示例](backend/config/jira-gateway.example.json) · [r23 修复清单](docs/2026-12-23-r23.md) · [r22 修复清单](docs/2026-12-21-r22.md) · [2026-12-20 更新清单](docs/2026-12-20-update.md)
 
 ## 本机开发
 

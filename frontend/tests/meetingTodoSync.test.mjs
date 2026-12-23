@@ -8,6 +8,7 @@ import ts from 'typescript'
 import * as pagination from '../src/composables/useClientPagination.ts'
 import * as format from '../src/utils/format.ts'
 import * as jira from '../src/utils/jiraActions.ts'
+import * as workItemStatus from '../src/utils/workItemStatus.ts'
 
 // 运行两个真实视图的 setup 和响应式更新，隔离页面导航、计时器和外部请求。
 function compile(file) {
@@ -44,7 +45,8 @@ async function setup(t, code) {
   const modules = {
     vue: { ...vue, onMounted() {}, onBeforeUnmount() {} },
     'vue-router': { useRoute: () => ({ query: {} }), useRouter: () => ({}), onBeforeRouteLeave() {}, onBeforeRouteUpdate() {} },
-    '@/utils/format': format, '@/utils/jiraActions': jira, '@/composables/useClientPagination': pagination,
+    '@/utils/format': format, '@/utils/jiraActions': jira, '@/utils/workItemStatus': workItemStatus,
+    '@/composables/useClientPagination': pagination,
     '@/router/navigation': { restoredPageSize: (_, options) => options[0], parsePositiveIntQuery: () => null },
     '@/composables/useLiveMeetingRefresh': { useLiveMeetingRefresh: (_, update) => { liveUpdate = update } },
     '@/stores/app': { useAppStore: () => store }, '@/api/client': { api },
@@ -152,4 +154,118 @@ test('大屏只跟随主持人切换过的项目，正在编辑时推迟切换',
   vm.reportModalOpen.value = false
   await vue.nextTick()
   assert.equal(vm.currentProjectId.value, 4)
+})
+
+test('大屏实时刷新不收起更多信息，跟随或切换项目时自动关闭项目待办分析与更多信息', async t => {
+  const { vm, props, liveUpdate } = await setup(t, screen)
+  props.meeting.current_project_id = 4
+  props.meeting.projects = [
+    {
+      id: 4,
+      name: '事件项目甲',
+      group_kind: 'events',
+      todos: [],
+      report: {},
+      meeting_events: [{ id: 101, title: '故障1', tasks: [] }]
+    },
+    {
+      id: 5,
+      name: '事件项目乙',
+      group_kind: 'events',
+      todos: [],
+      report: {},
+      meeting_events: [{ id: 201, title: '故障2', tasks: [] }]
+    }
+  ]
+  vm.selectedMeeting.value = { ...props.meeting }
+  await vue.nextTick()
+
+  vm.screenHeaderExtrasOpen.value = true
+  vm.reportAnalyticsOpen.value = true
+  // 同项目轮询产生新数组引用：不能折叠更多信息
+  liveUpdate({
+    ...props.meeting,
+    version: 4,
+    projects: props.meeting.projects.map(p => ({ ...p, meeting_events: [...p.meeting_events] }))
+  })
+  await vue.nextTick()
+  assert.equal(vm.screenHeaderExtrasOpen.value, true)
+  assert.equal(vm.reportAnalyticsOpen.value, true)
+
+  // 主持人投屏切换到项目 5：跟随切换并自动关闭待办分析与更多信息
+  liveUpdate({
+    ...props.meeting,
+    version: 5,
+    current_project_id: 5
+  })
+  await vue.nextTick()
+  assert.equal(vm.currentProjectId.value, 5)
+  assert.equal(vm.reportAnalyticsOpen.value, false)
+  assert.equal(vm.screenHeaderExtrasOpen.value, false)
+})
+
+test('已结束会议事件项目锁定摘要快照模式；跨项目跳事件与非本场事件不串待办', async t => {
+  const { vm, props, refresh } = await setup(t, reporter)
+  const evProjA = {
+    id: 4,
+    name: '事件甲',
+    group_kind: 'events',
+    todos: [],
+    report: {},
+    meeting_events: [
+      { id: 11, title: '事件11', tasks: [{ id: 1, plan: 'short', title: '甲待办', done: false }] }
+    ]
+  }
+  const evProjB = {
+    id: 5,
+    name: '事件乙',
+    group_kind: 'events',
+    todos: [],
+    report: {},
+    meeting_events: [
+      { id: 21, title: '事件21', tasks: [] },
+      { id: 22, title: '事件22', tasks: [{ id: 2, plan: 'long', title: '乙22待办', done: false }] }
+    ]
+  }
+  await refresh({ id: 8, status: 'live', version: 3, projects: [evProjA, evProjB] })
+  // 非本场事件 E99 加载中时，不回退错显当前项目首事件待办
+  vm.activeMeetingEventId.value = 99
+  await vue.nextTick()
+  assert.equal(vm.activeEventSelfReviewTasks.value.length, 0)
+
+  // 跨项目跳到项目 5 的第 2 起事件 22，切项目后不应被 watch 覆写回事件 21
+  vm.jumpInMeetingToProject(5, 22)
+  props.currentProjectId = 5
+  await vue.nextTick()
+  assert.equal(vm.activeMeetingEventId.value, 22)
+
+  // 会议结束后自动切回只读摘要模式，关闭实时项目分析，且忽略实时事件详情
+  vm.inlineAnalyticsOpen.value = true
+  vm.activeEmbeddedEventDetail.value = { event: { id: 22 }, tasks: [{ id: 99, plan: 'short', title: '实时篡改', done: true }] }
+  await refresh({ id: 8, status: 'ended', version: 4, projects: [evProjA, evProjB] })
+  assert.equal(vm.eventWorkspaceMode.value, 'summary')
+  assert.equal(vm.inlineAnalyticsOpen.value, false)
+  assert.equal(vm.activeEventSelfReviewTasks.value[0]?.title, '乙22待办')
+  vm.openEmbeddedEvent(22)
+  assert.equal(vm.eventWorkspaceMode.value, 'summary')
+})
+
+test('大屏统一待办状态判定：复用北京时间口径，日期已过且 overdue=false 仍算逾期，已完成优先', async (t) => {
+  const { vm } = await setup(t, screen)
+  const today = workItemStatus.beijingTodayIso()
+  const yesterday = workItemStatus.addDaysIso(today, -1)
+  const inTwoDays = workItemStatus.addDaysIso(today, 2)
+
+  assert.equal(
+    vm.isWorkItemOverdue({ status: 'open', overdue: false, end_date: yesterday }),
+    true
+  )
+  assert.equal(
+    vm.isWorkItemOverdue({ status: 'done', overdue: true, end_date: yesterday }),
+    false
+  )
+  assert.equal(
+    vm.isWorkItemDueSoon({ status: 'open', overdue: false, end_date: inTwoDays }),
+    true
+  )
 })

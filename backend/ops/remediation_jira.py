@@ -17,7 +17,7 @@ from .jira import (
     refresh_gateway_issue,
 )
 from .jira_client import Client, JiraError
-from .jira_create_api import DEFAULT_PROJECT_KEY, create_issue, create_url_configured, direct_configured, gateway_enabled
+from .jira_create_api import PROJECT_KEY_PATTERN, create_issue, create_url_configured, direct_configured, gateway_enabled
 from .models import Project, RemediationJira
 from .remediation import assignee, can_manage, changed, source_and_case
 from .runtime_log import event, request_id
@@ -27,11 +27,16 @@ EVENT_DEFAULT_CATEGORY = "脚本开发"
 
 
 def event_create_fields(source, owner, user, options, start, end):
-    """Event remediation Jira tickets default to system YWFW and category 脚本开发 unless explicitly overridden."""
+    """Accept the selected ID or a collected ID. Display names must first be resolved by the picker."""
     require(isinstance(options, dict), "建单选项格式无效")
-    raw_key = options.get("project_key")
-    project_key = raw_key.strip() if isinstance(raw_key, str) and raw_key.strip() else DEFAULT_PROJECT_KEY
+    if "project_key" in options:
+        project_key = options["project_key"]
+        require(isinstance(project_key, str) and project_key.strip(), "请选择事件对应的 Jira 系统")
+    else:
+        project_key = (source.system or "").strip()
+        require(PROJECT_KEY_PATTERN.fullmatch(project_key), "请选择事件对应的 Jira 系统")
     raw_cat = options.get("category")
+    require(raw_cat is None or isinstance(raw_cat, str), "运维支持分类格式无效")
     category = raw_cat.strip() if isinstance(raw_cat, str) and raw_cat.strip() else EVENT_DEFAULT_CATEGORY
     return create_fields(owner, source.project, user, {**options, "project_key": project_key, "category": category}, start, end)
 

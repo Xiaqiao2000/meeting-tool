@@ -1,15 +1,15 @@
 <script setup lang="ts">
 import ResponsiveTable from '@/components/ResponsiveTable.vue'
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import AppDrawer from '@/components/AppDrawer.vue'
-import AppModal from '@/components/AppModal.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import MeetingEventList from './MeetingEventList.vue'
-import { api } from '@/api/client'
+import MeetingEventPickerModal from './MeetingEventPickerModal.vue'
+import { buildMeetingAgenda, clampMinutes } from '@/utils/meetingAgenda'
 import type {
-  EventRemediationListItem,
   Meeting,
+  MeetingAgenda,
   MeetingConclusionTask,
   MeetingProject,
   MeetingReviewItem,
@@ -29,13 +29,7 @@ const props = defineProps<{
 }>()
 
 const emit = defineEmits<{
-  (
-    e: 'update-agenda',
-    payload: {
-      items: Array<{ project_id: number; minutes: number; event_ids?: number[] }>
-      excluded_ids: number[]
-    }
-  ): void
+  (e: 'update-agenda', payload: MeetingAgenda): void
   (e: 'select-project', projectId: number, targetView: 'reporter'): void
   (e: 'update:page', page: number): void
 }>()
@@ -99,11 +93,16 @@ function selectMeetingProjectIfPresent(projectId: number) {
 }
 
 // Per-event selection for event projects in draft agenda (Req 7)
-const eventCatalogByProject = reactive<Record<number, EventRemediationListItem[]>>({})
-const eventPickerProject = ref<MeetingProject | null>(null)
-const eventPickerLoading = ref(false)
-const eventPickerError = ref('')
-const eventPickerDraft = ref<number[]>([])
+function isEventSelectionInvalid(p: MeetingProject | null | undefined): boolean {
+  return Boolean(p?.event_selection_invalid)
+}
+
+const eventPickerProjectId = ref<number | null>(null)
+const eventPickerProject = computed<MeetingProject | null>(() =>
+  eventPickerProjectId.value
+    ? projects.value.find((p) => p.id === eventPickerProjectId.value) || null
+    : null
+)
 const expandedEventPreviewIds = ref<Set<number>>(new Set())
 
 function toggleInlineEventPreview(projectId: number) {
@@ -113,45 +112,33 @@ function toggleInlineEventPreview(projectId: number) {
   expandedEventPreviewIds.value = next
 }
 
-async function openDraftEventPicker(p: MeetingProject) {
+function openDraftEventPicker(p: MeetingProject) {
   if (!canEditAgenda.value || props.savingAgenda) return
-  eventPickerProject.value = p
-  eventPickerError.value = ''
-  eventPickerDraft.value = [...(p.selected_event_ids || [])]
-  if (eventCatalogByProject[p.id]) return
-  eventPickerLoading.value = true
-  try {
-    const list = await api.listProjectRemediations(p.id)
-    eventCatalogByProject[p.id] = Array.isArray(list) ? list : []
-  } catch (err) {
-    eventPickerError.value = err instanceof Error ? err.message : '加载事件列表失败'
-  } finally {
-    eventPickerLoading.value = false
-  }
+  eventPickerProjectId.value = p.id
 }
 
-function toggleEventPickerDraft(eventId: number) {
-  const idx = eventPickerDraft.value.indexOf(eventId)
-  if (idx >= 0) eventPickerDraft.value.splice(idx, 1)
-  else eventPickerDraft.value.push(eventId)
-}
-
-function saveDraftEventSelection() {
-  const target = eventPickerProject.value
-  if (!target || !canEditAgenda.value || props.savingAgenda) return
-  const nextIds = Array.from(new Set(eventPickerDraft.value))
-  const list = projects.value.map((p) => ({
-    project_id: p.id,
-    minutes: clampMinutes(p.minutes),
-    ...(p.id === target.id
-      ? nextIds.length > 0
+function onConfirmDraftEventSelection(payload: {
+  projectId: number
+  eventIds: number[]
+  explicitAuto: boolean
+}) {
+  if (!canEditAgenda.value || props.savingAgenda) return
+  const nextIds = Array.from(new Set(payload.eventIds))
+  const list = projects.value.map((p) => {
+    if (p.id !== payload.projectId) {
+      return agendaItemOf(p)
+    }
+    return {
+      project_id: p.id,
+      minutes: clampMinutes(p.minutes),
+      ...(nextIds.length > 0
         ? { event_ids: nextIds }
-        : {}
-      : p.selected_event_ids?.length
-        ? { event_ids: p.selected_event_ids }
-        : {})
-  }))
-  eventPickerProject.value = null
+        : payload.explicitAuto
+          ? { event_ids: [] as number[] }
+          : {})
+    }
+  })
+  eventPickerProjectId.value = null
   emitAgendaItems(list, props.meeting.excluded_ids || [])
 }
 
@@ -331,28 +318,15 @@ function currentStatusBadge(item: MeetingReviewItem): { cls: string; label: stri
 }
 
 // Agenda manipulation
-function clampMinutes(v: number): number {
-  const rounded = Math.round((Number(v) || 5) / 5) * 5
-  return Math.max(5, Math.min(60, rounded))
-}
-
-function emitAgendaItems(
-  nextItems: Array<{ project_id: number; minutes: number; event_ids?: number[] }>,
-  nextExcluded: number[]
-) {
-  const itemSet = new Set(nextItems.map((x) => x.project_id))
-  const cleanExcluded = Array.from(new Set(nextExcluded)).filter((id) => !itemSet.has(id))
-  emit('update-agenda', {
-    items: nextItems,
-    excluded_ids: cleanExcluded
-  })
+function emitAgendaItems(nextItems: MeetingAgenda['items'], nextExcluded: number[]) {
+  emit('update-agenda', buildMeetingAgenda(nextItems, nextExcluded))
 }
 
 function agendaItemOf(p: MeetingProject, overrideMinutes?: number) {
   return {
     project_id: p.id,
     minutes: overrideMinutes ?? clampMinutes(p.minutes),
-    ...(p.selected_event_ids?.length ? { event_ids: p.selected_event_ids } : {})
+    ...(!p.event_selection_invalid && p.selected_event_ids?.length ? { event_ids: p.selected_event_ids } : {})
   }
 }
 
@@ -703,7 +677,10 @@ watch(
                   </div>
                   <div class="t-xs t-3 mt-1 flex items-center gap-2 flex-wrap">
                     <span>{{ store.groupName(p.group_id) }}</span>
-                    <span v-if="p.selected_event_ids?.length" class="tag tag-processing">
+                    <span v-if="isEventSelectionInvalid(p)" class="tag tag-error">
+                      原指定事件已失效 · 请重选或恢复自动
+                    </span>
+                    <span v-else-if="p.selected_event_ids?.length" class="tag tag-processing">
                       已指定 {{ p.selected_event_ids.length }} 起事件
                     </span>
                     <span v-else-if="p.meeting_events?.length">
@@ -713,10 +690,17 @@ watch(
                       v-if="p.group_kind === 'events' && canEditAgenda"
                       type="button"
                       class="btn btn-sm"
+                      :class="{ 'btn-primary': isEventSelectionInvalid(p) }"
                       :disabled="savingAgenda"
                       @click="openDraftEventPicker(p)"
                     >
-                      {{ p.selected_event_ids?.length ? '调整指定事件' : '指定拉取事件' }}
+                      {{
+                        isEventSelectionInvalid(p)
+                          ? '重新选择事件'
+                          : p.selected_event_ids?.length
+                            ? '调整指定事件'
+                            : '指定拉取事件'
+                      }}
                     </button>
                     <button
                       v-if="p.meeting_events?.length"
@@ -1033,67 +1017,17 @@ watch(
     </AppDrawer>
 
     <!-- 指定本场议程拉取的事件（筹备态可调） -->
-    <AppModal
+    <MeetingEventPickerModal
       :open="Boolean(eventPickerProject)"
-      :title="`指定本场拉取的事件 · ${eventPickerProject?.name || ''}`"
-      width="760px"
-      @close="eventPickerProject = null"
-    >
-      <div class="t-xs t-2 mb-3">
-        勾选本次会议需要过会的单起或多起事件；清空勾选则按周期自动拉取全部符合条件的事件。
-      </div>
-      <div v-if="eventPickerLoading" class="t-sm t-3" style="padding: 16px 0">正在加载项目事件列表…</div>
-      <div v-else-if="eventPickerError" class="t-sm t-error" style="padding: 12px 0">{{ eventPickerError }}</div>
-      <div v-else-if="(eventPickerProject && (eventCatalogByProject[eventPickerProject.id] || []).length === 0)" class="t-sm t-3" style="padding: 12px 0">
-        该事件专项下暂无事件记录
-      </div>
-      <div v-else-if="eventPickerProject" class="ev-picker-list">
-        <label
-          v-for="ev in eventCatalogByProject[eventPickerProject.id] || []"
-          :key="ev.id"
-          class="ev-picker-item"
-          :class="{ checked: eventPickerDraft.includes(ev.id) }"
-        >
-          <input
-            type="checkbox"
-            :checked="eventPickerDraft.includes(ev.id)"
-            @change="toggleEventPickerDraft(ev.id)"
-          />
-          <div class="ev-picker-body">
-            <div class="flex items-center gap-2 flex-wrap">
-              <span v-if="ev.level" class="tag tag-warning">{{ ev.level }}</span>
-              <span v-if="ev.jira_key" class="tag tag-processing t-num">{{ ev.jira_key }}</span>
-              <b class="t-sm t-1">{{ ev.title }}</b>
-            </div>
-            <div class="t-xs t-3 mt-1">
-              负责人：{{ ev.owner_name || '待指派' }} · 整改待办 {{ ev.done }}/{{ ev.total }}
-              <template v-if="ev.occurred_at"> · 发生于 {{ ev.occurred_at.slice(0, 16).replace('T', ' ') }}</template>
-            </div>
-          </div>
-        </label>
-      </div>
-      <template #footer>
-        <div class="flex items-center justify-between" style="width: 100%">
-          <span class="t-xs t-2">
-            {{ eventPickerDraft.length > 0 ? `已选 ${eventPickerDraft.length} 起指定事件` : '未指定（按周期自动拉取全部）' }}
-          </span>
-          <div class="flex items-center gap-2">
-            <button
-              v-if="eventPickerDraft.length > 0"
-              type="button"
-              class="btn btn-sm"
-              @click="eventPickerDraft = []"
-            >
-              清空（拉取全部）
-            </button>
-            <button type="button" class="btn btn-sm" @click="eventPickerProject = null">取消</button>
-            <button type="button" class="btn btn-sm btn-primary" :disabled="savingAgenda" @click="saveDraftEventSelection">
-              保存事件选择
-            </button>
-          </div>
-        </div>
-      </template>
-    </AppModal>
+      :project-id="eventPickerProject?.id ?? null"
+      :project-name="eventPickerProject?.name || ''"
+      :selected-event-ids="eventPickerProject?.selected_event_ids || []"
+      :selection-invalid="isEventSelectionInvalid(eventPickerProject)"
+      :saving="savingAgenda"
+      confirm-label="保存事件选择"
+      @close="eventPickerProjectId = null"
+      @confirm="onConfirmDraftEventSelection"
+    />
   </div>
 </template>
 
@@ -1371,36 +1305,5 @@ watch(
 
 .btn-inline-proj:hover {
   text-decoration: underline;
-}
-
-.ev-picker-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  max-height: 52vh;
-  overflow-y: auto;
-}
-
-.ev-picker-item {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--bg-card);
-  cursor: pointer;
-  transition: border-color 0.15s, background 0.15s;
-}
-
-.ev-picker-item:hover,
-.ev-picker-item.checked {
-  border-color: var(--primary);
-  background: var(--primary-bg);
-}
-
-.ev-picker-body {
-  flex: 1;
-  min-width: 0;
 }
 </style>

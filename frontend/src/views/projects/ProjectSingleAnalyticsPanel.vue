@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import JiraStatus from '@/components/JiraStatus.vue'
 import ProgressBar from '@/components/ProgressBar.vue'
@@ -7,13 +7,26 @@ import { api, ApiError } from '@/api/client'
 import type { Project, WorkItem } from '@/api/types'
 import { useClientPagination } from '@/composables/useClientPagination'
 import { useAppStore } from '@/stores/app'
-import { beijingTodayIso } from '@/utils/dateRangeFilter'
 import {
   priorityLabel,
   priorityTagClass,
   shortDate,
   todoStatusMeta
 } from '@/utils/format'
+import {
+  beijingTodayIso,
+  diffDaysIso,
+  isWorkItemBlocked,
+  isWorkItemBlockedOnly,
+  isWorkItemDone,
+  isWorkItemDueSoon,
+  isWorkItemDueSoonOnly,
+  isWorkItemNormalOpen,
+  isWorkItemOverdue,
+  isWorkItemUnscheduled,
+  workItemDueDate,
+  workItemPriorityRank
+} from '@/utils/workItemStatus'
 
 const props = defineProps<{
   project: Project
@@ -22,7 +35,16 @@ const props = defineProps<{
 
 const store = useAppStore()
 
-type StatusFilterKey = 'all' | 'overdue' | 'blocked' | 'due_soon' | 'normal' | 'done' | 'unscheduled'
+type StatusFilterKey =
+  | 'all'
+  | 'overdue'
+  | 'blocked'
+  | 'blocked_only'
+  | 'due_soon'
+  | 'due_soon_only'
+  | 'normal'
+  | 'done'
+  | 'unscheduled'
 
 const loading = ref(false)
 const errorMsg = ref('')
@@ -32,58 +54,36 @@ const groupFilter = ref<string>('')
 const searchKeyword = ref('')
 const expandedMemberIds = ref<Set<string>>(new Set())
 let reqSeq = 0
+let unmounted = false
 
 function dueDateOf(item: WorkItem): string | null {
-  return item.end_date || item.due_date || null
+  return workItemDueDate(item)
 }
 
-function addDaysIso(isoDate: string, days: number): string {
-  const parts = isoDate.split('-').map(Number)
-  if (parts.length !== 3 || parts.some(Number.isNaN)) return isoDate
-  const d = new Date(Date.UTC(parts[0]!, parts[1]! - 1, parts[2]! + days))
-  const y = d.getUTCFullYear()
-  const m = String(d.getUTCMonth() + 1).padStart(2, '0')
-  const day = String(d.getUTCDate()).padStart(2, '0')
-  return `${y}-${m}-${day}`
-}
-
-function diffDays(fromIso: string, toIso: string): number | null {
-  const a = Date.parse(`${fromIso}T00:00:00Z`)
-  const b = Date.parse(`${toIso}T00:00:00Z`)
-  if (Number.isNaN(a) || Number.isNaN(b)) return null
-  return Math.round((b - a) / 86400000)
-}
-
-const todayIso = computed(() => beijingTodayIso())
-const dueSoonEndIso = computed(() => addDaysIso(todayIso.value, 3))
+const todayIso = ref(beijingTodayIso())
 
 function isDone(item: WorkItem): boolean {
-  return item.status === 'done'
+  return isWorkItemDone(item)
 }
 
 function isOverdue(item: WorkItem): boolean {
-  if (isDone(item)) return false
-  if (item.overdue) return true
-  const due = dueDateOf(item)
-  return Boolean(due && due < todayIso.value)
+  return isWorkItemOverdue(item, todayIso.value)
 }
 
 function isBlocked(item: WorkItem): boolean {
-  return !isDone(item) && Boolean(item.block_reason && item.block_reason.trim())
+  return isWorkItemBlocked(item)
 }
 
 function isDueSoon(item: WorkItem): boolean {
-  if (isDone(item) || isOverdue(item)) return false
-  const due = dueDateOf(item)
-  return Boolean(due && due >= todayIso.value && due <= dueSoonEndIso.value)
+  return isWorkItemDueSoon(item, todayIso.value)
 }
 
 function isUnscheduled(item: WorkItem): boolean {
-  return !isDone(item) && !dueDateOf(item)
+  return isWorkItemUnscheduled(item)
 }
 
 function isNormalOpen(item: WorkItem): boolean {
-  return !isDone(item) && !isOverdue(item) && !isBlocked(item) && !isDueSoon(item)
+  return isWorkItemNormalOpen(item, todayIso.value)
 }
 
 function itemStateBadge(item: WorkItem): { label: string; cls: string; hint: string } {
@@ -96,7 +96,7 @@ function itemStateBadge(item: WorkItem): { label: string; cls: string; hint: str
   }
   const due = dueDateOf(item)
   if (isOverdue(item)) {
-    const ov = due ? Math.max(1, diffDays(due, todayIso.value) ?? 1) : null
+    const ov = due ? Math.max(1, diffDaysIso(due, todayIso.value) ?? 1) : null
     const extra = isBlocked(item) ? ` · 阻塞：${item.block_reason}` : ''
     return {
       label: ov ? `已逾期 ${ov} 天` : '已逾期',
@@ -112,7 +112,7 @@ function itemStateBadge(item: WorkItem): { label: string; cls: string; hint: str
     }
   }
   if (isDueSoon(item)) {
-    const left = due ? diffDays(todayIso.value, due) : null
+    const left = due ? diffDaysIso(todayIso.value, due) : null
     const lbl = left === 0 ? '今日到期' : left && left > 0 ? `临期 · 剩 ${left} 天` : '临期'
     return {
       label: lbl,
@@ -140,12 +140,26 @@ function kindTagClass(item: WorkItem): string {
   return 'tag-default'
 }
 
-function groupNameOf(item: WorkItem): string {
+function groupKeyOf(item: WorkItem): string {
   if (props.project.group_kind === 'events') {
+    if (item.item_kind === 'todo') {
+      return `legacy:${item.milestone_id ?? 'none'}`
+    }
+    return item.event_id ? `ev:${item.event_id}` : 'ev:none'
+  }
+  return item.milestone_id ? `ms:${item.milestone_id}` : 'ms:none'
+}
+
+function groupNameOf(item: WorkItem): string {
+  const isEventProject = props.project.group_kind === 'events'
+  if (isEventProject && item.item_kind !== 'todo') {
     return item.event_title?.trim() || (item.event_id ? `事件 #${item.event_id}` : '未归属事件')
   }
   const msTitle =
-    props.project.milestones?.find((m) => m.id === item.milestone_id)?.title?.trim() || ''
+    item.milestone_title?.trim() ||
+    props.project.milestones?.find((m) => m.id === item.milestone_id)?.title?.trim() ||
+    ''
+  if (isEventProject) return msTitle ? `历史里程碑：${msTitle}` : '历史普通待办'
   return msTitle || (item.milestone_id ? `里程碑 #${item.milestone_id}` : '未归属里程碑')
 }
 
@@ -155,7 +169,11 @@ function assigneeLabelOf(item: WorkItem): string {
 
 async function loadItems() {
   const pid = props.project?.id
-  if (!pid) return
+  const reqUid = store.state.user?.id || ''
+  if (!pid || !reqUid) {
+    items.value = []
+    return
+  }
   const seq = ++reqSeq
   loading.value = true
   errorMsg.value = ''
@@ -165,14 +183,15 @@ async function loadItems() {
       project_id: pid,
       archived: store.isArchivedProject(props.project) ? 1 : undefined
     })
-    if (seq !== reqSeq) return
+    if (seq !== reqSeq || unmounted || (store.state.user?.id || '') !== reqUid) return
+    todayIso.value = beijingTodayIso()
     items.value = Array.isArray(rows) ? rows : []
   } catch (err) {
-    if (seq !== reqSeq) return
+    if (seq !== reqSeq || unmounted || (store.state.user?.id || '') !== reqUid) return
     errorMsg.value =
       err instanceof ApiError && err.message ? err.message : '加载项目待办分析数据失败'
   } finally {
-    if (seq === reqSeq) loading.value = false
+    if (seq === reqSeq && !unmounted) loading.value = false
   }
 }
 
@@ -180,13 +199,21 @@ onMounted(() => {
   void loadItems()
 })
 
+onBeforeUnmount(() => {
+  unmounted = true
+  ++reqSeq
+})
+
 watch(
-  () => props.project.id,
-  () => {
-    statusFilter.value = 'all'
-    groupFilter.value = ''
-    searchKeyword.value = ''
-    expandedMemberIds.value = new Set()
+  () => [props.project.id, store.isArchivedProject(props.project), store.state.user?.id || ''] as const,
+  ([nextId, , nextUid], [prevId, , prevUid]) => {
+    if (nextId !== prevId || nextUid !== prevUid) {
+      statusFilter.value = 'all'
+      groupFilter.value = ''
+      searchKeyword.value = ''
+      expandedMemberIds.value = new Set()
+      items.value = []
+    }
     void loadItems()
   }
 )
@@ -233,16 +260,19 @@ const distributionSegments = computed(() => {
     else normal++
   }
   return [
-    { key: 'done', label: '已完成', count: done, pct: (done / total) * 100, cls: 'seg-done' },
-    { key: 'normal', label: '正常推进', count: normal, pct: (normal / total) * 100, cls: 'seg-normal' },
-    { key: 'due_soon', label: '临期(3日内)', count: dueSoonOnly, pct: (dueSoonOnly / total) * 100, cls: 'seg-soon' },
-    { key: 'blocked', label: '阻塞中', count: blockedOnly, pct: (blockedOnly / total) * 100, cls: 'seg-blocked' },
-    { key: 'overdue', label: '已逾期', count: overdue, pct: (overdue / total) * 100, cls: 'seg-overdue' }
+    { key: 'done' as StatusFilterKey, label: '已完成', count: done, pct: (done / total) * 100, cls: 'seg-done' },
+    { key: 'normal' as StatusFilterKey, label: '正常推进', count: normal, pct: (normal / total) * 100, cls: 'seg-normal' },
+    { key: 'due_soon_only' as StatusFilterKey, label: '临期(3日内)', count: dueSoonOnly, pct: (dueSoonOnly / total) * 100, cls: 'seg-soon' },
+    { key: 'blocked_only' as StatusFilterKey, label: '阻塞中', count: blockedOnly, pct: (blockedOnly / total) * 100, cls: 'seg-blocked' },
+    { key: 'overdue' as StatusFilterKey, label: '已逾期', count: overdue, pct: (overdue / total) * 100, cls: 'seg-overdue' }
   ].filter((s) => s.count > 0)
 })
 
 interface GroupBucket {
+  key: string
   name: string
+  rawName: string
+  idSuffix: string
   total: number
   done: number
   open: number
@@ -255,11 +285,30 @@ interface GroupBucket {
 const groupBuckets = computed<GroupBucket[]>(() => {
   const map = new Map<string, GroupBucket>()
   for (const it of items.value) {
-    const name = groupNameOf(it)
-    let bucket = map.get(name)
+    const key = groupKeyOf(it)
+    const rawName = groupNameOf(it)
+    const idSuffix =
+      props.project.group_kind === 'events' && it.item_kind !== 'todo' && it.event_id
+        ? `#${it.event_id}`
+        : it.milestone_id
+          ? `#${it.milestone_id}`
+          : ''
+    let bucket = map.get(key)
     if (!bucket) {
-      bucket = { name, total: 0, done: 0, open: 0, overdue: 0, blocked: 0, dueSoon: 0, rate: 0 }
-      map.set(name, bucket)
+      bucket = {
+        key,
+        name: rawName,
+        rawName,
+        idSuffix,
+        total: 0,
+        done: 0,
+        open: 0,
+        overdue: 0,
+        blocked: 0,
+        dueSoon: 0,
+        rate: 0
+      }
+      map.set(key, bucket)
     }
     bucket.total++
     if (isDone(it)) bucket.done++
@@ -271,10 +320,22 @@ const groupBuckets = computed<GroupBucket[]>(() => {
     }
   }
   const rows = Array.from(map.values())
+  const nameCounts = new Map<string, number>()
+  for (const b of rows) {
+    nameCounts.set(b.rawName, (nameCounts.get(b.rawName) || 0) + 1)
+  }
   for (const b of rows) {
     b.rate = b.total > 0 ? Math.round((b.done / b.total) * 100) : 0
+    if ((nameCounts.get(b.rawName) || 0) > 1 && b.idSuffix) {
+      b.name = `${b.rawName} (${b.idSuffix})`
+    }
   }
   return rows.sort((a, b) => b.overdue - a.overdue || b.blocked - a.blocked || b.open - a.open)
+})
+
+const activeGroupBucketLabel = computed(() => {
+  if (!groupFilter.value) return ''
+  return groupBuckets.value.find((b) => b.key === groupFilter.value)?.name || groupFilter.value
 })
 
 interface MemberBucket {
@@ -330,21 +391,26 @@ function toggleMemberExpand(assignee: string) {
   expandedMemberIds.value = next
 }
 
-function toggleGroupFilter(name: string) {
-  groupFilter.value = groupFilter.value === name ? '' : name
+function toggleGroupFilter(key: string) {
+  groupFilter.value = groupFilter.value === key ? '' : key
 }
 
 const filteredItems = computed<WorkItem[]>(() => {
   const kw = searchKeyword.value.trim().toLowerCase()
+  const refDay = todayIso.value
   return items.value
     .filter((it) => {
       if (statusFilter.value === 'overdue' && !isOverdue(it)) return false
       if (statusFilter.value === 'blocked' && !isBlocked(it)) return false
+      if (statusFilter.value === 'blocked_only' && !isWorkItemBlockedOnly(it, refDay)) return false
       if (statusFilter.value === 'due_soon' && !isDueSoon(it)) return false
+      if (statusFilter.value === 'due_soon_only' && !isWorkItemDueSoonOnly(it, refDay)) {
+        return false
+      }
       if (statusFilter.value === 'normal' && !isNormalOpen(it)) return false
       if (statusFilter.value === 'done' && !isDone(it)) return false
       if (statusFilter.value === 'unscheduled' && !isUnscheduled(it)) return false
-      if (groupFilter.value && groupNameOf(it) !== groupFilter.value) return false
+      if (groupFilter.value && groupKeyOf(it) !== groupFilter.value) return false
       if (kw) {
         const hay = [
           it.title,
@@ -361,14 +427,7 @@ const filteredItems = computed<WorkItem[]>(() => {
     })
     .slice()
     .sort((a, b) => {
-      const rank = (x: WorkItem) => {
-        if (isOverdue(x)) return 0
-        if (isBlocked(x)) return 1
-        if (isDueSoon(x)) return 2
-        if (!isDone(x)) return 3
-        return 4
-      }
-      const diff = rank(a) - rank(b)
+      const diff = workItemPriorityRank(a, refDay) - workItemPriorityRank(b, refDay)
       if (diff !== 0) return diff
       return (dueDateOf(a) || '9999-12-31').localeCompare(dueDateOf(b) || '9999-12-31')
     })
@@ -487,7 +546,7 @@ watch([statusFilter, groupFilter, searchKeyword], () => {
         >
           <span class="psa-kpi-lbl">已完成</span>
           <strong class="psa-kpi-val t-num">{{ summary.done }}</strong>
-          <span class="psa-kpi-sub">未排期 {{ summary.unscheduled }} 项</span>
+          <span class="psa-kpi-sub">完成率 {{ summary.rate }}%</span>
         </button>
       </div>
 
@@ -510,11 +569,21 @@ watch([statusFilter, groupFilter, searchKeyword], () => {
             type="button"
             class="psa-legend-item"
             :class="{ active: statusFilter === seg.key }"
-            @click="statusFilter = statusFilter === (seg.key as StatusFilterKey) ? 'all' : (seg.key as StatusFilterKey)"
+            @click="statusFilter = statusFilter === seg.key ? 'all' : seg.key"
           >
             <i class="psa-dot" :class="seg.cls" />
             <span>{{ seg.label }}</span>
             <b class="t-num">{{ seg.count }}</b>
+          </button>
+          <button
+            v-if="summary.unscheduled > 0"
+            type="button"
+            class="psa-legend-item"
+            :class="{ active: statusFilter === 'unscheduled' }"
+            @click="statusFilter = statusFilter === 'unscheduled' ? 'all' : 'unscheduled'"
+          >
+            <span>未排期(在制)</span>
+            <b class="t-num">{{ summary.unscheduled }}</b>
           </button>
         </div>
       </div>
@@ -531,11 +600,11 @@ watch([statusFilter, groupFilter, searchKeyword], () => {
           <div class="psa-group-list">
             <button
               v-for="gb in groupBuckets"
-              :key="gb.name"
+              :key="gb.key"
               type="button"
               class="psa-group-row"
-              :class="{ active: groupFilter === gb.name }"
-              @click="toggleGroupFilter(gb.name)"
+              :class="{ active: groupFilter === gb.key }"
+              @click="toggleGroupFilter(gb.key)"
             >
               <div class="psa-group-top">
                 <span class="psa-group-name ellipsis" :title="gb.name">{{ gb.name }}</span>
@@ -606,7 +675,7 @@ watch([statusFilter, groupFilter, searchKeyword], () => {
               待办状态明细（{{ filteredItems.length }}）
             </h4>
             <span v-if="groupFilter" class="tag tag-processing">
-              {{ project.group_kind === 'events' ? '事件' : '里程碑' }}：{{ groupFilter }}
+              {{ project.group_kind === 'events' ? '事件' : '里程碑' }}：{{ activeGroupBucketLabel }}
               <button
                 type="button"
                 class="psa-tag-x"
@@ -653,10 +722,16 @@ watch([statusFilter, groupFilter, searchKeyword], () => {
                       >
                         {{ kindLabel(item) }}
                       </span>
+                      <span
+                        v-else-if="project.group_kind === 'events'"
+                        class="tag tag-default psa-xs-tag"
+                      >
+                        历史待办
+                      </span>
                       <span class="t-1" style="font-weight: 500">{{ item.title }}</span>
                     </div>
                     <div class="t-xs t-3 mt-1">
-                      {{ project.group_kind === 'events' ? '事件' : '里程碑' }}：{{ groupNameOf(item) }}
+                      {{ project.group_kind === 'events' && item.item_kind !== 'todo' ? '事件' : '归属' }}：{{ groupNameOf(item) }}
                       <span v-if="item.block_reason && !isDone(item)" class="t-error">
                         · 阻塞：{{ item.block_reason }}
                       </span>

@@ -1658,6 +1658,7 @@ defineExpose({
                       会中汇报
                     </button>
                     <button
+                      v-if="!isEnded"
                       type="button"
                       class="btn btn-sm"
                       :class="{ 'btn-primary': expandedAnalyticsProjects[p.id] }"
@@ -1668,7 +1669,7 @@ defineExpose({
                   </td>
                 </tr>
 
-                <tr v-if="expandedAnalyticsProjects[p.id]" class="expand-detail-row">
+                <tr v-if="!isEnded && expandedAnalyticsProjects[p.id]" class="expand-detail-row">
                   <td colspan="9" style="padding: 12px 16px">
                     <ProjectSingleAnalyticsPanel :project="p" compact />
                   </td>

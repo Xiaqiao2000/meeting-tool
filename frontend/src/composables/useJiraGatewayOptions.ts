@@ -2,6 +2,7 @@ import { computed, ref } from 'vue'
 import { api, ApiError } from '@/api/client'
 import { useAppStore } from '@/stores/app'
 import {
+  EVENT_DEFAULT_CATEGORY,
   computeProjectJiraMembers,
   resolveEventJiraSystem,
   type EventJiraSystemResolution,
@@ -111,6 +112,12 @@ export function useJiraGatewayOptions() {
     return resolveEventJiraSystem(eventSystem, systems.value, catalogState.value)
   }
 
+  function eventCategory(current = ''): string {
+    if (!optionsLoaded.value) return current
+    if (current && categories.value.includes(current)) return current
+    return categories.value.includes(EVENT_DEFAULT_CATEGORY) ? EVENT_DEFAULT_CATEGORY : ''
+  }
+
   function membersForProject(projectId: number): string[] {
     return members.value[projectId] || []
   }
@@ -146,6 +153,7 @@ export function useJiraGatewayOptions() {
     refreshMembers,
     loadAll,
     resolveEventSystem,
+    eventCategory,
     membersForProject,
     isCreateConfigured
   }

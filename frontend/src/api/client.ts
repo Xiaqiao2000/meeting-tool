@@ -23,6 +23,7 @@ import type {
   KnowledgePageQuery,
   KnowledgePageResponse,
   Meeting,
+  MeetingAgenda,
   MeetingConclusionLinkPayload,
   MeetingCreatePayload,
   MeetingKind,
@@ -929,7 +930,7 @@ export const api = {
     if (payload.summary_ids !== undefined) {
       body.summary_ids = payload.summary_ids.map((x) => Number(x))
     }
-    return apiRequest<Meeting>('/api/meetings', {
+    return apiRequest<Meeting & { initial_agenda_saved?: boolean }>('/api/meetings', {
       method: 'POST',
       body
     })
@@ -957,14 +958,7 @@ export const api = {
       body: { ...patch, version: Number(patch.version) }
     })
   },
-  updateAgenda(
-    id: number,
-    payload: {
-      version: number
-      items: Array<{ project_id: number; minutes: number; event_ids?: number[] }>
-      excluded_ids: number[]
-    }
-  ) {
+  updateAgenda(id: number, payload: MeetingAgenda & { version: number }) {
     return apiRequest<Meeting>(`/api/meetings/${Number(id)}/agenda`, {
       method: 'POST',
       body: {
@@ -972,7 +966,8 @@ export const api = {
         items: payload.items.map((it) => ({
           project_id: Number(it.project_id),
           minutes: Number(it.minutes),
-          ...(it.event_ids && it.event_ids.length > 0
+          // Omitted keeps the existing selection. [] explicitly restores automatic collection.
+          ...(it.event_ids !== undefined
             ? { event_ids: it.event_ids.map((x) => Number(x)) }
             : {})
         })),

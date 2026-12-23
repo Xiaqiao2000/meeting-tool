@@ -212,7 +212,10 @@ def repeated_incidents(today):
             continue
         group = repeated.setdefault(title.casefold(), {"title": title, "ids": set(), "projects": {}})
         group["ids"].add(("incident", event.incident_id) if event.incident_id else ("event", event.pk))
-        group["projects"][event.project_id] = {"id": event.project_id, "name": event.project.name}
+        project = group["projects"].setdefault(
+            event.project_id, {"id": event.project_id, "name": event.project.name, "event_ids": []}
+        )
+        project["event_ids"].append(event.pk)
     result = [{"title": group["title"], "count": len(group["ids"]), "projects": list(group["projects"].values())}
               for group in repeated.values() if len(group["ids"]) > 1]
     return sorted(result, key=lambda row: (-row["count"], row["title"]))

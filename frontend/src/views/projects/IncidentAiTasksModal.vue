@@ -17,8 +17,6 @@ import { useJiraGatewayOptions } from '@/composables/useJiraGatewayOptions'
 import { useAppStore } from '@/stores/app'
 import { todayStr } from '@/utils/format'
 import {
-  EVENT_DEFAULT_CATEGORY,
-  EVENT_DEFAULT_PROJECT_KEY,
   normalizeEventSystemText,
   validateJiraGatewayRow,
   type JiraGatewayField,
@@ -74,9 +72,11 @@ const noticeMsg = ref('')
 const modelLabel = ref('')
 const rows = ref<EditableTaskRow[]>([])
 const rowErrors = ref<Record<number, JiraGatewayFieldErrors>>({})
-const batchProjectKey = ref(EVENT_DEFAULT_PROJECT_KEY)
+const batchProjectKey = ref('')
+// The picker is a draft until Apply. Retries must preserve the applied batch choice.
+const appliedBatchProjectKey = ref('')
 const batchProjectKeyEdited = ref(false)
-const batchCategory = ref(EVENT_DEFAULT_CATEGORY)
+const batchCategory = ref('')
 let keySeq = 1
 let session = 0
 let extractSeq = 0
@@ -116,7 +116,7 @@ const batchApplicableProjectRows = computed(() => {
   const sysVal = batchProjectKey.value.trim()
   if (!sysVal) return []
   return jiraEnabledRows.value.filter(
-    (r) => !r.jira_project_key.trim() || (!r.user_edited_project_key && r.jira_project_key.trim() !== sysVal)
+    (r) => !r.user_edited_project_key && r.jira_project_key.trim() !== sysVal
   )
 })
 const batchApplicableCategoryRows = computed(() => {
@@ -189,29 +189,21 @@ function onBatchProjectKeyChange(val: string) {
 }
 
 function defaultEventProjectKey(): string {
-  return (jiraOpts.defaultProjectKey.value || EVENT_DEFAULT_PROJECT_KEY).trim().toUpperCase()
-}
-
-function defaultEventCategory(): string {
-  if (!jiraOpts.optionsLoaded.value) return EVENT_DEFAULT_CATEGORY
-  return jiraOpts.categories.value.includes(EVENT_DEFAULT_CATEGORY) ? EVENT_DEFAULT_CATEGORY : ''
+  return appliedBatchProjectKey.value || eventSystemResolution.value.matchedId
 }
 
 function applyMatchedEventSystemToRows() {
   if (!isGateway.value) return
   const defKey = defaultEventProjectKey()
-  const defCat = defaultEventCategory()
   if (!batchProjectKeyEdited.value) batchProjectKey.value = defKey
-  if (!batchCategory.value && defCat) batchCategory.value = defCat
+  batchCategory.value = jiraOpts.eventCategory(batchCategory.value)
   for (const row of rows.value) {
     if (!row.user_edited_project_key) {
       row.jira_project_key = defKey
       if (defKey) clearRowError(row._key, 'project_key')
     }
-    if (!row.jira_category && defCat) {
-      row.jira_category = defCat
-      clearRowError(row._key, 'category')
-    }
+    row.jira_category = jiraOpts.eventCategory(row.jira_category)
+    if (row.jira_category) clearRowError(row._key, 'category')
   }
 }
 
@@ -220,17 +212,14 @@ watch(eventSystemText, applyMatchedEventSystemToRows)
 function applyBatchDefaults() {
   if (!canApplyBatchDefaults.value) return
   const sysVal = batchProjectKey.value.trim()
-  const catVal = batchCategory.value
-  for (const row of jiraEnabledRows.value) {
-    if (sysVal && (!row.jira_project_key.trim() || !row.user_edited_project_key)) {
-      row.jira_project_key = sysVal
-      row.user_edited_project_key = true
-      clearRowError(row._key, 'project_key')
-    }
-    if (catVal && jiraOpts.categories.value.includes(catVal) && (!row.jira_category || !row.user_edited_category)) {
-      row.jira_category = catVal
-      clearRowError(row._key, 'category')
-    }
+  if (sysVal && batchProjectKeyEdited.value) appliedBatchProjectKey.value = sysVal
+  for (const row of batchApplicableProjectRows.value) {
+    row.jira_project_key = sysVal
+    clearRowError(row._key, 'project_key')
+  }
+  for (const row of batchApplicableCategoryRows.value) {
+    row.jira_category = batchCategory.value
+    clearRowError(row._key, 'category')
   }
 }
 
@@ -242,7 +231,7 @@ function toggleAll(checked: boolean) {
 
 function initialProjectKeyForNewRow(): string {
   if (!isGateway.value) return ''
-  return batchProjectKeyEdited.value ? batchProjectKey.value.trim() : defaultEventProjectKey()
+  return defaultEventProjectKey()
 }
 
 function addBlankRow(plan: EventRemediationPlanType = 'short') {
@@ -265,7 +254,7 @@ function addBlankRow(plan: EventRemediationPlanType = 'short') {
     jira_category: isGateway.value ? batchCategory.value : '',
     jira_assignee: '',
     jira_estimate_hours: '',
-    user_edited_project_key: batchProjectKeyEdited.value,
+    user_edited_project_key: false,
     user_edited_category: false
   })
 }
@@ -275,44 +264,18 @@ function removeRow(key: number) {
   clearRowError(key)
 }
 
-async function loadGatewayOptions(opened = session) {
-  const isCurrent = () => opened === session
-  const [, optOk] = await jiraOpts.loadAll(isCurrent)
-  if (!isCurrent()) return
-  if (!jiraCreateAllowed.value) {
-    rows.value.forEach((r) => {
-      r.create_jira = false
-    })
-  }
-  if (optOk) {
-    if (batchCategory.value && !jiraOpts.categories.value.includes(batchCategory.value)) {
-      batchCategory.value = ''
-    }
-    if (!batchCategory.value && jiraOpts.categories.value.includes(EVENT_DEFAULT_CATEGORY)) {
-      batchCategory.value = EVENT_DEFAULT_CATEGORY
-    }
-  }
+async function loadGatewayOptions(opened = session, part: 'all' | 'options' | 'systems' = 'all') {
+  const current = () => opened === session
+  if (part === 'systems') await jiraOpts.loadSystems(current)
+  else if (part === 'options') await jiraOpts.loadOptions(current)
+  else await jiraOpts.loadAll(current)
+  if (!current()) return
+  if (!jiraCreateAllowed.value) rows.value.forEach((row) => { row.create_jira = false })
   applyMatchedEventSystemToRows()
 }
 
-async function retryLoadSystems() {
-  const opened = session
-  await jiraOpts.loadSystems(() => opened === session)
-  if (opened === session) {
-    applyMatchedEventSystemToRows()
-  }
-}
-
-async function retryLoadOptions() {
-  const opened = session
-  await jiraOpts.loadOptions(() => opened === session)
-  if (opened !== session) return
-  if (!jiraCreateAllowed.value) {
-    rows.value.forEach((r) => {
-      r.create_jira = false
-    })
-  }
-}
+const retryLoadSystems = () => loadGatewayOptions(session, 'systems')
+const retryLoadOptions = () => loadGatewayOptions(session, 'options')
 
 async function extractTasks(opened = session) {
   const currentExtract = ++extractSeq
@@ -346,7 +309,7 @@ async function extractTasks(opened = session) {
       jira_category: isGateway.value ? batchCategory.value : '',
       jira_assignee: '',
       jira_estimate_hours: '',
-      user_edited_project_key: batchProjectKeyEdited.value,
+      user_edited_project_key: false,
       user_edited_category: false
     }))
     modelLabel.value = res.model_label || ''
@@ -546,9 +509,10 @@ watch(
       rowErrors.value = {}
       errorMsg.value = ''
       noticeMsg.value = ''
-      batchProjectKey.value = isGateway.value ? EVENT_DEFAULT_PROJECT_KEY : ''
+      batchProjectKey.value = ''
+      appliedBatchProjectKey.value = ''
       batchProjectKeyEdited.value = false
-      batchCategory.value = isGateway.value ? EVENT_DEFAULT_CATEGORY : ''
+      batchCategory.value = ''
       if (isGateway.value) {
         jiraOpts.reset()
         void Promise.all([loadGatewayOptions(opened), extractTasks(opened)])
@@ -601,7 +565,7 @@ onBeforeUnmount(() => {
 
       <div v-if="isGateway && jiraCreateAllowed" class="ai-gw-batch-bar" role="region" aria-label="网关建单默认与批量设置">
         <div class="ai-gw-batch-meta t-xs t-2">
-          <span>默认系统：<b class="t-num t-1">{{ jiraOpts.defaultProjectKey.value || 'YWFW' }}</b> · 默认分类：<b class="t-1">脚本开发</b><template v-if="eventSystemText"> · 事件系统：<b class="t-1">{{ eventSystemText }}</b></template></span>
+          <span>事件系统 <b class="t-1">{{ eventSystemText || '未标明，请选择系统' }}</b></span>
           <span v-if="jiraOpts.loadingOptions.value" class="t-3">· 正在读取网关建单选项…</span>
           <span v-else-if="jiraOpts.optionsError.value" class="t-error">
             · {{ jiraOpts.optionsError.value }}
@@ -639,8 +603,9 @@ onBeforeUnmount(() => {
             :disabled="!canApplyBatchDefaults"
             @click="applyBatchDefaults"
           >
-            应用到未选行
+            批量应用
           </button>
+          <span class="t-xs t-3">保留逐行手选的系统和分类</span>
         </div>
         <div v-if="jiraOpts.catalogNoticeText.value" class="t-xs t-3">
           {{ jiraOpts.catalogNoticeText.value }}

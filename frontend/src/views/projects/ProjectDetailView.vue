@@ -3,7 +3,7 @@ import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import ConfirmedDateTime from '@/components/ConfirmedDateTime.vue'
 import { confirmLinkedCompletion } from '@/stores/jiraCompletion'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { RouterLink, useRoute, useRouter } from 'vue-router'
+import { RouterLink, onBeforeRouteLeave, onBeforeRouteUpdate, useRoute, useRouter } from 'vue-router'
 import AppModal from '@/components/AppModal.vue'
 import AiMark from '@/components/AiMark.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
@@ -146,6 +146,25 @@ const activeTabLabel = computed(() => {
 const selectedRemediationEventId = computed<number | null>(() =>
   parsePositiveIntQuery(route.query.event)
 )
+const eventPanel = ref<InstanceType<typeof ProjectEventRemediationPanel> | null>(null)
+function confirmLeaveEvent() {
+  return !eventPanel.value?.hasUnsavedDraft() ||
+    window.confirm('当前事件有未保存的报告、质检或评审修改，离开将丢失这些内容。确认继续？')
+}
+
+onBeforeRouteLeave(confirmLeaveEvent)
+onBeforeRouteUpdate((to, from) => {
+  const sameEvent = to.params.id === from.params.id &&
+    parsePositiveIntQuery(to.query.event) === selectedRemediationEventId.value &&
+    (!to.query.tab || to.query.tab === 'events') && !to.query.noteId && !to.query.todo_id
+  return sameEvent || confirmLeaveEvent()
+})
+
+function handleBeforeUnload(event: BeforeUnloadEvent) {
+  if (!eventPanel.value?.hasUnsavedDraft()) return
+  event.preventDefault()
+  event.returnValue = ''
+}
 const selectedNoteId = computed<number | null>(() =>
   parsePositiveIntQuery(route.query.noteId)
 )
@@ -186,11 +205,12 @@ function buildProjectTabQuery(tab: DetailTab, eventId: number | null = null): Re
 }
 
 function selectDetailTab(tab: DetailTab) {
-  activeTab.value = tab
-  headerExpanded.value = false
+  // Let the route watcher switch panels only after leave guards accept the change.
   void router.replace({
     path: `/projects/${projectId.value}`,
     query: buildProjectTabQuery(tab, null)
+  }).then((failure) => {
+    if (!failure) headerExpanded.value = false
   })
 }
 
@@ -1631,6 +1651,7 @@ watch(contextMeetingId, () => {
 let offSync: (() => void) | null = null
 
 onMounted(() => {
+  window.addEventListener('beforeunload', handleBeforeUnload)
   loadProject()
   loadContextMeeting()
   offSync = store.onLiveSync((ev) => {
@@ -1658,6 +1679,7 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', handleBeforeUnload)
   ;(store as unknown as { clearActiveEntityContext?: () => void }).clearActiveEntityContext?.()
   unmounted = true
   clearPendingTimers()
@@ -2037,6 +2059,7 @@ onBeforeUnmount(() => {
       <!-- ==================== 标签页 0：事件 ==================== -->
       <div v-if="activeTab === 'events' && isEventsProject && project">
         <ProjectEventRemediationPanel
+          ref="eventPanel"
           :project="project"
           :selected-event-id="selectedRemediationEventId"
           :live-meeting="liveHostMeeting"

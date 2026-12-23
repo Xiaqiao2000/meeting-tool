@@ -260,13 +260,17 @@ def agenda_locked_at(m):
     )
 
 
-def meeting_projects(m):
-    pinned = {row["project_id"]: row["minutes"] for row in m.agenda}
-    pinned_events = {
-        row["project_id"]: list(row["event_ids"])
+def agenda_event_ids(m):
+    return {
+        row["project_id"]: list(dict.fromkeys(row["event_ids"]))
         for row in m.agenda
         if isinstance(row.get("event_ids"), list) and row["event_ids"]
     }
+
+
+def meeting_projects(m):
+    pinned = {row["project_id"]: row["minutes"] for row in m.agenda}
+    pinned_events = agenda_event_ids(m)
     locked_at = agenda_locked_at(m)
     exclusions = set(m.excluded_ids)
     reports = {
@@ -300,7 +304,11 @@ def meeting_projects(m):
         row = project_detail(p, m, locked_at=locked_at)
         if row["group_kind"] == "events":
             row["meeting_events"] = incident_rows.get(p.pk, [])
-            row["selected_event_ids"] = pinned_events.get(p.pk, [])
+            live_ev_ids = {ev["id"] for ev in row["meeting_events"]}
+            row["selected_event_ids"] = [
+                eid for eid in pinned_events.get(p.pk, []) if eid in live_ev_ids
+            ]
+            row["event_selection_invalid"] = p.pk in pinned_events and not row["selected_event_ids"]
         report = reports.get(p.pk)
         has_report = report and (report.progress or report.risk or report.plans or report.submitted)
         if p.pk not in pinned and not (row["todos"] or row.get("meeting_events") or has_report or conclusions.get(p.pk)):

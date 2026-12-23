@@ -9,7 +9,7 @@ import { compileScript, parse } from 'vue/compiler-sfc'
 
 // 编译真实详情页和分页组件，接口、权限与跨页通知均在内存中模拟。
 const compiled = new Map()
-function load(path, modules = {}) {
+function load(path, modules = {}, window = { history: {} }) {
   if (!compiled.has(path)) {
     const source = readFileSync(new URL('../src/' + path, import.meta.url), 'utf8')
     const code = path.endsWith('.vue')
@@ -22,7 +22,7 @@ function load(path, modules = {}) {
   const exports = {}
   runInNewContext(compiled.get(path), {
     exports, require: id => modules[id] ?? { default: {} }, AbortController, URL, setTimeout, clearTimeout,
-    window: { history: {} }, document: { querySelector: () => null }
+    window, document: { querySelector: () => null }
   })
   return exports
 }
@@ -50,13 +50,17 @@ function todo(id, milestone_id, status = 'open', priority = 'medium') {
   }
 }
 
-async function mount(t, { query = {}, milestoneCount = 3, todos = [
+async function mount(t, { query = {}, groupKind = 'standard', milestoneCount = 3, todos = [
   todo(3, 1), todo(2, 1, 'done'), todo(4, 1, 'open', 'high'), todo(5, 2, 'done')
 ] } = {}) {
   const route = vue.reactive({ params: { id: '1' }, query })
-  const ui = { updates: [], route }
+  const ui = { updates: [], route, prompts: 0, allowDiscard: false }
+  const browser = Object.assign(new EventTarget(), {
+    history: {},
+    confirm() { ui.prompts++; return ui.allowDiscard }
+  })
   const project = {
-    id: 1, group_kind: 'standard', name: '模拟项目', status: 'active', followers: ['me'], todos,
+    id: 1, group_kind: groupKind, name: '模拟项目', status: 'active', followers: ['me'], todos,
     milestones: Array.from({ length: milestoneCount }, (_, i) => ({
       id: i + 1, title: '里程碑' + (i + 1), order: i + 1
     }))
@@ -90,14 +94,22 @@ async function mount(t, { query = {}, milestoneCount = 3, todos = [
   }
   const detail = load('views/projects/ProjectDetailView.vue', {
     ...helpers,
-    'vue-router': { RouterLink: {}, useRoute: () => route, useRouter: () => ({
-      replace: ({ query }) => { route.query = query }
-    }) },
+    'vue-router': {
+      RouterLink: {}, useRoute: () => route,
+      onBeforeRouteLeave(fn) { ui.leave = fn },
+      onBeforeRouteUpdate(fn) { ui.change = fn },
+      useRouter: () => ({
+        async replace({ query }) {
+          if (!ui.change({ params: route.params, query }, route)) return { type: 'cancelled' }
+          route.query = query
+        }
+      })
+    },
     '@/api/client': { api, ApiError: class extends Error {} },
     '@/stores/app': { useAppStore: () => store },
     '@/composables/useLiveMeetingRefresh': { useLiveMeetingRefresh() {} },
     '@/composables/useJiraStatusRefresh': { useJiraStatusRefresh(fn) { ui.visible = fn } }
-  }).default
+  }, browser).default
   const app = renderer.createApp({
     setup() {
       const render = detail.setup({})
@@ -144,6 +156,30 @@ async function filterBy(ui, status) {
   button.props.onClick()
   await vue.nextTick()
 }
+
+test('项目页有未提交的事件评审时，取消离开保留原事件并允许同事件筛选', async t => {
+  const ui = await mount(t, { groupKind: 'events', query: { tab: 'events', event: '28' }, todos: [] })
+  const panel = nodes(ui.tree).find(n => n.props?.['selected-event-id'] === 28)
+  assert.ok(panel)
+  panel.ref.r.value = { hasUnsavedDraft: () => true }
+  const change = (query) => ui.change({ params: ui.route.params, query }, ui.route)
+  assert.equal(change({ ...ui.route.query, rem_date_by: 'due' }), true)
+  assert.equal(ui.prompts, 0)
+  assert.equal(change({ tab: 'events', event: '29' }), false)
+  assert.equal(ui.leave(), false)
+  const analytics = action(ui.tree, '管理分析')
+  assert.ok(analytics)
+  analytics.props.onClick()
+  await setImmediate()
+  assert.equal(ui.prompts, 3)
+  assert.equal(ui.route.query.event, '28')
+  assert.ok(nodes(ui.tree).some(n => n.props?.['selected-event-id'] === 28))
+  ui.allowDiscard = true
+  analytics.props.onClick()
+  await setImmediate()
+  assert.equal(ui.route.query.tab, 'analytics')
+  assert.equal(nodes(ui.tree).some(n => n.props?.['selected-event-id'] === 28), false)
+})
 
 test('混合、全部已完成和空里程碑均默认展开，刷新后仍原位同表展示', async t => {
   const ui = await mount(t)

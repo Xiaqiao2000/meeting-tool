@@ -66,6 +66,7 @@ function buildStore(opts = {}) {
       people: peopleList,
       user: peopleList[0]
     },
+    isManager: vue.ref(opts.isManager ?? true),
     selectableActivePeople: vue.computed(() => peopleList.filter(p => p.active && p.role !== 'pending')),
     personOf: id => byId.get(id),
     personName: id => byId.get(id)?.name || id || '—',
@@ -321,7 +322,7 @@ function mountWorkspace(t, opts = {}) {
   app.mount({})
   t.after(() => app.unmount())
 
-  return { vm, props, calls, toasts, emitted }
+  return { vm, props, calls, toasts, emitted, store }
 }
 
 // ==================== 1. 纯函数测试 ====================
@@ -369,7 +370,7 @@ test('resolveEventJiraSystem：覆盖 ID / 名称 / 组合名 / 歧义 / 缺失 
   assert.equal(errChineseName.matchedId, '')
 })
 
-test('validateJiraGatewayRow：事件与普通待办均支持默认回落 defaultProjectKey（YWFW），同时支持显式覆盖', () => {
+test('validateJiraGatewayRow：事件必须指定系统，普通待办仍支持默认系统及显式覆盖', () => {
   const eventDefaultSys = actions.validateJiraGatewayRow({
     title: '事件整改任务',
     isEvent: true,
@@ -386,9 +387,9 @@ test('validateJiraGatewayRow：事件与普通待办均支持默认回落 defaul
     },
     includeDatesInOptions: true
   })
-  assert.equal(eventDefaultSys.ok, true)
-  assert.equal(eventDefaultSys.option?.project_key, 'YWFW')
-  assert.equal(eventDefaultSys.option?.category, '脚本开发')
+  assert.equal(eventDefaultSys.ok, false)
+  assert.equal(eventDefaultSys.errors.project_key, '请选择系统ID')
+  assert.equal(eventDefaultSys.option, undefined)
 
   const eventValid = actions.validateJiraGatewayRow({
     title: '事件整改任务',
@@ -437,7 +438,7 @@ test('validateJiraGatewayRow：事件与普通待办均支持默认回落 defaul
 
 // ==================== 2. IncidentAiTasksModal.vue 测试 ====================
 
-test('IncidentAiTasksModal：网关模式默认系统 YWFW 与脚本开发，携带顶层 version=0 与逐行 jira_options，支持显式修改', async t => {
+test('IncidentAiTasksModal：网关模式自动匹配事件系统，携带顶层 version=0 与逐行 jira_options，支持显式修改', async t => {
   const { vm, calls, toasts, open } = mountAiModal(t, {
     eventSystem: '支付核心系统',
     detailVersion: 0,
@@ -445,14 +446,13 @@ test('IncidentAiTasksModal：网关模式默认系统 YWFW 与脚本开发，携
   })
   await open()
 
-  // 行 1：默认系统 ID 为 YWFW；跟进人 u_pm 已在项目在用成员内，无需补选
+  // 行 1：按名称匹配系统 ID；跟进人 u_pm 已在项目在用成员内，无需补选
   const row1 = vm.rows.value[0]
   const row2 = vm.rows.value[1]
-  assert.equal(row1.jira_project_key, 'YWFW')
+  assert.equal(row1.jira_project_key, 'PAY_CORE')
   assert.equal(vm.rowNeedsJiraAssigneePicker(row1), false)
 
   // 可手动覆盖系统 ID 与分类
-  vm.onRowProjectKeyChange(row1, 'PAY_CORE')
   vm.batchCategory.value = '故障整改'
   vm.applyBatchDefaults()
   assert.equal(row1.jira_category, '故障整改')
@@ -486,8 +486,8 @@ test('IncidentAiTasksModal：网关模式默认系统 YWFW 与脚本开发，携
   assert.equal(toasts[0]?.type, 'success')
 })
 
-test('IncidentAiTasksModal：默认回填 YWFW 与脚本开发；缺 detailVersion 阻断网关建单；409 提示防重并触发 refresh', async t => {
-  // 1) 未匹配系统默认使用 YWFW 与脚本开发并可直接提交
+test('IncidentAiTasksModal：系统未匹配时不允许提交；缺 detailVersion 阻断网关建单；409 提示防重并触发 refresh', async t => {
+  // 1) 分类默认脚本开发，但未匹配系统需手选
   const m1 = mountAiModal(t, {
     eventSystem: '未知外部系统',
     detailVersion: 2,
@@ -495,11 +495,15 @@ test('IncidentAiTasksModal：默认回填 YWFW 与脚本开发；缺 detailVersi
     categories: ['脚本开发', '故障整改']
   })
   await m1.open()
-  assert.equal(m1.vm.rows.value[0].jira_project_key, 'YWFW')
+  assert.equal(m1.vm.rows.value[0].jira_project_key, '')
   assert.equal(m1.vm.rows.value[0].jira_category, '脚本开发')
   await m1.vm.submitBatch()
+  assert.equal(m1.calls.length, 0)
+  assert.equal(m1.vm.rowErrors.value[m1.vm.rows.value[0]._key]?.project_key, '请选择系统ID')
+  m1.vm.onRowProjectKeyChange(m1.vm.rows.value[0], 'SETTLE_V2')
+  await m1.vm.submitBatch()
   assert.equal(m1.calls.length, 1)
-  assert.equal(m1.calls[0].tasks[0].jira_options.project_key, 'YWFW')
+  assert.equal(m1.calls[0].tasks[0].jira_options.project_key, 'SETTLE_V2')
   assert.equal(m1.calls[0].tasks[0].jira_options.category, '脚本开发')
 
   // 2) 网关建单缺少有效 detailVersion 时阻断提交
@@ -633,14 +637,13 @@ test('IncidentReportWorkspace：网关模式单项建单顶层携带 jira_option
     }
   })
 
-  // 第一项：u_pm 在项目成员中，沿用无需补选；默认系统 YWFW，可手动改为 PAY_CORE
+  // 第一项：u_pm 在项目成员中，沿用无需补选；按名称匹配 PAY_CORE
   await vm.handleConfirmPlanItem('short', 0)
   await flush()
   assert.equal(vm.planJiraModal.open, true)
-  assert.equal(vm.planJiraModal.project_key, 'YWFW')
+  assert.equal(vm.planJiraModal.project_key, 'PAY_CORE')
   assert.equal(vm.planJiraNeedsAssigneePicker.value, false)
 
-  vm.onPlanJiraProjectKeyChange('PAY_CORE')
   vm.planJiraModal.category = '故障整改'
   vm.planJiraModal.estimate_hours = '2.5'
   await vm.confirmPlanJiraWithGateway()
@@ -730,7 +733,7 @@ test('IncidentReportWorkspace：已填 jira_key 直接绑定不传 jira_options�
   await w3.vm.handleConfirmPlanItem('short', 0)
   await flush()
   assert.equal(w3.vm.planJiraModal.open, true)
-  assert.equal(w3.vm.planJiraModal.project_key, 'YWFW')
+  assert.equal(w3.vm.planJiraModal.project_key, '')
   assert.equal(w3.vm.planJiraSubmitDisabled.value, true)
   await w3.vm.confirmPlanJiraWithGateway()
   assert.equal(w3.calls.length, 0)
@@ -893,27 +896,201 @@ test('报告只允许对没有本地未保存修改的当前质检通过版本�
   assert.deepEqual(decisions, ['approve'])
 })
 
-test('目录恢复后，批量和单项保持默认 YWFW 并保留人工选择', async t => {
+function reviewedDetail(version = 2) {
+  const d = makeDetail({ version })
+  d.can_group_review = true
+  d.report_stage = 'ai_checked'
+  d.report_data.sre_reviewed_at = '2026-12-23T01:00:00Z'
+  d.quality_review = {
+    status: 'passed',
+    passed: true,
+    items: ['scenario_clear', 'business_impact', 'steps_clear', 'one_click_recovery', 'service_capability']
+      .map((key, i) => ({ key, index: i + 1, label: key, answer: true, passed: true, reason: '', suggestion: '' }))
+  }
+  return d
+}
+
+test('负责人仍能编辑和质检，普通成员或缺少终审授权时不可通过或退回', async t => {
+  const decisions = []
+  const { vm, store, props } = mountWorkspace(t, {
+    isManager: false,
+    reportApi: { groupReviewIncidentReport: async (_, __, data) => { decisions.push(data.decision) } }
+  })
+  for (const [isManager, allowed] of [[false, false], [false, true], [true, undefined], [true, false]]) {
+    store.isManager.value = isManager
+    props.detail = { ...reviewedDetail(), can_group_review: allowed }
+    await flush()
+    assert.equal(vm.canEdit.value, true)
+    assert.equal(vm.canAdjustQuality.value, true)
+    assert.equal(vm.canGroupReview.value, false)
+    vm.reviewComment.value = '核对'
+    await vm.handleGroupReview('approve')
+    await vm.handleGroupReview('reject')
+  }
+  assert.deepEqual(decisions, [])
+})
+
+test('终审权限独立于编辑权限，角色撤销后旧页面不再提交评审', async t => {
+  const decisions = []
+  const { vm, props, store } = mountWorkspace(t, {
+    reportApi: { groupReviewIncidentReport: async (_, __, data) => { decisions.push(data.decision) } }
+  })
+  props.detail = { ...reviewedDetail(), can_manage: false }
+  await flush()
+  assert.equal(vm.canGroupReview.value, true)
+  assert.equal(vm.canEdit.value, false)
+  vm.reviewComment.value = '上次角色填写的意见'
+  assert.equal(vm.hasUnsavedDraft(), true)
+  store.isManager.value = false
+  await flush()
+  assert.equal(vm.canGroupReview.value, false)
+  assert.equal(vm.hasUnsavedDraft(), false)
+  await vm.handleGroupReview('approve')
+  assert.deepEqual(decisions, [])
+})
+
+test('终审期间收到权限变更会刷新详情，不重试发布', async t => {
+  const decisions = []
+  const { vm, props, emitted } = mountWorkspace(t, {
+    reportApi: { groupReviewIncidentReport: async (_, __, data) => {
+      decisions.push(data.decision)
+      throw new MockApiError('权限已经变更', 403)
+    } }
+  })
+  props.detail = reviewedDetail()
+  await flush()
+  await vm.handleGroupReview('approve')
+  assert.deepEqual(decisions, ['approve'])
+  assert.deepEqual(emitted.map(e => e.name), ['refresh'])
+})
+
+test('已质检但仍有章节提示时展示待核对，修改中的选项不沿用旧判断', async t => {
+  const { vm, props } = mountWorkspace(t)
+  const checked = reviewedDetail()
+  checked.quality_review = {
+    ...checked.quality_review, passed: false, status: 'failed', score: 5, extra_issues: ['时间线仍需核对']
+  }
+  props.detail = checked
+  await flush()
+  assert.doesNotMatch(vm.stageTag.value.label, /通过/)
+  assert.match(vm.stageTag.value.label, /待核对/)
+  assert.equal(vm.pipelineSteps.value[2].state, 'warn')
+  vm.setQualityAnswer('scenario_clear', false)
+  assert.match(vm.qualityTriggerMeta.value.badge, /未保存/)
+  assert.equal(vm.qualityRows.value[0].passed, null)
+  vm.discardQualityAdjustments()
+  assert.equal(vm.qualityRows.value[0].passed, true)
+})
+
+test('关闭未保存的质检表保留选项，不能按旧答案发布或重新质检，放弃后才能评审', async t => {
+  const writes = []
+  const { vm, props } = mountWorkspace(t, { reportApi: {
+    groupReviewIncidentReport: async (_, __, data) => {
+      writes.push(data.decision)
+      return { ...reviewedDetail(3), report_stage: 'published' }
+    },
+    aiReviewIncidentReport: async () => { writes.push('ai') },
+    saveIncidentReport: async () => { writes.push('save') }
+  } })
+  props.detail = reviewedDetail()
+  await flush()
+  vm.qualityModalOpen.value = true
+  vm.setQualityAnswer('scenario_clear', false)
+  vm.qualityModalOpen.value = false
+  await vm.handleGroupReview('approve')
+  await vm.handleAiQualityReview()
+  await vm.handleSaveReport()
+  assert.deepEqual(writes, [])
+  props.detail = reviewedDetail()
+  await flush()
+  assert.equal(vm.qualityAnswers.scenario_clear, false)
+  assert.equal(vm.hasUnsavedDraft(), true)
+  vm.setQualityAnswer('scenario_clear', true)
+  assert.equal(vm.hasUnsavedDraft(), false)
+  vm.setQualityAnswer('scenario_clear', 'na')
+  vm.discardQualityAdjustments()
+  assert.equal(vm.qualityAnswers.scenario_clear, true)
+  assert.equal(vm.hasUnsavedDraft(), false)
+  await vm.handleGroupReview('approve')
+  assert.deepEqual(writes, ['approve'])
+})
+
+test('评审意见和参与人均计入未保存状态，实时刷新不得覆盖或将意见直接发到新版本', async t => {
+  const decisions = []
+  const { vm, props } = mountWorkspace(t, { reportApi: {
+    groupReviewIncidentReport: async (_, __, data) => { decisions.push(data) }
+  } })
+  props.detail = reviewedDetail()
+  await flush()
+  const original = vm.reviewParticipantsText.value
+  assert.equal(vm.hasUnsavedDraft(), false)
+  vm.reviewParticipantsText.value = '评审员一、评审员二'
+  assert.equal(vm.hasUnsavedDraft(), true)
+  vm.reviewParticipantsText.value = original
+  assert.equal(vm.hasUnsavedDraft(), false)
+  vm.reviewComment.value = '尚需确认复盘范围'
+  assert.equal(vm.hasUnsavedDraft(), true)
+  props.detail = reviewedDetail(3)
+  await flush()
+  assert.equal(vm.reviewComment.value, '尚需确认复盘范围')
+  assert.equal(vm.formVersion.value, 2)
+  assert.equal(vm.staleForm.value, true)
+  await vm.handleGroupReview('reject')
+  assert.deepEqual(decisions, [])
+})
+
+test('人工质检成功保留未提交的评审意见，成功评审后退出无需重复确认', async t => {
+  const decisions = []
+  const { vm, props } = mountWorkspace(t, { reportApi: {
+    saveIncidentQualityReview: async (_, __, data) => {
+      const saved = reviewedDetail(data.version + 1)
+      saved.quality_review.items[0].answer = data.items[0].answer
+      props.detail = saved
+      return saved
+    },
+    groupReviewIncidentReport: async (_, __, data) => {
+      decisions.push(data)
+      return { ...reviewedDetail(data.version + 1), report_stage: 'published' }
+    }
+  } })
+  props.detail = reviewedDetail()
+  await flush()
+  vm.reviewComment.value = '已核对'
+  vm.reviewParticipantsText.value = '甲、乙'
+  vm.setQualityAnswer('scenario_clear', 'na')
+  await vm.handleSaveQualityAdjust()
+  await flush()
+  assert.equal(vm.qualityModalDirty.value, false)
+  assert.equal(vm.reviewComment.value, '已核对')
+  assert.equal(vm.hasUnsavedDraft(), true)
+  await vm.handleGroupReview('approve')
+  assert.equal(decisions[0].version, 3)
+  assert.equal(decisions[0].comment, '已核对')
+  assert.deepEqual([...decisions[0].participants], ['甲', '乙'])
+  assert.equal(vm.hasUnsavedDraft(), false)
+})
+
+test('目录恢复后，批量和单项需清除失效的系统预填并保留人工选择', async t => {
   const batch = mountAiModal(t, { detailVersion: 0, systems: [], eventSystem: 'UNKNOWN' })
   await batch.open()
   const [first, second] = batch.vm.rows.value
-  assert.equal(first.jira_project_key, 'YWFW')
+  assert.equal(first.jira_project_key, 'UNKNOWN')
   batch.vm.onRowProjectKeyChange(second, 'PAY_CORE')
   batch.vm.jiraOpts.systems.value = SYNTH_SYSTEMS
   batch.vm.jiraOpts.catalogState.value = 'ready'
   batch.vm.applyMatchedEventSystemToRows()
-  assert.equal(first.jira_project_key, 'YWFW')
+  assert.equal(first.jira_project_key, '')
   assert.equal(second.jira_project_key, 'PAY_CORE')
-  assert.equal(batch.vm.batchProjectKey.value, 'YWFW')
+  assert.equal(batch.vm.batchProjectKey.value, '')
 
   const single = mountWorkspace(t, { systems: [], detail: { event: { system: 'UNKNOWN' } } })
   await single.vm.handleConfirmPlanItem('short', 0)
   await flush()
-  assert.equal(single.vm.planJiraModal.project_key, 'YWFW')
+  assert.equal(single.vm.planJiraModal.project_key, 'UNKNOWN')
   single.vm.planJiraOpts.systems.value = SYNTH_SYSTEMS
   single.vm.planJiraOpts.catalogState.value = 'ready'
   single.vm.applyPlanJiraDefaultSystem()
-  assert.equal(single.vm.planJiraModal.project_key, 'YWFW')
+  assert.equal(single.vm.planJiraModal.project_key, '')
 })
 
 test('已发布报告只补排期时，打开或取消建单都不预先保存或撤销评审', async t => {
@@ -987,4 +1164,102 @@ test('更正已有工单号时先保存新号，再按最新版本绑定', async
   assert.equal(calls.length, 1)
   assert.equal(calls[0].payload.version, 4)
   assert.equal(calls[0].payload.item.jira_key, 'DEMO-13')
+})
+
+test('IncidentAiTasksModal：批量应用系统 ID 后仍支持再次批量覆盖，单行手工编辑不受覆盖', async t => {
+  const { vm, open } = mountAiModal(t, {
+    detailVersion: 0,
+    eventSystem: '清算中心',
+    categories: ['脚本开发', '故障整改']
+  })
+  await open()
+  vm.rows.value[1].create_jira = true
+  vm.onBatchProjectKeyChange('PAY_CORE')
+  assert.equal(vm.canApplyBatchDefaults.value, true)
+  vm.applyBatchDefaults()
+  assert.equal(vm.rows.value[0].jira_project_key, 'PAY_CORE')
+  assert.equal(vm.rows.value[1].jira_project_key, 'PAY_CORE')
+
+  // 手工修改第 2 行后，再次批量切换到 SETTLE_V2：第 1 行被二次覆盖，第 2 行保留手工值
+  vm.onRowProjectKeyChange(vm.rows.value[1], 'DUP_A')
+  vm.onBatchProjectKeyChange('SETTLE_V2')
+  assert.equal(vm.canApplyBatchDefaults.value, true)
+  vm.applyBatchDefaults()
+  assert.equal(vm.rows.value[0].jira_project_key, 'SETTLE_V2')
+  assert.equal(vm.rows.value[1].jira_project_key, 'DUP_A')
+
+  // 新增行继承当前批量系统且仍可响应后续批量覆盖
+  vm.addBlankRow('short')
+  const added = vm.rows.value.at(-1)
+  assert.equal(added.jira_project_key, 'SETTLE_V2')
+  vm.onBatchProjectKeyChange('PAY_CORE')
+  vm.applyBatchDefaults()
+  assert.equal(added.jira_project_key, 'PAY_CORE')
+})
+
+test('IncidentReportWorkspace：质检权限/阶段/未保存草稿门禁，且网关无脚本开发时清理单项非法默认分类', async t => {
+  const qualityCalls = []
+  const savedPayloads = []
+  const w = mountWorkspace(t, {
+    categories: ['故障整改', '容量优化'],
+    reportApi: {
+      saveIncidentQualityReview: async (pid, eid, payload) => {
+        qualityCalls.push(payload)
+        return makeDetail({ version: payload.version + 1 })
+      },
+      saveIncidentReport: async (pid, eid, payload) => {
+        savedPayloads.push(payload)
+        return makeDetail({ version: payload.version + 1 })
+      }
+    }
+  })
+
+  // draft 阶段不可调整质检
+  assert.equal(w.vm.canAdjustQuality.value, false)
+  // 单项建单弹窗：网关无「脚本开发」时加载后清空非法默认值
+  await w.vm.handleConfirmPlanItem('short', 0)
+  await flush()
+  assert.equal(w.vm.planJiraModal.open, true)
+  assert.equal(w.vm.planJiraModal.category, '')
+  w.vm.closePlanJiraModal()
+
+  // ai_checked 阶段：存在未保存报告修改时禁止保存质检调整，且 buildSavePayload 不回传旧 quality_items
+  w.props.detail = reviewedDetail()
+  await flush()
+  assert.equal(w.vm.canAdjustQuality.value, true)
+  w.vm.form.scenario = '修改正文'
+  w.vm.markDirty()
+  await w.vm.handleSaveQualityAdjust()
+  assert.equal(qualityCalls.length, 0)
+  await w.vm.handleSaveReport(true)
+  assert.equal(savedPayloads.length, 1)
+  assert.equal('quality_items' in savedPayloads[0], false)
+
+  // sre_approved 阶段仅 can_manage 可调质检（非负责人同行 SRE 不可），且缺项时拒绝保存
+  const sreApprovedPeer = makeDetail({ version: 4 })
+  sreApprovedPeer.can_manage = false
+  sreApprovedPeer.can_group_review = true
+  sreApprovedPeer.report_stage = 'sre_approved'
+  sreApprovedPeer.report_data.sre_reviewed_at = '2026-12-23T01:00:00Z'
+  w.props.detail = sreApprovedPeer
+  await flush()
+  assert.equal(w.vm.canAdjustQuality.value, false)
+})
+
+test('AI 批量选择在重新拆解和目录重试后仍可改，逐行手选保留', async t => {
+  const { vm, open } = mountAiModal(t, { detailVersion: 0, eventSystem: '支付核心系统' })
+  await open()
+  vm.onBatchProjectKeyChange('SETTLE_V2')
+  vm.applyBatchDefaults()
+  await vm.retryLoadSystems()
+  assert.equal(vm.rows.value[0].jira_project_key, 'SETTLE_V2')
+  await vm.extractTasks()
+  assert.equal(vm.rows.value[0].jira_project_key, 'SETTLE_V2')
+  vm.onRowProjectKeyChange(vm.rows.value[1], 'DUP_A')
+  vm.onBatchProjectKeyChange('PAY_CORE')
+  assert.equal(vm.canApplyBatchDefaults.value, true)
+  vm.applyBatchDefaults()
+  await vm.retryLoadOptions()
+  assert.equal(vm.rows.value[0].jira_project_key, 'PAY_CORE')
+  assert.equal(vm.rows.value[1].jira_project_key, 'DUP_A')
 })

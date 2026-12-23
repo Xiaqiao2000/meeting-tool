@@ -15,7 +15,7 @@ from django.utils.http import content_disposition_header
 
 from . import model_selection, model_transport
 from .assistant_failures import GatewayFailure
-from .http import Problem, audit, boolean, choice, date_field, endpoint, permit, require, stamp, text_field
+from .http import Problem, audit, boolean, choice, date_field, endpoint, manager, permit, require, stamp, text_field
 from .jira_create_api import create_url_configured, direct_configured, gateway_enabled
 from .models import EventRemediation, Incident, Person, Project, ProjectEvent, RemediationJira, RemediationTask
 from .remediation import assignee, can_manage, changed, detail_json, new_case, owner_of, source_and_case, task_json
@@ -755,6 +755,31 @@ def generate_report_draft(user, event, case, *, model_id=""):
         return base
 
 
+def _quality_result(items, extra_issues):
+    """Aggregate the same five decisions and outstanding sections for every reviewer."""
+    score = sum(row.get("passed") is True for row in items)
+    max_score = len(QUALITY_CRITERIA)
+    passed = score == max_score and not extra_issues
+    return {
+        "status": "passed" if passed else "failed",
+        "passed": passed,
+        "score": score,
+        "max_score": max_score,
+        "na_count": sum(row.get("answer") == "na" for row in items),
+        "items": items,
+        "extra_issues": extra_issues,
+    }
+
+
+def _quality_summary(result):
+    if result["passed"]:
+        return "对照 5 项质量测评表及 7 步报告结构复核通过，内容完整清晰，可提交 SRE 群体评审。"
+    failed = [f"{it['index']}.{it['label']}" for it in result["items"] if not it["passed"]]
+    parts = ["质检未达标项为" + "、".join(failed)] if failed else []
+    parts.extend(result["extra_issues"])
+    return "。".join(parts) + "。请修改完善后重新复核。"
+
+
 def _rule_quality_review(report):
     """Deterministic 5-point quality check matching the Confluence 质量测评表单."""
     scenario = report.get("scenario", "")
@@ -853,30 +878,13 @@ def _rule_quality_review(report):
         {"key": "one_click_recovery", "index": 4, "label": QUALITY_CRITERIA[3][2], "answer": c4_answer, "passed": c4_passed, "reason": c4_reason, "suggestion": c4_sug},
         {"key": "service_capability", "index": 5, "label": QUALITY_CRITERIA[4][2], "answer": c5_answer, "passed": c5_passed, "reason": c5_reason, "suggestion": c5_sug},
     ]
-    passed_count = sum(1 for it in items if it["passed"])
-    overall_passed = passed_count == 5 and not extra_issues
-    if overall_passed:
-        summary = "对照 5 项质量测评表及 7 步报告结构复核通过，内容完整清晰，可提交 SRE 群体评审。"
-    else:
-        failed_labels = [f"{it['index']}.{it['label']}" for it in items if not it["passed"]]
-        parts = []
-        if failed_labels:
-            parts.append(f"质检未达标项：{'、'.join(failed_labels)}")
-        if extra_issues:
-            parts.append("；".join(extra_issues))
-        summary = "；".join(parts) + "。请修改完善后重新复核。"
-
+    result = _quality_result(items, extra_issues)
     return {
-        "status": "passed" if overall_passed else "failed",
-        "passed": overall_passed,
-        "score": passed_count,
-        "max_score": 5,
+        **result,
         "checked_at": stamp(timezone.now()),
         "checked_by": "rule_engine",
         "model_label": "站内质量规则引擎",
-        "summary": summary,
-        "extra_issues": extra_issues,
-        "items": items,
+        "summary": _quality_summary(result),
     }
 
 
@@ -911,30 +919,31 @@ def evaluate_report_quality(user, event, report, *, model_id=""):
         fb_by_key = {row["key"]: row for row in fallback["items"]}
         for key, idx, label in QUALITY_CRITERIA:
             src = raw_items.get(key) or fb_by_key[key]
+            if not isinstance(src.get("answer"), bool) or not isinstance(src.get("passed"), bool):
+                src = fb_by_key[key]
             items.append({
                 "key": key,
                 "index": idx,
                 "label": label,
-                "answer": bool(src.get("answer", fb_by_key[key]["answer"])),
-                "passed": bool(src.get("passed", fb_by_key[key]["passed"])),
+                "answer": src["answer"],
+                "passed": src["passed"],
                 "reason": _clean_str(src.get("reason"), 400) or fb_by_key[key]["reason"],
                 "suggestion": _clean_str(src.get("suggestion"), 400),
             })
-        extra = [_clean_str(x, 300) for x in (parsed.get("extra_issues") or []) if _clean_str(x, 300)][:6]
-        score = sum(1 for it in items if it["passed"])
-        passed = bool(parsed.get("passed", score == 5 and not extra)) and score == 5
-        label = model_selection.identity(cfg).get("model_label") or "AI 大模型"
+        issues = parsed.get("extra_issues") or []
+        if not isinstance(issues, list):
+            raise ValueError("无效的质检补充项")
+        extra = [message for x in issues if (message := _clean_str(x, 300))][:6]
+        model_summary = _clean_str(parsed.get("summary"), 600)
+        if parsed.get("passed") is False and not extra and all(it["passed"] for it in items):
+            extra.append(model_summary or "模型提示报告仍有待核对内容")
+        result = _quality_result(items, extra)
         return {
-            "status": "passed" if passed else "failed",
-            "passed": passed,
-            "score": score,
-            "max_score": 5,
+            **result,
             "checked_at": stamp(timezone.now()),
             "checked_by": "ai",
-            "model_label": label,
-            "summary": _clean_str(parsed.get("summary"), 600) or fallback["summary"],
-            "extra_issues": extra,
-            "items": items,
+            "model_label": model_selection.identity(cfg).get("model_label") or "AI 大模型",
+            "summary": (model_summary if parsed.get("passed") is result["passed"] else "") or _quality_summary(result),
         }
     except (HTTPException, OSError, ValueError, TypeError, KeyError, Problem, GatewayFailure) as exc:
         log_event("web", "incident_report.ai_review_fallback", "WARNING", error_type=type(exc).__name__)
@@ -1157,6 +1166,19 @@ def _parse_quality_answer(value):
     if value == "na":
         return "na"
     raise Problem("质量测评选项仅支持 是、否 或 不涉及")
+
+
+def _quality_updates(rows):
+    require(isinstance(rows, list), "质量测评格式无效")
+    updates = {}
+    keys = {key for key, _, _ in QUALITY_CRITERIA}
+    for row in rows:
+        require(isinstance(row, dict) and isinstance(row.get("key"), str), "质量测评项格式无效")
+        key = row["key"]
+        require(key in keys and key not in updates and "answer" in row, "质量测评项缺失、重复或无效")
+        reason = _clean_str(row.get("reason"), 400) if "reason" in row else None
+        updates[key] = (_parse_quality_answer(row["answer"]), reason)
+    return updates
 
 
 def _quality_item_passed(key, answer):
@@ -1382,10 +1404,6 @@ def auto_draft_new_incidents(incident_ids, user=None):
             log_event("worker", "incident_report.auto_draft_error", "WARNING", error_type=type(exc).__name__)
 
 
-def can_group_review_user(user, event, case):
-    return can_manage(user, event, case) or user.effective_role in ("sre", "admin")
-
-
 def invalidate_review(case):
     """A revised report needs fresh approvals. Retain the reviewers' decision history."""
     case.report_stage = "draft"
@@ -1415,7 +1433,7 @@ def _reviewed_content(report):
 @endpoint("PATCH")
 @transaction.atomic
 def save_report(request, data, project_id, pk):
-    """Save SRE edits to the 7-section incident report (syncs structured short/long plan items & text)."""
+    """Save edits by the event owner or a project manager, including structured plans."""
     event, case = source_and_case(project_id, pk, write=True)
     permit(can_manage(request.user, event, case))
     allowed = {
@@ -1491,45 +1509,15 @@ def save_report(request, data, project_id, pk):
     case.short_plan = report["short_plan"]
     case.long_plan = report["long_plan"]
     case.report_data = report
-    answers = {}
-    if "quality_items" in data:
-        require(isinstance(data["quality_items"], list), "质量测评格式无效")
-        criteria = {key for key, _, _ in QUALITY_CRITERIA}
-        for item in data["quality_items"]:
-            require(isinstance(item, dict) and isinstance(item.get("key"), str), "质量测评项格式无效")
-            key = item["key"]
-            if key in criteria and "answer" in item:
-                answers[key] = _parse_quality_answer(item["answer"])
-    existing = {row["key"]: dict(row) for row in ((case.quality_review or {}).get("items") or [])
-                if isinstance(row, dict) and isinstance(row.get("key"), str)}
+    # Older clients echo the form with every PATCH. Only the dedicated
+    # quality endpoint may change a judgement, never a draft or schedule save.
+    echoed = _quality_updates(data["quality_items"]) if "quality_items" in data else {}
     if original_content != _reviewed_content(report):
         invalidate_review(case)
-        existing = {}
-
-    if answers:
-        qr = dict(case.quality_review or {})
-        for key, answer in answers.items():
-            entry = existing.setdefault(key, {"reason": "", "suggestion": ""})
-            if entry.get("answer") != answer:
-                entry["answer"] = answer
-                entry["passed"] = _quality_item_passed(key, answer)
-                if answer == "na" and "不涉及" not in (entry.get("reason") or ""):
-                    entry["reason"] = (entry.get("reason") + "（人工改为不涉及）").strip("（）") if entry.get("reason") else "人工确认：不涉及"
-                    entry["suggestion"] = ""
-        qr["items"] = [{**existing[k], "key": k, "index": idx, "label": label}
-                       for k, idx, label in QUALITY_CRITERIA if k in existing]
-        if qr.get("checked_at") and len(qr["items"]) == len(QUALITY_CRITERIA):
-            score = sum(1 for it in qr["items"] if it.get("passed"))
-            na_count = sum(1 for it in qr["items"] if it.get("answer") == "na")
-            qr["score"] = score
-            qr["na_count"] = na_count
-            qr["passed"] = score == len(QUALITY_CRITERIA)
-            qr["status"] = "passed" if qr["passed"] else "failed"
-            qr["manually_adjusted"] = True
-            qr["adjusted_by"] = request.user.username
-            qr["adjusted_by_name"] = request.user.first_name or request.user.username
-            qr["adjusted_at"] = stamp(timezone.now())
-        case.quality_review = qr
+    elif echoed:
+        previous = {row["key"]: row.get("answer") for row in (case.quality_review or {}).get("items", [])}
+        require(all(previous.get(key) == answer for key, (answer, _) in echoed.items()),
+                "保存报告不能修改质检结果，请通过质量测评表单单独保存")
 
     case.version = cur_version + 1
     case.save()
@@ -1582,7 +1570,7 @@ def ai_draft(request, data, project_id, pk):
 
 @endpoint("POST")
 def sre_approve(request, data, project_id, pk):
-    """System SRE confirms manual review passed -> transitions to sre_approved (optionally auto-runs AI quality audit)."""
+    """Record the editor's initial review before quality checks. This does not publish the report."""
     require(data.keys() <= {"version", "note", "auto_ai_review", "model_id"}, "存在不支持的参数")
     note = text_field(data, "note", limit=500)
     auto_ai = boolean(data.get("auto_ai_review", True), "auto_ai_review")
@@ -1672,43 +1660,42 @@ def ai_review(request, data, project_id, pk):
 @endpoint("POST")
 @transaction.atomic
 def save_quality_review(request, data, project_id, pk):
-    """Allow SRE to manually adjust the 5-item 质量测评表单 (是 / 否 / 不涉及) without blocking progress."""
+    """Editors can complete the initial quality check. Final reviewers can adjust it afterwards."""
     event, case = source_and_case(project_id, pk, write=True)
-    permit(can_manage(request.user, event, case) or can_group_review_user(request.user, event, case))
+    manage = can_manage(request.user, event, case)
+    permit(manage or manager(request.user))
     require(data.keys() <= {"version", "items", "summary"}, "存在不支持的质检调整参数")
     cur_version = case.version if case else 0
-    if data.get("version") is not None:
-        require(type(data["version"]) is int and data["version"] == cur_version,
-                "事件报告版本已更新，请刷新后再调整质检表", 409)
-    raw_items = data.get("items")
-    require(isinstance(raw_items, list) and len(raw_items) > 0, "请提交质量测评项")
-
-    case = case or new_case(event)
+    require(type(data.get("version")) is int and data["version"] == cur_version,
+            "事件报告版本已更新，请刷新后再调整质检表", 409)
+    require(case is not None and case.report_stage != "published", "正式报告已发布，不可直接调整质检表")
     report = normalized_report(event, case)
+    require(case.report_stage in ("sre_approved", "ai_checked") and bool(report.get("sre_reviewed_at")),
+            "请先完成人工复核，再保存质量测评调整")
+    if case.report_stage == "sre_approved":
+        permit(manage)
+    updates = _quality_updates(data.get("items"))
+    require(updates, "请提交质量测评项")
     qr = dict(case.quality_review or {})
-    existing = {row["key"]: dict(row) for row in (qr.get("items") or []) if isinstance(row, dict) and row.get("key")}
-    updates = {}
-    criteria_keys = {k for k, _, _ in QUALITY_CRITERIA}
-    for row in raw_items:
-        require(isinstance(row, dict) and isinstance(row.get("key"), str), "质量测评项格式无效")
-        key = row["key"]
-        if key not in criteria_keys or "answer" not in row:
-            continue
-        ans = _parse_quality_answer(row["answer"])
-        reason = _clean_str(row.get("reason"), 400) if "reason" in row else None
-        updates[key] = (ans, reason)
-    require(bool(updates), "未找到有效的质量测评调整项")
+    existing = {row["key"]: row for row in qr.get("items", []) if isinstance(row, dict) and row.get("key")}
+    require(all(key in updates or existing.get(key, {}).get("answer") in (True, False, "na")
+                for key, _, _ in QUALITY_CRITERIA), "请先完成全部 5 项质量测评后再保存人工调整")
 
     now_iso = stamp(timezone.now())
     actor_name = request.user.first_name or request.user.username
     merged_items = []
     for key, idx, label in QUALITY_CRITERIA:
-        base_item = dict(existing.get(key) or {"key": key, "index": idx, "label": label, "answer": True, "passed": True, "reason": "", "suggestion": ""})
+        base_item = dict(existing[key]) if key in existing else {
+            "key": key, "index": idx, "label": label, "answer": None, "passed": False, "reason": "", "suggestion": "",
+        }
         if key in updates:
             ans, custom_reason = updates[key]
             changed_ans = base_item.get("answer") != ans
             base_item["answer"] = ans
-            base_item["passed"] = _quality_item_passed(key, ans)
+            # A negative answer may still pass when a concrete plan exists.
+            # Never regrade an untouched AI/rule decision in a full-form submission.
+            if changed_ans or not isinstance(base_item.get("passed"), bool):
+                base_item["passed"] = _quality_item_passed(key, ans)
             if custom_reason is not None:
                 base_item["reason"] = custom_reason
             elif ans == "na":
@@ -1724,24 +1711,17 @@ def save_quality_review(request, data, project_id, pk):
         base_item["label"] = label
         merged_items.append(base_item)
 
-    score = sum(1 for it in merged_items if it.get("passed"))
-    na_count = sum(1 for it in merged_items if it.get("answer") == "na")
-    all_ok = score == len(QUALITY_CRITERIA)
-    custom_summary = _clean_str(data.get("summary"), 600) if "summary" in data else ""
-    if custom_summary:
-        summary = custom_summary
-    elif all_ok:
-        na_tip = f"（含不涉及 {na_count} 项）" if na_count else ""
-        summary = f"经 {actor_name} 人工复核确认，质量测评表已达标（{score}/5{na_tip}），可进入 SRE 群体评审。"
-    else:
-        summary = f"经 {actor_name} 人工调整（当前达标 {score}/5，含不涉及 {na_count} 项）；质检不做强制阻断，可直接进入 SRE 群体评审。"
-
+    extra = qr.get("extra_issues") or []
+    if not qr.get("checked_at"):
+        extra = _rule_quality_review(report)["extra_issues"]
+    result = _quality_result(merged_items, extra)
+    score, na_count, all_ok = result["score"], result["na_count"], result["passed"]
+    summary = f"经 {actor_name} 人工复核，测评项达标 {score}/{result['max_score']}，含不涉及 {na_count} 项。"
+    if extra:
+        summary += f"其他章节仍有 {len(extra)} 项待核对。"
+    summary += _clean_str(data.get("summary"), 600) if "summary" in data else "可进入 SRE 群体评审。"
     qr.update({
-        "status": "passed" if all_ok else "failed",
-        "passed": all_ok,
-        "score": score,
-        "max_score": len(QUALITY_CRITERIA),
-        "na_count": na_count,
+        **result,
         "checked_at": qr.get("checked_at") or now_iso,
         "checked_by": qr.get("checked_by") or "manual",
         "model_label": qr.get("model_label") or "人工质检确认",
@@ -1750,17 +1730,9 @@ def save_quality_review(request, data, project_id, pk):
         "adjusted_by_name": actor_name,
         "adjusted_at": now_iso,
         "summary": summary,
-        "extra_issues": [] if all_ok else (qr.get("extra_issues") or []),
-        "items": merged_items,
     })
     case.quality_review = qr
-    if case.report_stage != "published":
-        if not report.get("sre_reviewed_at"):
-            report["sre_reviewed_by"] = request.user.username
-            report["sre_reviewed_by_name"] = actor_name
-            report["sre_reviewed_at"] = now_iso
-            case.report_data = report
-        case.report_stage = "ai_checked"
+    case.report_stage = "ai_checked"
     case.version = cur_version + 1
     case.save()
     changed(case)
@@ -1773,9 +1745,12 @@ def save_quality_review(request, data, project_id, pk):
 @endpoint("POST")
 @transaction.atomic
 def group_review(request, data, project_id, pk):
-    """SRE group review: approve -> publish formal Incident Report, or reject -> return to draft."""
+    """Only a system SRE or the dedicated administrator may publish or return a report."""
+    permit(manager(request.user))
     event, case = source_and_case(project_id, pk, write=True)
-    permit(can_group_review_user(request.user, event, case))
+    # The reviewer may have been demoted or disabled while waiting for the report lock.
+    reviewer = Person.objects.select_for_update().filter(pk=request.user.pk, is_active=True).first()
+    permit(reviewer and manager(reviewer))
     require(data.keys() <= {"version", "decision", "comment", "participants"}, "存在不支持的评审参数")
     cur_version = case.version if case else 0
     require(type(data.get("version")) is int and data["version"] == cur_version,
@@ -1791,11 +1766,11 @@ def group_review(request, data, project_id, pk):
     if decision != "approve":
         require(bool(comment.strip()), "退回修改时请填写评审修改意见")
 
-    reviewer_name = request.user.first_name or request.user.username
+    reviewer_name = reviewer.first_name or reviewer.username
     now = timezone.now()
     entry = {
         "decision": decision,
-        "reviewer": request.user.username,
+        "reviewer": reviewer.username,
         "reviewer_name": reviewer_name,
         "reviewed_at": stamp(now),
         "participants": participants or [reviewer_name],
@@ -1818,10 +1793,10 @@ def group_review(request, data, project_id, pk):
     case.version = cur_version + 1
     case.save()
     changed(case)
-    audit(request.user, "report_group_review", case, after={
+    audit(reviewer, "report_group_review", case, after={
         "project_id": project_id, "decision": decision, "stage": case.report_stage
     })
-    return detail_json(request.user, event, case)
+    return detail_json(reviewer, event, case)
 
 
 @endpoint("POST")

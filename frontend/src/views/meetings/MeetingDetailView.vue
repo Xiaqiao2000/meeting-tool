@@ -12,7 +12,7 @@ import DeleteMeetingModal from './DeleteMeetingModal.vue'
 import AppModal from '@/components/AppModal.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import { api, ApiError } from '@/api/client'
-import type { Meeting, MeetingKind, MeetingViewMode, Project } from '@/api/types'
+import type { Meeting, MeetingAgenda, MeetingKind, MeetingViewMode, Project } from '@/api/types'
 import { useClientPagination } from '@/composables/useClientPagination'
 import { useLiveMeetingRefresh } from '@/composables/useLiveMeetingRefresh'
 import { normalizeMeetingView, parsePositiveIntQuery } from '@/router/navigation'
@@ -277,7 +277,7 @@ async function promptVoidMeeting() {
   if (!meeting.value || lifecycleBusy.value) return
   if (hasActiveUnsavedDraft()) {
     const ok = await confirmDiscardDraft(
-      '当前有未保存的汇报或结论草稿，作废会议将放弃未保存修改并返回会议中心，确认继续？'
+      '当前有未保存的汇报、事件评审或结论修改，作废会议将放弃未保存修改并返回会议中心，确认继续？'
     )
     if (!ok) return
   }
@@ -473,7 +473,7 @@ async function loadAllProjects(refresh = false) {
 
 async function switchView(nextView: MeetingViewMode) {
   if (nextView === activeView.value) return
-  const ok = await confirmDiscardDraft('当前有未保存的汇报或结论草稿，切换视角将丢失修改，确认切换？')
+  const ok = await confirmDiscardDraft('当前有未保存的汇报、事件评审或结论修改，切换视角将丢失修改，确认切换？')
   if (!ok) return
   activeView.value = nextView
   currentPage.value = 1
@@ -494,7 +494,7 @@ async function handleSelectProject(projectId: number, targetView?: 'reporter') {
   const switchingFromOverview = activeView.value === 'overview' && targetView === 'reporter'
   if (switchingProjectInReporter || switchingFromOverview) {
     const ok = await confirmDiscardDraft(
-      '当前有未保存的汇报或结论草稿，切换项目将丢失修改，确认切换？'
+      '当前有未保存的汇报、事件评审或结论修改，切换项目将丢失修改，确认切换？'
     )
     if (!ok) return
   }
@@ -538,10 +538,7 @@ function onMeetingUpdated(updated: Meeting) {
 }
 
 // Agenda update in Preview tab
-async function handleUpdateAgenda(payload: {
-  items: Array<{ project_id: number; minutes: number; event_ids?: number[] }>
-  excluded_ids: number[]
-}) {
+async function handleUpdateAgenda(payload: MeetingAgenda) {
   const m = meeting.value
   if (!m || savingAgenda.value) return
   savingAgenda.value = true
@@ -611,7 +608,7 @@ async function promptEndMeeting() {
   if (!meeting.value || lifecycleBusy.value) return
   if (hasActiveUnsavedDraft()) {
     const ok = await confirmDiscardDraft(
-      '当前有未保存的汇报或结论草稿，结束会议将冻结已保存数据并放弃未保存修改，确认继续？'
+      '当前有未保存的汇报、事件评审或结论修改，结束会议将冻结已保存数据并放弃未保存修改，确认继续？'
     )
     if (!ok) return
   }
@@ -657,7 +654,7 @@ onBeforeRouteLeave(async () => {
     return true
   }
   if (!hasActiveUnsavedDraft()) return true
-  return confirmDiscardDraft('当前有未保存的汇报或结论草稿，离开会议页面将丢失未保存修改，确认离开？')
+  return confirmDiscardDraft('当前有未保存的汇报、事件评审或结论修改，离开会议页面将丢失未保存修改，确认离开？')
 })
 
 onBeforeRouteUpdate(async (to, from) => {
@@ -669,7 +666,7 @@ onBeforeRouteUpdate(async (to, from) => {
   const projectChangedInReporter =
     activeView.value === 'reporter' && nextPid !== null && nextPid !== currentProjectId.value
   if (!idChanged && !viewChanged && !projectChangedInReporter) return true
-  return confirmDiscardDraft('当前有未保存的汇报或结论草稿，继续跳转将丢失未保存修改，确认继续？')
+  return confirmDiscardDraft('当前有未保存的汇报、事件评审或结论修改，继续跳转将丢失未保存修改，确认继续？')
 })
 
 watch(

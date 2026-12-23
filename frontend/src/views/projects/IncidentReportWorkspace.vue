@@ -19,8 +19,6 @@ import { useJiraGatewayOptions } from '@/composables/useJiraGatewayOptions'
 import { useAppStore } from '@/stores/app'
 import { formatDateTime, priorityLabel } from '@/utils/format'
 import {
-  EVENT_DEFAULT_CATEGORY,
-  EVENT_DEFAULT_PROJECT_KEY,
   normalizeEventSystemText,
   validateJiraGatewayRow,
   type JiraGatewayField,
@@ -55,7 +53,10 @@ const stage = computed<IncidentReportStage>(() => props.detail.report_stage || '
 const qualityReview = computed(() => props.detail.quality_review || {})
 const groupReview = computed(() => props.detail.sre_group_review || {})
 const canEdit = computed(() => Boolean(props.detail.can_manage))
-const canGroupReview = computed(() => Boolean(props.detail.can_group_review ?? props.detail.can_manage))
+const reviewDenied = ref(false)
+const canGroupReview = computed(() =>
+  store.isManager.value && props.detail.can_group_review === true && !reviewDenied.value
+)
 
 const viewMode = ref<'edit' | 'preview'>('edit')
 const aiTasksOpen = ref(false)
@@ -72,7 +73,6 @@ const dirty = ref(false)
 const conflictMsg = ref('')
 const formVersion = ref(props.detail.version)
 let syncedForm: ReturnType<typeof buildSavePayload> | null = null
-const staleForm = computed(() => dirty.value && formVersion.value !== props.detail.version)
 const writing = computed(() => Boolean(busyAction.value || busyPlanItemKey.value))
 
 // Single plan-item gateway Jira confirmation modal state (reuses shared composable)
@@ -140,17 +140,16 @@ function onPlanJiraProjectKeyChange(val: string) {
 
 function applyPlanJiraDefaultSystem() {
   if (!planJiraModal.open || planJiraModal.userEditedProjectKey) return
-  const defKey = (planJiraOpts.defaultProjectKey.value || EVENT_DEFAULT_PROJECT_KEY).trim().toUpperCase()
-  planJiraModal.project_key = defKey
-  if (defKey) clearPlanJiraError('project_key')
+  const resolution = planJiraSystemResolution.value
+  if (resolution.status === 'loading') return
+  planJiraModal.project_key = resolution.matchedId
+  if (resolution.matchedId) clearPlanJiraError('project_key')
 }
 
 function applyPlanJiraDefaultCategory() {
-  if (!planJiraModal.open || planJiraModal.category) return
-  if (planJiraOpts.categories.value.includes(EVENT_DEFAULT_CATEGORY)) {
-    planJiraModal.category = EVENT_DEFAULT_CATEGORY
-    clearPlanJiraError('category')
-  }
+  if (!planJiraModal.open) return
+  planJiraModal.category = planJiraOpts.eventCategory(planJiraModal.category)
+  if (planJiraModal.category) clearPlanJiraError('category')
 }
 
 watch(planJiraEventSystem, applyPlanJiraDefaultSystem)
@@ -185,8 +184,8 @@ function openPlanJiraModal(kind: 'short' | 'long', idx: number) {
   const opened = planJiraSession
   planJiraModal.kind = kind
   planJiraModal.index = idx
-  planJiraModal.project_key = EVENT_DEFAULT_PROJECT_KEY
-  planJiraModal.category = EVENT_DEFAULT_CATEGORY
+  planJiraModal.project_key = ''
+  planJiraModal.category = ''
   planJiraModal.assignee = ''
   planJiraModal.estimate_hours = ''
   planJiraModal.userEditedProjectKey = false
@@ -379,7 +378,7 @@ async function submitPlanItemTask(
   idx: number,
   opts: { createJira: boolean; jiraOptions?: JiraCreateOptions; unconfiguredHint?: boolean }
 ): Promise<boolean> {
-  if (!canEdit.value || writing.value || staleForm.value) return false
+  if (!canEdit.value || reportWriteBlocked.value) return false
   const list = kind === 'short' ? form.short_plan_items : form.long_plan_items
   const item = list[idx]
   if (!item || item.task_id) return false
@@ -450,7 +449,7 @@ async function submitPlanItemTask(
 }
 
 async function handleConfirmPlanItem(kind: 'short' | 'long', idx: number) {
-  if (!canEdit.value || writing.value || staleForm.value) return
+  if (!canEdit.value || reportWriteBlocked.value) return
   const list = kind === 'short' ? form.short_plan_items : form.long_plan_items
   const item = list[idx]
   if (!item || item.task_id) return
@@ -564,16 +563,58 @@ const qualityAnswers = reactive<Record<string, boolean | 'na' | null>>({
   one_click_recovery: null,
   service_capability: null
 })
-const qualityModalDirty = ref(false)
-const canAdjustQuality = computed(() => (canEdit.value || canGroupReview.value) && stage.value !== 'published')
+const savedQualityAnswers = reactive({ ...qualityAnswers })
+const qualityModalDirty = computed(() =>
+  QUALITY_LABELS.some(({ key }) => qualityAnswers[key] !== savedQualityAnswers[key])
+)
+function discardQualityAdjustments() {
+  if (writing.value) return
+  Object.assign(qualityAnswers, savedQualityAnswers)
+}
+const canAdjustQuality = computed(() => {
+  if (stage.value === 'published' || stage.value === 'draft' || !props.detail.report_data?.sre_reviewed_at) {
+    return false
+  }
+  if (stage.value === 'sre_approved') return canEdit.value
+  return canEdit.value || canGroupReview.value
+})
+const allQualityAnswered = computed(() =>
+  QUALITY_LABELS.every((m) => qualityAnswers[m.key] !== null)
+)
 
 // SRE Group Review panel state
 const reviewComment = ref('')
 const reviewParticipantsText = ref('')
-const showGroupReviewBox = ref(false)
+const savedReviewParticipants = ref('')
+const reviewDirty = computed(() =>
+  Boolean(reviewComment.value.trim()) || reviewParticipantsText.value !== savedReviewParticipants.value
+)
+const reviewFormRef = ref<HTMLElement | null>(null)
+
+watch(canGroupReview, allowed => {
+  if (allowed) return
+  // Only discard inaccessible review inputs. The owner's report and quality edits stay intact.
+  reviewComment.value = ''
+  reviewParticipantsText.value = savedReviewParticipants.value
+})
+
+function hasUnsavedDraft(): boolean {
+  return dirty.value || qualityModalDirty.value || reviewDirty.value
+}
+
+const staleForm = computed(() => formVersion.value < props.detail.version)
+const reportWriteBlocked = computed(() => writing.value || staleForm.value || qualityModalDirty.value)
+const reviewBlocked = computed(() => reportWriteBlocked.value || dirty.value)
+const qualityEditBlocked = computed(() => !canAdjustQuality.value || writing.value || dirty.value || staleForm.value)
+
+function reloadReport() {
+  if (writing.value || (hasUnsavedDraft() && !window.confirm('刷新会放弃未保存的报告、质检和评审修改，确认继续？'))) return
+  syncFromDetail(props.detail, true, true)
+  emit('refresh')
+}
 
 function syncFromDetail(d: EventRemediationDetail, force = false, resetViewMode = false) {
-  if (dirty.value && !force) return
+  if (hasUnsavedDraft() && !force) return
   formVersion.value = d.version
   const r = d.report_data
   form.scenario = r?.scenario || d.event.description || ''
@@ -595,27 +636,23 @@ function syncFromDetail(d: EventRemediationDetail, force = false, resetViewMode 
   }
   for (const meta of QUALITY_LABELS) {
     const found = qrItems.get(meta.key)
-    qualityAnswers[meta.key] = found
-      ? found.answer === 'na'
-        ? 'na'
-        : Boolean(found.answer)
-      : null
+    const answer = found?.answer
+    qualityAnswers[meta.key] = typeof answer === 'boolean' || answer === 'na' ? answer : null
   }
-  qualityModalDirty.value = false
-  if (!reviewParticipantsText.value && store.state.user?.name) {
+  Object.assign(savedQualityAnswers, qualityAnswers)
+  if (resetViewMode) {
     const sres = store.selectableActivePeople.value
       .filter((p) => p.role === 'sre' || p.role === 'admin')
       .slice(0, 4)
       .map((p) => p.name)
-    reviewParticipantsText.value = sres.length ? sres.join('、') : store.state.user.name
-  }
-  if (resetViewMode) {
+    savedReviewParticipants.value = sres.join('、') || store.state.user?.name || ''
+    reviewParticipantsText.value = savedReviewParticipants.value
     reviewComment.value = ''
+    qualityModalOpen.value = false
     viewMode.value = d.report_stage === 'published' ? 'preview' : 'edit'
     planJiraSession++
     planJiraModal.open = false
   }
-  showGroupReviewBox.value = d.report_stage === 'ai_checked'
   syncedForm = buildSavePayload(d.version)
   dirty.value = false
   conflictMsg.value = ''
@@ -624,8 +661,9 @@ function syncFromDetail(d: EventRemediationDetail, force = false, resetViewMode 
 watch(
   () => props.detail,
   (next, prev) => {
+    reviewDenied.value = false
     const switchedEvent = !prev || prev.event.id !== next.event.id
-    syncFromDetail(next, switchedEvent || !dirty.value, switchedEvent)
+    syncFromDetail(next, switchedEvent, switchedEvent)
     if (staleForm.value) {
       conflictMsg.value = '事件报告已在其他窗口更新。本地修改已保留，请复制需要的内容后刷新核对。'
     }
@@ -636,6 +674,11 @@ watch(
   },
   { immediate: true }
 )
+
+// A refresh held back while editing can be applied after the user reverts the last change.
+watch(hasUnsavedDraft, (pending) => {
+  if (!pending && staleForm.value && !writing.value) syncFromDetail(props.detail)
+})
 
 function markDirty() {
   dirty.value = true
@@ -652,33 +695,39 @@ function removeTimelineRow(idx: number) {
 }
 
 function setQualityAnswer(key: string, val: boolean | 'na') {
-  if (!canAdjustQuality.value) return
+  if (qualityEditBlocked.value) return
   qualityAnswers[key] = val
-  qualityModalDirty.value = true
 }
 
 async function handleSaveQualityAdjust() {
-  if (!canAdjustQuality.value || writing.value) return
-  const items = QUALITY_LABELS
-    .filter((m) => qualityAnswers[m.key] !== null)
-    .map((m) => ({ key: m.key, answer: qualityAnswers[m.key] as boolean | 'na' }))
-  if (!items.length) {
-    store.toast('请先选择至少一项测评结果', 'info')
+  if (!canAdjustQuality.value || writing.value || (!qualityModalDirty.value && stage.value === 'ai_checked')) return
+  if (dirty.value) {
+    store.toast('请先保存当前报告修改，再保存质检调整', 'info')
     return
   }
+  if (staleForm.value) {
+    conflictMsg.value = '事件报告已在其他窗口更新，请刷新核对后再调整质检表。'
+    return
+  }
+  const missing = QUALITY_LABELS.filter((m) => qualityAnswers[m.key] === null)
+  if (missing.length) {
+    store.toast('请先完成全部 5 项质量测评后再保存人工调整', 'info')
+    return
+  }
+  const items = QUALITY_LABELS.map((m) => ({
+    key: m.key,
+    answer: qualityAnswers[m.key] as boolean | 'na'
+  }))
   busyAction.value = 'quality_save'
   conflictMsg.value = ''
   try {
     const updated = await api.saveIncidentQualityReview(props.projectId, props.detail.event.id, {
-      version: props.detail.version,
+      version: formVersion.value,
       items
     })
-    qualityModalDirty.value = false
-    syncFromDetail(updated, !dirty.value)
-    formVersion.value = updated.version
+    syncFromDetail(updated, true)
     emit('updated', updated)
-    showGroupReviewBox.value = true
-    store.toast('质检表人工调整已保存，可直接进入 SRE 群体评审', 'success', 3800)
+    store.toast('质检调整已保存，等待系统 SRE 或专用管理员终审', 'success', 3800)
   } catch (err) {
     if (err instanceof ApiError && err.status === 409) {
       conflictMsg.value = err.message || '事件报告已更新，请刷新后再保存质检调整。'
@@ -697,12 +746,13 @@ const qualityRows = computed(() => {
     byKey.set(item.key, item)
   }
   return QUALITY_LABELS.map((meta) => {
-    const item = byKey.get(meta.key)
+    const pending = qualityAnswers[meta.key] !== savedQualityAnswers[meta.key]
+    const item = pending ? undefined : byKey.get(meta.key)
     const answer = qualityAnswers[meta.key]
     return {
       ...meta,
-      checked: answer !== null || Boolean(item),
-      answer: answer !== null ? answer : (item?.answer ?? null),
+      pending,
+      answer,
       passed: item ? item.passed : null,
       reason: item?.reason || '',
       suggestion: item?.suggestion || ''
@@ -731,10 +781,10 @@ const pipelineSteps = computed(() => {
     },
     {
       num: 2,
-      title: 'SRE 修改与人工复核',
+      title: '报告编辑与人工复核',
       sub: props.detail.report_data?.sre_reviewed_by_name
         ? `${props.detail.report_data.sre_reviewed_by_name} 已复核`
-        : '待系统 SRE 复核',
+        : '待人工复核',
       state: rank >= 2 ? 'done' : 'active'
     },
     {
@@ -745,11 +795,11 @@ const pipelineSteps = computed(() => {
         : qrFailed
           ? `待完善 (${qualityReview.value.score ?? 0}/5)`
           : '对照 5 项评价表',
-      state: rank >= 3 ? 'done' : qrFailed ? 'warn' : rank === 2 ? 'active' : 'pending'
+      state: qrFailed ? 'warn' : rank >= 3 ? 'done' : rank === 2 ? 'active' : 'pending'
     },
     {
       num: 4,
-      title: 'SRE 群体评审与报告',
+      title: 'SRE 或管理员终审',
       sub: st === 'published'
         ? '已输出正式报告'
         : groupReview.value.status === 'rejected'
@@ -775,6 +825,7 @@ const completedStepCount = computed(
 )
 
 const qualityTriggerMeta = computed(() => {
+  if (qualityModalDirty.value) return { cls: 'is-warn', badge: '修改未保存' }
   if (qualityReview.value.status === 'passed') {
     return {
       cls: 'is-pass',
@@ -792,16 +843,19 @@ const qualityTriggerMeta = computed(() => {
 
 const stageTag = computed(() => {
   if (stage.value === 'published') return { label: '已输出正式事件报告', cls: 'tag-success' }
-  if (stage.value === 'ai_checked') return { label: 'AI 质检通过 · 待 SRE 群体评审', cls: 'tag-processing' }
+  if (stage.value === 'ai_checked') {
+    if (qualityModalDirty.value) return { label: '质检修改未保存', cls: 'tag-warning' }
+    if (qualityReview.value.status === 'failed') {
+      return { label: '质检有待核对项 · 待 SRE 群体评审', cls: 'tag-warning' }
+    }
+    return { label: '待 SRE 群体评审', cls: 'tag-processing' }
+  }
   if (stage.value === 'sre_approved') return { label: '人工复核通过 · 待 AI 质检', cls: 'tag-processing' }
   if (qualityReview.value.status === 'failed') return { label: 'AI 质检待完善', cls: 'tag-warning' }
   return { label: '初稿编辑中', cls: 'tag-default' }
 })
 
 function buildSavePayload(versionNum: number) {
-  const quality_items = QUALITY_LABELS
-    .filter((m) => qualityAnswers[m.key] !== null)
-    .map((m) => ({ key: m.key, answer: qualityAnswers[m.key] as boolean | 'na' }))
   const cleanPlan = (items: IncidentPlanItem[]) =>
     items
       .filter((it) => it.title.trim())
@@ -829,8 +883,7 @@ function buildSavePayload(versionNum: number) {
     timeline: form.timeline
       .filter((r) => r.time.trim() || r.actor.trim() || r.action.trim())
       .map((row) => ({ ...row })),
-    analysis_path: form.analysis_path,
-    ...(quality_items.length ? { quality_items } : {})
+    analysis_path: form.analysis_path
   }
 }
 
@@ -850,7 +903,7 @@ function onlySchedulingChanged(kind: 'short' | 'long', idx: number): boolean {
 }
 
 async function handleSaveReport(silent = false): Promise<EventRemediationDetail | null> {
-  if (!canEdit.value || writing.value || staleForm.value) return null
+  if (!canEdit.value || reportWriteBlocked.value) return null
   busyAction.value = 'save'
   conflictMsg.value = ''
   try {
@@ -882,7 +935,7 @@ async function handleSaveReport(silent = false): Promise<EventRemediationDetail 
 }
 
 async function handleAiDraft() {
-  if (!canEdit.value || writing.value || dirty.value) return
+  if (!canEdit.value || reviewBlocked.value) return
   busyAction.value = 'draft'
   conflictMsg.value = ''
   try {
@@ -906,8 +959,17 @@ async function handleAiDraft() {
   }
 }
 
+function applyQualityResult(updated: EventRemediationDetail) {
+  syncFromDetail(updated, true)
+  emit('updated', updated)
+  const passed = updated.quality_review?.passed
+  const result = passed ? 'AI 质检通过' : 'AI 质检有待核对项，请查看质量测评表'
+  store.toast(result + '。等待系统 SRE 或专用管理员终审', passed ? 'success' : 'info', 4800)
+  if (!passed) qualityModalOpen.value = true
+}
+
 async function handleSreApproveAndAiCheck() {
-  if (!canEdit.value || writing.value || staleForm.value) return
+  if (!canEdit.value || reportWriteBlocked.value) return
   let targetVersion = formVersion.value
   if (dirty.value) {
     const saved = await handleSaveReport(true)
@@ -921,17 +983,7 @@ async function handleSreApproveAndAiCheck() {
       version: targetVersion,
       auto_ai_review: true
     })
-    dirty.value = false
-    syncFromDetail(updated, true)
-    emit('updated', updated)
-    if (updated.quality_review?.passed) {
-      store.toast('人工复核与 AI 质量评价复核均已通过，请提交 SRE 群体评审', 'success', 4200)
-      showGroupReviewBox.value = true
-    } else {
-      store.toast('AI 质检已完成（存在提示项，不阻断流程），可在质检表中人工改为「不涉及」或直接进入群体评审', 'info', 5200)
-      showGroupReviewBox.value = true
-      qualityModalOpen.value = true
-    }
+    applyQualityResult(updated)
   } catch (err) {
     store.notifyError(err, '提交人工复核失败')
   } finally {
@@ -940,7 +992,7 @@ async function handleSreApproveAndAiCheck() {
 }
 
 async function handleAiQualityReview() {
-  if (!canEdit.value || writing.value || dirty.value || stage.value === 'published' ||
+  if (!canEdit.value || reviewBlocked.value || stage.value === 'published' ||
       !props.detail.report_data?.sre_reviewed_at) return
   const targetVersion = formVersion.value
   busyAction.value = 'ai_review'
@@ -949,17 +1001,7 @@ async function handleAiQualityReview() {
     const updated = await api.aiReviewIncidentReport(props.projectId, props.detail.event.id, {
       version: targetVersion
     })
-    dirty.value = false
-    syncFromDetail(updated, true)
-    emit('updated', updated)
-    if (updated.quality_review?.passed) {
-      store.toast('AI 质量评价复核通过，可进入 SRE 群体评审', 'success')
-      showGroupReviewBox.value = true
-    } else {
-      store.toast('AI 质检发现提示项（不做强制阻断），可人工改为「是 / 否 / 不涉及」或直接进入群体评审', 'info', 4800)
-      showGroupReviewBox.value = true
-      qualityModalOpen.value = true
-    }
+    applyQualityResult(updated)
   } catch (err) {
     store.notifyError(err, 'AI 质量复核失败')
   } finally {
@@ -968,7 +1010,7 @@ async function handleAiQualityReview() {
 }
 
 async function handleGroupReview(decision: 'approve' | 'reject') {
-  if (!canGroupReview.value || writing.value || dirty.value || stage.value !== 'ai_checked') return
+  if (!canGroupReview.value || reviewBlocked.value || stage.value !== 'ai_checked') return
   if (decision === 'reject' && !reviewComment.value.trim()) {
     store.toast('退回修改时请填写评审修改意见', 'error')
     return
@@ -980,23 +1022,25 @@ async function handleGroupReview(decision: 'approve' | 'reject') {
       .map((s) => s.trim())
       .filter(Boolean)
     const updated = await api.groupReviewIncidentReport(props.projectId, props.detail.event.id, {
-      version: props.detail.version,
+      version: formVersion.value,
       decision,
       comment: reviewComment.value.trim(),
       participants
     })
-    dirty.value = false
-    reviewComment.value = ''
-    syncFromDetail(updated, true, decision === 'approve')
+    syncFromDetail(updated, true, true)
     emit('updated', updated)
     store.toast(
       decision === 'approve'
-        ? 'SRE 群体评审通过，已正式输出事件报告！可继续一键生成整改待办与 Jira'
-        : '已退回系统 SRE 修改完善',
+        ? '终审通过，事件报告已发布'
+        : '已退回修改，请事件负责人核对评审意见',
       decision === 'approve' ? 'success' : 'info',
       4500
     )
   } catch (err) {
+    if (err instanceof ApiError && err.status === 403) {
+      reviewDenied.value = true
+      emit('refresh')
+    }
     store.notifyError(err, '提交 SRE 群体评审失败')
   } finally {
     busyAction.value = ''
@@ -1004,7 +1048,7 @@ async function handleGroupReview(decision: 'approve' | 'reject') {
 }
 
 async function openAiTasks() {
-  if (!canEdit.value || writing.value || staleForm.value) return
+  if (!canEdit.value || reportWriteBlocked.value) return
   if (dirty.value && canEdit.value) {
     const saved = await handleSaveReport(true)
     if (!saved) return
@@ -1026,6 +1070,8 @@ function formatShortTime(iso: string | null | undefined): string {
     hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
   }).format(when)
 }
+
+defineExpose({ hasUnsavedDraft })
 </script>
 
 <template>
@@ -1153,7 +1199,7 @@ function formatShortTime(iso: string | null | undefined): string {
           v-if="canEdit"
           type="button"
           class="btn btn-sm ir-ai-btn"
-          :disabled="writing || dirty"
+          :disabled="reviewBlocked"
           :title="dirty ? '请先保存当前修改' : '重新生成后需重新复核'"
           @click="handleAiDraft"
         >
@@ -1165,7 +1211,7 @@ function formatShortTime(iso: string | null | undefined): string {
           v-if="canEdit && viewMode === 'edit'"
           type="button"
           class="btn btn-sm"
-          :disabled="writing || !dirty || staleForm"
+          :disabled="reportWriteBlocked || !dirty"
           @click="handleSaveReport(false)"
         >
           {{ busyAction === 'save' ? '保存中…' : '保存草稿' }}
@@ -1176,7 +1222,7 @@ function formatShortTime(iso: string | null | undefined): string {
           v-if="canEdit && (stage === 'draft' || dirty)"
           type="button"
           class="btn btn-sm btn-primary"
-          :disabled="writing || staleForm"
+          :disabled="reportWriteBlocked"
           @click="handleSreApproveAndAiCheck"
         >
           {{ busyAction === 'sre_approve' ? '复核与 AI 质检中…' : '人工复核通过 → AI 质检' }}
@@ -1186,7 +1232,7 @@ function formatShortTime(iso: string | null | undefined): string {
           v-else-if="canEdit && stage === 'sre_approved'"
           type="button"
           class="btn btn-sm btn-primary"
-          :disabled="writing || dirty"
+          :disabled="reviewBlocked"
           @click="handleAiQualityReview"
         >
           {{ busyAction === 'ai_review' ? 'AI 质检中…' : 'AI 对照质量表复核' }}
@@ -1196,7 +1242,7 @@ function formatShortTime(iso: string | null | undefined): string {
           v-else-if="canGroupReview && stage === 'ai_checked'"
           type="button"
           class="btn btn-sm btn-primary"
-          @click="showGroupReviewBox = true"
+          @click="reviewFormRef?.scrollIntoView({ block: 'nearest' })"
         >
           进入 SRE 群体评审
         </button>
@@ -1221,9 +1267,14 @@ function formatShortTime(iso: string | null | undefined): string {
       </div>
     </section>
 
+    <div v-if="qualityModalDirty && !qualityModalOpen" class="ir-alert ir-alert-warn ir-alert-conflict" role="alert">
+      <span>质检选项尚未保存。请先保存或放弃质检修改，再编辑报告或提交评审。</span>
+      <button type="button" class="btn btn-sm" @click="qualityModalOpen = true">继续修改</button>
+      <button type="button" class="btn btn-sm" :disabled="writing" @click="discardQualityAdjustments">放弃质检修改</button>
+    </div>
     <div v-if="conflictMsg" class="ir-alert ir-alert-warn ir-alert-conflict" role="alert">
       <span>⚠ {{ conflictMsg }}</span>
-      <button type="button" class="btn btn-sm" @click="conflictMsg = ''; dirty = false; emit('refresh')">
+      <button type="button" class="btn btn-sm" :disabled="writing" @click="reloadReport">
         刷新最新报告
       </button>
     </div>
@@ -1233,7 +1284,7 @@ function formatShortTime(iso: string | null | undefined): string {
 
     <!-- SRE 群体评审卡片（会中精简模式默认隐藏，状态文字做成悬浮气泡） -->
     <section
-      v-if="!compactChrome && (showGroupReviewBox || stage === 'ai_checked' || stage === 'published' || groupReview.status)"
+      v-if="!compactChrome && (reviewDirty || stage === 'ai_checked' || stage === 'published' || groupReview.status)"
       class="panel ir-card ir-review-card"
       :class="{ 'is-published': stage === 'published', 'is-ready': stage === 'ai_checked' }"
     >
@@ -1273,12 +1324,16 @@ function formatShortTime(iso: string | null | undefined): string {
         </div>
       </div>
 
-      <div v-if="canGroupReview && stage === 'ai_checked'" class="ir-review-form">
+      <p v-if="stage === 'ai_checked' && !canGroupReview" class="t-sm t-2">
+        等待系统 SRE 或专用管理员终审。只有他们可以退回或发布报告。
+      </p>
+      <div v-if="canGroupReview && (stage === 'ai_checked' || reviewDirty)" ref="reviewFormRef" class="ir-review-form">
         <div class="ir-review-grid">
           <div class="form-item" style="margin-bottom: 0">
             <label class="form-label">参与评审 SRE 成员</label>
             <input
               v-model="reviewParticipantsText"
+              :disabled="writing"
               type="text"
               class="input input-sm"
               placeholder="多人用顿号或逗号分隔，如：张三、李四、王五"
@@ -1288,23 +1343,24 @@ function formatShortTime(iso: string | null | undefined): string {
             <label class="form-label">群体评审结论 / 修改意见</label>
             <input
               v-model="reviewComment"
+              :disabled="writing"
               type="text"
               class="input input-sm"
               placeholder="通过可留空默认「评审通过，同意输出报告」；退回时请说明具体修改点"
             />
           </div>
         </div>
-        <div class="ir-review-actions">
+        <div v-if="stage === 'ai_checked'" class="ir-review-actions">
           <span v-if="dirty" class="t-xs t-3" style="margin-right: auto">
             请先保存修改并重新复核，避免发布旧稿。
           </span>
-          <span v-else-if="qualityReview.status === 'failed'" class="t-xs ir-soft-warn" style="margin-right: auto">
-            AI 质检存在提示项（不阻断发布，可点「质量测评表单」调整为不涉及或直接通过）
+          <span v-else-if="!qualityModalDirty && qualityReview.status === 'failed'" class="t-xs ir-soft-warn" style="margin-right: auto">
+            质检有待核对项，请查看「质量测评表单」后再决定是否发布。
           </span>
           <button
             type="button"
             class="btn btn-sm"
-            :disabled="writing || dirty"
+            :disabled="reviewBlocked"
             @click="handleGroupReview('reject')"
           >
             退回修改
@@ -1312,7 +1368,7 @@ function formatShortTime(iso: string | null | undefined): string {
           <button
             type="button"
             class="btn btn-sm btn-primary"
-            :disabled="writing || dirty"
+            :disabled="reviewBlocked"
             @click="handleGroupReview('approve')"
           >
             {{ busyAction === 'group_review' ? '提交中…' : '评审通过 · 输出正式事件报告' }}
@@ -1339,7 +1395,7 @@ function formatShortTime(iso: string | null | undefined): string {
     <!-- 7 步标准事件报告正文 -->
     <!-- Fieldset also locks the inputs while saving on browsers without inert. -->
     <fieldset
-      :disabled="writing"
+      :disabled="writing || qualityModalDirty"
       :inert="writing"
       aria-label="事件报告正文"
       class="panel ir-card ir-doc-card"
@@ -1740,7 +1796,7 @@ function formatShortTime(iso: string | null | undefined): string {
           <button
             type="button"
             class="btn btn-sm"
-            :disabled="writing || !dirty || staleForm"
+            :disabled="reportWriteBlocked || !dirty"
             @click="handleSaveReport(false)"
           >
             {{ busyAction === 'save' ? '保存中…' : '保存修改' }}
@@ -1749,7 +1805,7 @@ function formatShortTime(iso: string | null | undefined): string {
             v-if="stage === 'draft' || dirty"
             type="button"
             class="btn btn-sm btn-primary"
-            :disabled="writing || staleForm"
+            :disabled="reportWriteBlocked"
             @click="handleSreApproveAndAiCheck"
           >
             {{ busyAction === 'sre_approve' ? '复核与 AI 质检中…' : '人工复核通过并执行 AI 质检' }}
@@ -1767,8 +1823,9 @@ function formatShortTime(iso: string | null | undefined): string {
     >
       <div class="ir-qm-top">
         <div class="ir-card-title-group">
+          <span v-if="qualityModalDirty" class="tag tag-warning">修改未保存</span>
           <span
-            v-if="qualityReview.status === 'passed'"
+            v-else-if="qualityReview.status === 'passed'"
             class="tag tag-success t-num"
           >
             {{ qualityReview.manually_adjusted ? '人工确认通过' : 'AI 复核通过' }} · {{ qualityReview.score ?? 5 }}/{{ qualityReview.max_score ?? 5 }}
@@ -1795,7 +1852,7 @@ function formatShortTime(iso: string | null | undefined): string {
           v-if="canEdit && stage !== 'published' && detail.report_data?.sre_reviewed_at"
           type="button"
           class="btn btn-sm ir-ai-btn"
-          :disabled="writing || dirty"
+          :disabled="reviewBlocked"
           @click="handleAiQualityReview"
         >
           <AiMark class="ir-ai-ico" />
@@ -1804,7 +1861,9 @@ function formatShortTime(iso: string | null | undefined): string {
       </div>
 
       <div class="ir-qm-tip">
-        AI 质检结果仅供质量参考，不做强制阻断；可随时点击下方「是 / 否 / 不涉及」进行人工调整并保存，即可直接进入下一步 SRE 群体评审。
+        <template v-if="stage === 'published'">已发布报告的质检结果只供查阅。修改报告正文后需重新复核。</template>
+        <template v-else-if="stage === 'draft'">保存报告并完成人工复核后，可进行质量测评。</template>
+        <template v-else>质检结果供 SRE 群体评审参考。五项测评之外的章节提示也需要核对。</template>
       </div>
 
       <div
@@ -1812,7 +1871,7 @@ function formatShortTime(iso: string | null | undefined): string {
         class="ir-quality-summary"
         :class="qualityReview.passed ? 'is-pass' : 'is-warn'"
       >
-        <div><b>复核结论：</b>{{ qualityReview.summary }}</div>
+        <div><b>{{ qualityModalDirty ? '上次保存的结论' : '复核结论' }}</b>　{{ qualityReview.summary }}</div>
         <ul v-if="qualityReview.extra_issues && qualityReview.extra_issues.length" class="ir-extra-issues">
           <li v-for="(issue, idx) in qualityReview.extra_issues" :key="idx">{{ issue }}</li>
         </ul>
@@ -1825,7 +1884,7 @@ function formatShortTime(iso: string | null | undefined): string {
               <th style="width: 56px; text-align: center">序号</th>
               <th style="width: 210px">质量测评项</th>
               <th style="width: 224px; text-align: center">是 / 否 / 不涉及</th>
-              <th>AI 复核依据与整改建议</th>
+              <th>复核依据与整改建议</th>
             </tr>
           </thead>
           <tbody>
@@ -1838,7 +1897,7 @@ function formatShortTime(iso: string | null | undefined): string {
                     type="button"
                     class="ir-yn-btn is-yes"
                     :class="{ active: item.answer === true }"
-                    :disabled="!canAdjustQuality || writing"
+                    :disabled="qualityEditBlocked"
                     @click="setQualityAnswer(item.key, true)"
                   >
                     {{ item.answer === true ? '☑' : '☐' }} 是
@@ -1847,7 +1906,7 @@ function formatShortTime(iso: string | null | undefined): string {
                     type="button"
                     class="ir-yn-btn is-no"
                     :class="{ active: item.answer === false }"
-                    :disabled="!canAdjustQuality || writing"
+                    :disabled="qualityEditBlocked"
                     @click="setQualityAnswer(item.key, false)"
                   >
                     {{ item.answer === false ? '☑' : '☐' }} 否
@@ -1856,7 +1915,7 @@ function formatShortTime(iso: string | null | undefined): string {
                     type="button"
                     class="ir-yn-btn is-na"
                     :class="{ active: item.answer === 'na' }"
-                    :disabled="!canAdjustQuality || writing"
+                    :disabled="qualityEditBlocked"
                     @click="setQualityAnswer(item.key, 'na')"
                   >
                     {{ item.answer === 'na' ? '☑' : '☐' }} 不涉及
@@ -1875,7 +1934,7 @@ function formatShortTime(iso: string | null | undefined): string {
                   建议：{{ item.suggestion }}
                 </div>
                 <span v-if="!item.reason && !item.suggestion" class="t-xs t-3">
-                  可等待 AI 自动核验，或直接人工勾选「是 / 否 / 不涉及」
+                  {{ item.pending ? '选项已修改，保存后更新结果' : '暂无复核说明' }}
                 </span>
               </td>
             </tr>
@@ -1884,15 +1943,22 @@ function formatShortTime(iso: string | null | undefined): string {
       </div>
 
       <template #footer>
-        <span v-if="qualityModalDirty" class="t-xs t-primary" style="margin-right: auto">
+        <span v-if="staleForm" class="t-xs t-warning" style="margin-right: auto">
+          报告已有新版本，修改已保留。请关闭弹窗并核对最新报告。
+        </span>
+        <span v-else-if="dirty" class="t-xs t-warning" style="margin-right: auto">
+          请先保存当前报告修改，再提交质检人工调整
+        </span>
+        <span v-else-if="qualityModalDirty" class="t-xs t-primary" style="margin-right: auto">
           质检选项已修改，点击右侧「保存人工调整」立即生效
         </span>
+        <button v-if="qualityModalDirty" type="button" class="btn btn-sm" :disabled="writing" @click="discardQualityAdjustments">放弃质检修改</button>
         <button type="button" class="btn btn-sm" @click="qualityModalOpen = false">关闭</button>
         <button
           v-if="canAdjustQuality"
           type="button"
           class="btn btn-sm btn-primary"
-          :disabled="writing || (!qualityModalDirty && stage === 'ai_checked')"
+          :disabled="qualityEditBlocked || !allQualityAnswered || (!qualityModalDirty && stage === 'ai_checked')"
           @click="handleSaveQualityAdjust"
         >
           {{ busyAction === 'quality_save' ? '保存中…' : '保存人工调整（进入下一步）' }}
@@ -1916,7 +1982,7 @@ function formatShortTime(iso: string | null | undefined): string {
             <span>·</span>
             <span class="t-num">{{ planJiraTargetItem.start_date }} ~ {{ planJiraTargetItem.end_date }}</span>
             <span>·</span>
-            <span>默认系统：<b class="t-num t-1">{{ planJiraOpts.defaultProjectKey.value || 'YWFW' }}</b> · 默认分类：<b class="t-1">脚本开发</b><template v-if="planJiraEventSystem"> · 事件系统：<b class="t-1">{{ planJiraEventSystem }}</b></template></span>
+            <span>事件系统 <b class="t-1">{{ planJiraEventSystem || '未标明，请选择系统' }}</b></span>
           </div>
         </div>
 

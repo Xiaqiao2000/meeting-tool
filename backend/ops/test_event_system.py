@@ -291,15 +291,22 @@ class EventSystemTests(TestCase):
         work, = self.client.get("/api/work-items", {"scope": "all", "kind": "short_remediation"}).json()
         self.assertEqual((work["id"], work["system"]), (task["id"], "LEDGER"))
 
-    def test_manual_gateway_defaults_to_ywfw_and_script_dev_and_honors_override(self):
+    def test_event_gateway_requires_system_and_honors_user_override(self):
         task = self.manual_task()
         path = f"/remediation/tasks/{task['id']}/jira"
         options = {**self.options, "start_date": self.item["start_date"]}
         options.pop("category", None)
+        self.post(path, {"version": task["version"], "options": options}, 400)
+        self.assertFalse(RemediationJira.objects.exists())
+        self.collect(system="支付中心")
+        self.post(path, {"version": task["version"], "options": options}, 400)
+        self.collect(system="PAY_CORE")
+        self.post(path, {"version": task["version"], "options": {**options, "project_key": " "}}, 400)
+        self.assertFalse(RemediationJira.objects.exists())
         self.post(path, {"version": task["version"], "options": options}, 202)
         default_job = RemediationJira.objects.get()
         self.assertEqual((default_job.jira_gateway, default_job.state, default_job.payload["project_key"], default_job.payload["category"]),
-                         (True, "queued", "YWFW", "脚本开发"))
+                         (True, "queued", "PAY_CORE", "脚本开发"))
         task2 = self.manual_task()
         path2 = f"/remediation/tasks/{task2['id']}/jira"
         request = {"version": task2["version"], "options": {**self.options, "start_date": self.item["start_date"], "project_key": " ledger "}}
@@ -316,7 +323,7 @@ class EventSystemTests(TestCase):
             **self.options, "start_date": self.item["start_date"],
         }}, 202)
         job = RemediationJira.objects.get()
-        self.assertEqual(job.payload["project_key"], "YWFW")
+        self.assertEqual(job.payload["project_key"], "PAYMENT")
         job.state = "failed"
         job.save(update_fields=["state"])
         self.collect(system="REPLACEMENT")
@@ -334,6 +341,9 @@ class EventSystemTests(TestCase):
         after = EventRemediation.objects.get()
         self.assertEqual((after.version, after.report_data), (before.version, before.report_data))
         data = {**self.single, "jira_options": {**self.options}}
+        self.post(path, data, 400)
+        self.assertFalse(RemediationTask.objects.exists())
+        self.collect(system="PAYMENT")
         result = self.post(path, data)
         self.assertTrue(result["jira_queued"])
         self.assertFalse(result["jira_bound"])
@@ -341,7 +351,7 @@ class EventSystemTests(TestCase):
         self.post(path, {**data, "version": result["detail"]["version"]}, 400)
         job = RemediationJira.objects.get()
         self.assertEqual((job.task_id, job.state, job.jira_gateway), (result["task"]["id"], "queued", True))
-        self.assertEqual(job.payload["project_key"], "YWFW")
+        self.assertEqual(job.payload["project_key"], "PAYMENT")
         self.assertEqual(job.payload["jira_assignee"], self.member.username)
         self.assertEqual(job.payload["reporter"], self.owner.username)
         self.assertEqual(job.payload["category"], self.options["category"])
@@ -372,7 +382,7 @@ class EventSystemTests(TestCase):
         self.assertEqual((result["created"], result["jira_queued"], result["jira_skipped"]), (3, 2, []))
         jobs = list(RemediationJira.objects.order_by("pk"))
         self.assertEqual([(j.payload["project_key"], j.payload["original_estimate"]) for j in jobs],
-                         [("LEDGER", "3h"), ("YWFW", "2h")])
+                         [("LEDGER", "3h"), ("PAYMENT", "2h")])
         self.assertTrue(all(j.jira_gateway and j.state == "queued" for j in jobs))
 
     def test_legacy_requests_without_gateway_options_keep_tasks_and_prompt(self):
@@ -429,4 +439,11 @@ class EventSystemTests(TestCase):
             self.assertFalse(self.client.get(self.base + "/remediation").json()["jira_create_configured"])
             self.post("/report/plan-item-task", {**self.single, "jira_options": self.options}, 400)
         self.assertFalse(RemediationTask.objects.exists())
+        self.assertFalse(RemediationJira.objects.exists())
+
+    def test_event_gateway_rejects_non_string_project_key_or_category(self):
+        task = self.manual_task()
+        path = f"/remediation/tasks/{task['id']}/jira"
+        self.post(path, {"version": task["version"], "options": {"project_key": 123, "start_date": self.item["start_date"]}}, 400)
+        self.post(path, {"version": task["version"], "options": {"category": ["脚本开发"], "project_key": "PAY", "start_date": self.item["start_date"]}}, 400)
         self.assertFalse(RemediationJira.objects.exists())

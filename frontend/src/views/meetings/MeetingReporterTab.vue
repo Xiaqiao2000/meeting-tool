@@ -141,13 +141,16 @@ const isCurrentProjectPresenting = computed(() =>
 // 会中原地展开项目管理分析 & 事件报告评审工作区（取消跳转到项目页打断会议；控制栏默认收起让报告正文上顶）
 const inlineAnalyticsOpen = ref(false)
 const activeMeetingEventId = ref<number | null>(null)
-const eventWorkspaceMode = ref<'workspace' | 'summary'>('workspace')
+const eventWorkspaceMode = ref<'workspace' | 'summary'>(isEnded.value ? 'summary' : 'workspace')
 const eventControlsExpanded = ref(false)
 const embeddedWorkspaceTab = ref<'report' | 'tasks'>('report')
 const activeEmbeddedEventDetail = ref<EventRemediationDetail | null>(null)
+const embeddedPanelRef = ref<InstanceType<typeof ProjectEventRemediationPanel> | null>(null)
 const allProjectEventsCache = reactive<Record<number, EventRemediationListItem[]>>({})
 const showAllProjectEvents = ref(false)
 const loadingAllProjectEvents = ref(false)
+let allProjectEventsReqSeq = 0
+let pendingJumpEvent: { pid: number; eventId: number } | null = null
 
 const isCurrentEventProject = computed(() => currentProject.value?.group_kind === 'events')
 const currentMeetingEvents = computed(() => currentProject.value?.meeting_events || [])
@@ -189,49 +192,116 @@ const switchableEvents = computed(() => {
   }))
 })
 
+function confirmDiscardEmbeddedReportDraft(): boolean {
+  if (isEnded.value || !embeddedPanelRef.value?.hasUnsavedDraft?.()) return true
+  if (typeof window === 'undefined' || typeof window.confirm !== 'function') return true
+  return window.confirm('当前事件有未保存的报告、质检或评审修改，切换将丢失这些内容。确认继续？')
+}
+
+function selectMeetingEvent(eventId: number) {
+  if (activeMeetingEventId.value === eventId) return
+  if (!confirmDiscardEmbeddedReportDraft()) return
+  activeMeetingEventId.value = eventId
+}
+
+function setEventWorkspaceMode(nextMode: 'workspace' | 'summary') {
+  if (isEnded.value && nextMode === 'workspace') return
+  if (eventWorkspaceMode.value === nextMode) return
+  if (eventWorkspaceMode.value === 'workspace' && !confirmDiscardEmbeddedReportDraft()) return
+  eventWorkspaceMode.value = nextMode
+}
+
+function handleEmbeddedSelectEvent(eid: number | null) {
+  if (eid) {
+    selectMeetingEvent(eid)
+    return
+  }
+  const proj = currentProject.value
+  if (proj) {
+    delete allProjectEventsCache[proj.id]
+  }
+  const deletedId = activeMeetingEventId.value
+  const remaining = currentMeetingEvents.value.filter((ev) => ev.id !== deletedId)
+  activeEmbeddedEventDetail.value = null
+  activeMeetingEventId.value = remaining[0]?.id ?? null
+  if (showAllProjectEvents.value && proj && !isEnded.value) {
+    void refreshAllProjectEvents(proj.id)
+  }
+  emit('refresh-meeting')
+}
+
+async function refreshAllProjectEvents(projectId: number) {
+  const seq = ++allProjectEventsReqSeq
+  loadingAllProjectEvents.value = true
+  try {
+    const list = await api.listProjectRemediations(projectId)
+    if (seq !== allProjectEventsReqSeq || isUnmounted || currentProject.value?.id !== projectId) return
+    const items = Array.isArray(list) ? list : []
+    allProjectEventsCache[projectId] = items
+    if (
+      !activeMeetingEventId.value ||
+      !items.some((e) => e.id === activeMeetingEventId.value)
+    ) {
+      activeMeetingEventId.value = items[0]?.id ?? null
+    }
+  } catch (err) {
+    if (seq !== allProjectEventsReqSeq || isUnmounted || currentProject.value?.id !== projectId) return
+    store.notifyError(err, '加载该项目全部事件失败')
+  } finally {
+    if (seq === allProjectEventsReqSeq) {
+      loadingAllProjectEvents.value = false
+    }
+  }
+}
+
 async function toggleShowAllProjectEvents() {
   const proj = currentProject.value
-  if (!proj || proj.group_kind !== 'events') return
+  if (!proj || proj.group_kind !== 'events' || isEnded.value) return
   if (showAllProjectEvents.value) {
-    showAllProjectEvents.value = false
-    if (
+    const switchingAway =
       currentMeetingEvents.value.length > 0 &&
       !currentMeetingEvents.value.some((e) => e.id === activeMeetingEventId.value)
-    ) {
+    if (switchingAway && !confirmDiscardEmbeddedReportDraft()) return
+    showAllProjectEvents.value = false
+    if (switchingAway) {
       activeMeetingEventId.value = currentMeetingEvents.value[0]!.id
     }
     return
   }
   showAllProjectEvents.value = true
-  if (allProjectEventsCache[proj.id]) return
-  loadingAllProjectEvents.value = true
-  try {
-    const list = await api.listProjectRemediations(proj.id)
-    allProjectEventsCache[proj.id] = Array.isArray(list) ? list : []
-    if (!activeMeetingEventId.value && allProjectEventsCache[proj.id]!.length > 0) {
-      activeMeetingEventId.value = allProjectEventsCache[proj.id]![0]!.id
-    }
-  } catch (err) {
-    store.notifyError(err, '加载该项目全部事件失败')
-  } finally {
-    loadingAllProjectEvents.value = false
-  }
+  await refreshAllProjectEvents(proj.id)
 }
 
 function openEmbeddedEvent(eventId: number) {
+  if (isEnded.value) return
+  if (eventWorkspaceMode.value === 'workspace' && activeMeetingEventId.value !== eventId) {
+    if (!confirmDiscardEmbeddedReportDraft()) return
+  }
   activeMeetingEventId.value = eventId
   eventWorkspaceMode.value = 'workspace'
 }
 
 watch(
   () => currentProject.value?.id,
-  () => {
+  (pid) => {
+    ++allProjectEventsReqSeq
+    loadingAllProjectEvents.value = false
     inlineAnalyticsOpen.value = false
     showAllProjectEvents.value = false
-    eventWorkspaceMode.value = 'workspace'
+    eventWorkspaceMode.value = isEnded.value ? 'summary' : 'workspace'
     eventControlsExpanded.value = false
     embeddedWorkspaceTab.value = 'report'
     activeEmbeddedEventDetail.value = null
+    if (pid && pendingJumpEvent && pendingJumpEvent.pid === pid) {
+      const targetEv = pendingJumpEvent.eventId
+      pendingJumpEvent = null
+      activeMeetingEventId.value = targetEv
+      if (!isEnded.value) {
+        eventWorkspaceMode.value = 'workspace'
+      }
+      return
+    }
+    pendingJumpEvent = null
     const firstEv = currentProject.value?.meeting_events?.[0]
     activeMeetingEventId.value = firstEv ? firstEv.id : null
   },
@@ -263,11 +333,16 @@ function isProjectInAgenda(pid: number): boolean {
 function jumpInMeetingToProject(pid: number, eventId?: number | null) {
   if (!isProjectInAgenda(pid)) return
   if (currentProject.value?.id !== pid) {
+    pendingJumpEvent = eventId ? { pid, eventId } : null
     emit('select-project', pid)
+    return
   }
   if (eventId) {
+    if (activeMeetingEventId.value !== eventId && !confirmDiscardEmbeddedReportDraft()) return
     activeMeetingEventId.value = eventId
-    eventWorkspaceMode.value = 'workspace'
+    if (!isEnded.value) {
+      eventWorkspaceMode.value = 'workspace'
+    }
   }
 }
 
@@ -1068,10 +1143,12 @@ const activeEventSelfReviewTasks = computed<EventSelfReviewTask[]>(() => {
     block_reason?: string
     jira_key?: string | null
   }> = []
-  if (activeEmbeddedEventDetail.value && activeEmbeddedEventDetail.value.event.id === eid) {
+  if (!isEnded.value && activeEmbeddedEventDetail.value && activeEmbeddedEventDetail.value.event.id === eid) {
     raw = activeEmbeddedEventDetail.value.tasks || []
   } else {
-    const matched = currentMeetingEvents.value.find((ev) => ev.id === eid) || currentMeetingEvents.value[0]
+    const matched = eid
+      ? currentMeetingEvents.value.find((ev) => ev.id === eid)
+      : currentMeetingEvents.value[0]
     raw = matched?.tasks || []
   }
   return raw
@@ -1256,6 +1333,11 @@ watch(isEnded, (ended) => {
       )
     }
     ++msReqSeq
+    ++allProjectEventsReqSeq
+    inlineAnalyticsOpen.value = false
+    showAllProjectEvents.value = false
+    eventWorkspaceMode.value = 'summary'
+    activeEmbeddedEventDetail.value = null
     extraMilestones.value = []
     selectedTodoIds.value = []
     closeAllWriteModals()
@@ -1784,7 +1866,9 @@ async function confirmDeleteTodo() {
   }
 }
 defineExpose({
-  hasUnsavedDraft: () => reportDirty.value && canEditReport.value,
+  hasUnsavedDraft: () =>
+    (reportDirty.value && canEditReport.value) ||
+    Boolean(!isEnded.value && embeddedPanelRef.value?.hasUnsavedDraft?.()),
   clearDraftState,
   preserveDraftBeforeMeetingUpdate
 })
@@ -2018,7 +2102,7 @@ defineExpose({
             {{ currentProject.stats.blocked }} 条
           </b>
         </div>
-        <div style="margin-left: auto; align-self: center; display: flex; align-items: center; gap: 8px">
+        <div v-if="!isEnded" style="margin-left: auto; align-self: center; display: flex; align-items: center; gap: 8px">
           <button
             type="button"
             class="btn btn-sm"
@@ -2032,7 +2116,7 @@ defineExpose({
       </div>
 
       <!-- 会中原地展开项目待办管理分析（无需跳转到项目页） -->
-      <div v-if="inlineAnalyticsOpen" class="panel mb-4">
+      <div v-if="inlineAnalyticsOpen && !isEnded" class="panel mb-4">
         <ProjectSingleAnalyticsPanel :project="currentProject" compact />
       </div>
 
@@ -2057,7 +2141,7 @@ defineExpose({
               共 {{ switchableEvents.length }} 起
             </span>
             <div
-              v-if="activeMeetingEventId && eventWorkspaceMode === 'workspace' && !eventControlsExpanded"
+              v-if="!isEnded && activeMeetingEventId && eventWorkspaceMode === 'workspace' && !eventControlsExpanded"
               class="mew-quick-tabs"
               role="tablist"
               aria-label="事件报告与待办快速切换"
@@ -2123,7 +2207,8 @@ defineExpose({
               <h3 class="t-h3">
                 会中事件评审与整改工作区
               </h3>
-              <span class="tag tag-processing t-num">
+              <span v-if="currentProject.event_selection_invalid" class="tag tag-warning">原指定事件已失效</span>
+              <span v-else class="tag tag-processing t-num">
                 {{
                   currentProject.selected_event_ids?.length
                     ? `已指定 ${currentMeetingEvents.length} 起`
@@ -2133,10 +2218,11 @@ defineExpose({
             </div>
             <div class="flex items-center gap-2 flex-wrap">
               <button
+                v-if="!isEnded"
                 type="button"
                 class="btn btn-sm"
                 :class="{ 'btn-primary': eventWorkspaceMode === 'workspace' }"
-                @click="eventWorkspaceMode = 'workspace'"
+                @click="setEventWorkspaceMode('workspace')"
               >
                 事件报告与待办评审
               </button>
@@ -2144,7 +2230,7 @@ defineExpose({
                 type="button"
                 class="btn btn-sm"
                 :class="{ 'btn-primary': eventWorkspaceMode === 'summary' }"
-                @click="eventWorkspaceMode = 'summary'"
+                @click="setEventWorkspaceMode('summary')"
               >
                 本场事件摘要 ({{ currentMeetingEvents.length }})
               </button>
@@ -2167,7 +2253,7 @@ defineExpose({
           </div>
 
           <div
-            v-if="eventWorkspaceMode === 'workspace' && switchableEvents.length > 0"
+            v-if="!isEnded && eventWorkspaceMode === 'workspace' && switchableEvents.length > 0"
             class="mew-event-pills"
             role="tablist"
             aria-label="切换会中评审事件"
@@ -2180,7 +2266,7 @@ defineExpose({
               class="mew-pill"
               :class="{ active: activeMeetingEventId === ev.id }"
               :aria-selected="activeMeetingEventId === ev.id"
-              @click="activeMeetingEventId = ev.id"
+              @click="selectMeetingEvent(ev.id)"
             >
               <span v-if="ev.level" class="tag tag-warning mew-pill-tag">{{ ev.level }}</span>
               <span v-if="ev.jira_key" class="t-xs t-num mew-pill-key">{{ ev.jira_key }}</span>
@@ -2192,13 +2278,14 @@ defineExpose({
           </div>
         </div>
 
-        <template v-if="eventWorkspaceMode === 'workspace'">
+        <template v-if="!isEnded && eventWorkspaceMode === 'workspace'">
           <div v-if="!switchableEvents.length" class="t-sm t-3" style="padding: 12px 0">
             本周期未自动拉取到事件。点击右上角「选择该项目事件」可直接调出该项目下的任意事件进行过会评审。
           </div>
 
           <div v-if="activeMeetingEventId" class="mew-embed-body">
             <ProjectEventRemediationPanel
+              ref="embeddedPanelRef"
               :key="`${currentProject.id}-${activeMeetingEventId}`"
               :project="currentProject"
               :selected-event-id="activeMeetingEventId"
@@ -2208,7 +2295,7 @@ defineExpose({
               v-model:workspace-tab="embeddedWorkspaceTab"
               embedded
               @detail-loaded="onEmbeddedEventDetailLoaded"
-              @select-event="(eid) => { if (eid) activeMeetingEventId = eid }"
+              @select-event="handleEmbeddedSelectEvent"
             />
           </div>
         </template>
@@ -2218,7 +2305,7 @@ defineExpose({
           :key="currentProject.id"
           :events="currentProject.meeting_events"
         >
-          <template #event-actions="{ event }">
+          <template v-if="!isEnded" #event-actions="{ event }">
             <button
               type="button"
               class="btn btn-sm btn-primary"

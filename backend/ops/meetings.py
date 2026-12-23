@@ -31,6 +31,7 @@ from .http import (
 from .models import Conclusion, CopiedReport, Meeting, MeetingDeletion, MinutesRevision, Project, ProjectEvent, Report
 from .projects import can_manage_project
 from .read import (
+    agenda_event_ids,
     meeting_detail,
     meeting_json,
     meeting_projects,
@@ -161,8 +162,18 @@ def meetings(request, data, pk=None):
     if "summary_ids" in data:
         require(not pk, "仅建会时可以复制总结")
         copy_to_meeting(m, data["summary_ids"])
+    # Apply the host's ordering after copying summaries. A stale selection
+    # rolls back the whole draft instead of leaving an automatic agenda.
+    if "initial_agenda" in data:
+        agenda = data["initial_agenda"]
+        require(not pk and isinstance(agenda, dict), "初始议程仅在建会时可填写，请检查议程格式")
+        edit_agenda(m, agenda)
+        m.save(update_fields=["agenda", "excluded_ids"])
     audit(request.user, "update" if pk else "create", m, before=before, after=meeting_json(m))
-    return meeting_detail(m), 200 if pk else 201
+    detail = meeting_detail(m)
+    if "initial_agenda" in data:
+        detail["initial_agenda_saved"] = True
+    return detail, 200 if pk else 201
 
 
 @endpoint("GET")
@@ -178,7 +189,8 @@ def edit_agenda(m, data):
     items, excluded = data.get("items"), data.get("excluded_ids", [])
     require(isinstance(items, list) and isinstance(excluded, list), "议程应为列表")
     selected = []
-    event_checks = []
+    previous = agenda_event_ids(m)
+    supplied = set()
     for row in items:
         require(isinstance(row, dict), "无效议程")
         pid = integer(row.get("project_id"), "project_id")
@@ -188,26 +200,52 @@ def edit_agenda(m, data):
             "议程用时应为 5 到 60 分钟的 5 的倍数",
         )
         entry = {"project_id": pid, "minutes": minutes}
-        if "event_ids" in row and row.get("event_ids") is not None:
+        if "event_ids" in row:
+            supplied.add(pid)
             raw_ev_ids = row.get("event_ids")
             require(isinstance(raw_ev_ids, list), "事件选择列表格式无效")
             ev_ids = list(dict.fromkeys(integer(eid, "event_id") for eid in raw_ev_ids))
             if ev_ids:
                 entry["event_ids"] = ev_ids
-                event_checks.append((pid, ev_ids))
         selected.append(entry)
     ids = [r["project_id"] for r in selected] + [
         integer(x, "excluded_ids") for x in excluded
     ]
+    locked_projects = {
+        p.pk: p
+        for p in Project.objects.select_for_update().select_related("group").filter(pk__in=ids)
+    }
     require(
-        len(set(ids)) == len(ids)
-        and len(list(Project.objects.select_for_update().filter(pk__in=ids).values_list("pk", flat=True))) == len(ids),
+        len(set(ids)) == len(ids) and len(locked_projects) == len(ids),
         "议程含无效或重复项目",
     )
-    for pid, ev_ids in event_checks:
-        found = set(ProjectEvent.objects.filter(project_id=pid, pk__in=ev_ids).values_list("pk", flat=True))
-        require(len(found) == len(ev_ids), "议程包含无效或不属于该项目的事件")
+    requested = {}
+    for entry in selected:
+        pid = entry["project_id"]
+        proj = locked_projects[pid]
+        is_event = proj.group_id and proj.group.kind == "events"
+        if entry.get("event_ids"):
+            require(is_event, "仅事件维护类项目支持指定事件")
+            requested[pid] = entry["event_ids"]
+        elif is_event and pid in previous and pid not in supplied:
+            # An unrelated duration/order edit must not clear a missing selection.
+            # Only an explicit [] opts back into the automatic period.
+            entry["event_ids"] = previous[pid]
+    if requested:
+        kept = valid_agenda_events(requested)
+        require(kept == requested, "议程包含无效或不属于该项目的事件")
     m.agenda, m.excluded_ids = selected, excluded
+
+
+def valid_agenda_events(selections):
+    """Validate project/event pairs in one query while holding project locks."""
+    if not selections:
+        return {}
+    all_ids = {eid for ids in selections.values() for eid in ids}
+    pairs = set(ProjectEvent.objects.select_for_update().filter(
+        project_id__in=selections, pk__in=all_ids,
+    ).values_list("project_id", "pk"))
+    return {pid: [eid for eid in ids if (pid, eid) in pairs] for pid, ids in selections.items()}
 
 
 def save_report(user, meeting, data):
@@ -294,19 +332,24 @@ def action(request, data, pk, op):
         locked_at = stamp(timezone.now())
         rows = meeting_projects(m)
         ids = [p["id"] for p in rows]
-        require(len(list(Project.objects.select_for_update().filter(pk__in=ids))) == len(ids), "项目状态已变化，请刷新", 409)
-        require(rows, "议程为空，请先加入项目")
-        prev_events = {
-            row["project_id"]: row["event_ids"]
-            for row in (m.agenda or [])
-            if isinstance(row, dict) and isinstance(row.get("event_ids"), list) and row["event_ids"]
+        locked_projects = {
+            p.pk: p
+            for p in Project.objects.select_for_update().select_related("group").filter(pk__in=ids)
         }
+        require(len(locked_projects) == len(ids), "项目状态已变化，请刷新", 409)
+        require(rows, "议程为空，请先加入项目")
+        surviving_events = valid_agenda_events({
+            pid: ids for pid, ids in agenda_event_ids(m).items()
+            if (proj := locked_projects.get(pid)) and proj.group_id and proj.group.kind == "events"
+        })
+        for pid, remaining in surviving_events.items():
+            require(remaining, f"「{locked_projects[pid].name}」指定事件已全部失效，请重新指定或确认按周期自动拉取", 409)
         m.agenda = [
             {
                 "project_id": p["id"],
                 "minutes": p["minutes"],
                 "locked_at": locked_at,
-                **({"event_ids": prev_events[p["id"]]} if p["id"] in prev_events else {}),
+                **({"event_ids": surviving_events[p["id"]]} if p["id"] in surviving_events else {}),
             }
             for p in rows
         ]

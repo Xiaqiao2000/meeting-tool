@@ -274,6 +274,12 @@ class WorkItemsTests(TestCase):
         })
         self.assertEqual([r["count"] for r in result["repeated_incidents"]], [2])
         self.assertEqual(len(result["repeated_incidents"][0]["projects"]), 2)
+        by_project = {p["id"]: p["event_ids"] for p in result["repeated_incidents"][0]["projects"]}
+        self.assertEqual(by_project[self.event_b.pk], [self.event_b.events.get().pk])
+        self.assertEqual(by_project[self.event_a.pk], list(
+            self.event_a.events.filter(occurred_at__gte=timezone.make_aware(datetime(2026, 1, 1)),
+                                       occurred_at__lte=timezone.now()).order_by("pk").values_list("pk", flat=True)
+        ))
         self.assertEqual([r["count"] for r in result["overdue_distribution"]], [1, 0, 1, 0])
         self.assertEqual([(r["assignee"], r["open"]) for r in result["load"]], [("owner", 2), ("peer", 1)])
         self.assertEqual(sum(result["health"].values()), 4)

@@ -521,6 +521,7 @@ export interface MeetingEvent extends ProjectEvent {
 export interface MeetingProject extends Project {
   meeting_events?: MeetingEvent[]
   selected_event_ids?: number[]
+  event_selection_invalid?: boolean
   milestones: Milestone[]
   todos: Todo[]
   stats: StatsSummary
@@ -601,6 +602,11 @@ export interface MeetingPreviewResponse {
   stats: StatsSummary
 }
 
+export interface MeetingAgenda {
+  items: Array<{ project_id: number; minutes: number; event_ids?: number[] }>
+  excluded_ids: number[]
+}
+
 export interface MeetingCreatePayload {
   kind: MeetingKind
   start_date: string
@@ -610,6 +616,7 @@ export interface MeetingCreatePayload {
   attendees: string[]
   title?: string
   summary_ids?: number[]
+  initial_agenda?: MeetingAgenda
 }
 
 export type ProjectTimelineEntry = Pick<Meeting, 'id' | 'kind' | 'title' | 'host' | 'start_date' | 'end_date' | 'scheduled_at'> & {
@@ -811,6 +818,7 @@ export interface WorkItem extends Todo {
   project_name?: string
   project_names?: string[]
   project_ids?: number[]
+  milestone_title?: string
   event_id?: number | null
   event_title?: string
   system?: string
@@ -1057,7 +1065,7 @@ export interface AnalyticsRemediationSummary {
 export interface AnalyticsRepeatedIncident {
   title: string
   count: number
-  projects: Array<{ id: number; name: string }>
+  projects: Array<{ id: number; name: string; event_ids?: number[] }>
 }
 
 export interface AnalyticsOverviewResponse {

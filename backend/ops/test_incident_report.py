@@ -3,12 +3,12 @@ from io import BytesIO
 from unittest.mock import patch
 
 from docx import Document
-from django.test import TestCase
+from django.test import RequestFactory, TestCase
 from django.utils import timezone
 
 from .incident_collector import store_incident
 from .test_jira_fixture import with_local_jira
-from .models import Milestone, Person, Project, ProjectGroup, RemediationJira, RemediationTask, Todo
+from .models import Audit, Milestone, Person, Project, ProjectGroup, RemediationJira, RemediationTask, Todo
 
 
 class IncidentReportLifecycleTests(TestCase):
@@ -59,6 +59,86 @@ class IncidentReportLifecycleTests(TestCase):
         self.assertEqual(data["report_stage"], "ai_checked")
         return data
 
+    def test_member_owner_can_prepare_report_and_tasks_but_cannot_review_or_publish(self):
+        from .incident_report import QUALITY_CRITERIA
+
+        path = f"{self.base}/remediation"
+        report = f"{self.base}/report"
+        self.client.force_login(self.sre)
+        data = self.patch_json(path, {"version": 0, "owner": self.member.username})
+        self.client.force_login(self.member)
+        data = self.patch_json(report, {"version": data["version"], "scenario": "确认延迟", "handling": "已恢复"})
+        self.assertTrue(data["can_manage"])
+        self.assertEqual(data["report_data"]["scenario"], "确认延迟")
+        self.post_json(path + "/tasks", {"title": "核对恢复记录", "assignee": self.member.username,
+                                         "plan": "short"}, 201)
+        data = self.client.get(path).json()
+        self.assertEqual(data["tasks"][0]["title"], "核对恢复记录")
+        data = self.post_json(report + "/sre-approve", {"version": data["version"], "auto_ai_review": False})
+        data = self.post_json(report + "/quality-review", {
+            "version": data["version"],
+            "items": [{"key": key, "answer": "na"} for key, _, _ in QUALITY_CRITERIA],
+        })
+        self.assertEqual(data["report_stage"], "ai_checked")
+        data = self.post_json(report + "/quality-review", {
+            "version": data["version"], "items": [{"key": "scenario_clear", "answer": True}],
+        })
+        self.assertFalse(data["can_group_review"])
+        for decision in ("approve", "reject"):
+            self.post_json(report + "/group-review", {
+                "version": data["version"], "decision": decision, "comment": "核对",
+                "participants": [self.sre.username, self.admin.username],
+            }, 403)
+        unchanged = self.client.get(path).json()
+        for field in ("version", "report_stage", "sre_group_review", "report_published_at", "quality_review"):
+            self.assertEqual(unchanged[field], data[field])
+        self.assertFalse(Audit.objects.filter(action="report_group_review").exists())
+
+        self.client.force_login(self.admin)
+        published = self.post_json(report + "/group-review", {"version": data["version"], "decision": "approve"})
+        self.assertTrue(published["can_group_review"])
+        self.assertEqual(published["report_stage"], "published")
+        self.assertEqual(published["sre_group_review"]["reviewer"], self.admin.username)
+        self.client.force_login(self.member)
+        draft = self.patch_json(report, {"version": published["version"], "scenario": "补充调查结果"})
+        self.assertEqual(draft["report_stage"], "draft")
+        self.assertIsNone(draft["report_published_at"])
+        self.assertTrue(draft["can_manage"])
+        self.assertFalse(draft["can_group_review"])
+
+    def test_final_review_uses_system_role_not_project_membership_or_legacy_admin(self):
+        data = self.checked_report()
+        path = f"{self.base}/report/group-review"
+        payload = {"version": data["version"], "decision": "reject", "comment": "请补充时间线"}
+        legacy = Person.objects.create(username="former_admin", role="admin")
+        self.client.force_login(legacy)
+        self.post_json(path, payload, 403)
+        reviewer = Person.objects.create(username="outside_sre", role="sre")
+        self.client.force_login(reviewer)
+        detail = self.client.get(f"{self.base}/remediation").json()
+        self.assertFalse(detail["can_manage"])
+        self.assertTrue(detail["can_group_review"])
+        self.patch_json(f"{self.base}/report", {"version": data["version"], "scenario": "编辑正文"}, 403)
+        rejected = self.post_json(path, payload)
+        self.assertEqual(rejected["report_stage"], "draft")
+        self.assertEqual(rejected["sre_group_review"]["reviewer"], reviewer.username)
+        self.assertEqual(Audit.objects.get(action="report_group_review").actor, reviewer.username)
+
+    def test_final_review_rechecks_actor_when_role_or_status_changed_during_request(self):
+        from .incident_report import group_review
+
+        data = self.checked_report()
+        for changes in ({"role": "member"}, {"is_active": False}):
+            with self.subTest(changes=changes):
+                req = RequestFactory().post(f"{self.base}/report/group-review", {
+                    "version": data["version"], "decision": "approve",
+                }, content_type="application/json")
+                req.user = self.sre
+                Person.objects.filter(pk=self.sre.pk).update(role="sre", is_active=True)
+                Person.objects.filter(pk=self.sre.pk).update(**changes)
+                self.assertEqual(group_review(req, self.event_proj.pk, self.ev.pk).status_code, 403)
+        self.assertFalse(Audit.objects.filter(action="report_group_review").exists())
+
     def test_scheduling_an_approved_plan_preserves_review_but_new_content_requires_review(self):
         self.client.force_login(self.sre)
         data = self.patch_json(f"{self.base}/report", {
@@ -96,10 +176,39 @@ class IncidentReportLifecycleTests(TestCase):
         self.assertEqual(same["report_stage"], "published")
         self.assertEqual(same["quality_review"]["items"][0]["reason"], "评审依据")
         self.patch_json(path, {"version": same["version"], "quality_items": [{"key": [], "answer": True}]}, 400)
-        # Non-blocking manual quality update keeps stage while updating the answer cleanly
-        updated = self.patch_json(path, {"version": same["version"], "quality_items": [{**answer, "answer": "na"}]})
-        self.assertEqual(updated["report_stage"], "published")
-        self.assertEqual(updated["quality_review"]["items"][0]["answer"], "na")
+        # A pre-upgrade client may echo the current answers, but cannot regrade a published revision.
+        self.patch_json(path, {"version": same["version"], "quality_items": [{**answer, "answer": "na"}]}, 400)
+        after = self.client.get(f"{self.base}/remediation").json()
+        for key in ("version", "report_stage", "quality_review", "report_published_at"):
+            self.assertEqual(after[key], same[key])
+
+    def test_ai_review_aggregates_answers_and_other_sections_before_reporting_success(self):
+        from .incident_report import QUALITY_CRITERIA, evaluate_report_quality
+
+        response = {
+            "items": [{"key": key, "answer": True, "passed": True} for key, _, _ in QUALITY_CRITERIA],
+            "extra_issues": ["分析过程缺失"],
+            "passed": True,
+            "summary": "已全部通过",
+        }
+        with (
+            patch("ops.incident_report._resolve_llm", return_value={"model": "synthetic"}),
+            patch("ops.incident_report._run_llm_json", return_value=response),
+            patch("ops.incident_report.model_selection.identity", return_value={}),
+        ):
+            result = evaluate_report_quality(self.sre, self.ev, {})
+            self.assertEqual(result["checked_by"], "ai")
+            self.assertEqual(result["score"], 5)
+            self.assertFalse(result["passed"])
+            self.assertEqual(result["status"], "failed")
+            self.assertIn("分析过程缺失", result["summary"])
+            self.assertNotIn("已全部通过", result["summary"])
+            response["items"][0]["passed"] = "false"
+            response["extra_issues"] = []
+            result = evaluate_report_quality(self.sre, self.ev, {})
+            self.assertEqual(result["score"], 4)
+            self.assertFalse(result["passed"])
+            self.assertFalse(result["items"][0]["passed"])
 
     def test_clean_str_formats_list_and_stringified_list_handling(self):
         from .incident_report import _clean_str
@@ -586,6 +695,300 @@ class IncidentReportLifecycleTests(TestCase):
         self.assertEqual(locked_proj_row["selected_event_ids"], [ev2.pk])
         self.assertEqual([e["id"] for e in locked_proj_row["meeting_events"]], [ev2.pk])
         self.assertTrue(Meeting.objects.filter(pk=created["id"]).exists())
+
+    def test_quality_review_guards_stage_permissions_version_and_unreviewed_fabrication(self):
+        outsider_sre = Person.objects.create(username="sre_outsider", first_name="旁听SRE", role="sre")
+        # 0. Ordinary member without manage/group-review permission gets 403
+        self.client.force_login(self.member)
+        self.post_json(
+            f"{self.base}/report/quality-review",
+            {"version": 0, "items": [{"key": "business_impact", "answer": "na"}]},
+            code=403,
+        )
+        # 1. Draft stage cannot be hijacked by outsider SRE or manager via quality-review
+        self.client.force_login(outsider_sre)
+        self.post_json(
+            f"{self.base}/report/quality-review",
+            {"version": 0, "items": [{"key": "business_impact", "answer": "na"}]},
+            code=400,
+        )
+        # Missing version is rejected with 409
+        self.client.force_login(self.sre)
+        self.post_json(
+            f"{self.base}/report/quality-review",
+            {"items": [{"key": "business_impact", "answer": "na"}]},
+            code=409,
+        )
+        # Manager saves valid content and runs sre-approve without auto AI review (sre_approved, empty quality_review)
+        detail = self.patch_json(
+            f"{self.base}/report",
+            {
+                "version": 0,
+                "scenario": "日终批处理阻塞告警",
+                "handling": "人工重试并验证恢复",
+                "short_plan_items": [{"title": "补充告警检查"}],
+                "long_plan_items": [],
+            },
+        )
+        detail = self.post_json(
+            f"{self.base}/report/sre-approve",
+            {"version": detail["version"], "auto_ai_review": False},
+        )
+        self.assertEqual(detail["report_stage"], "sre_approved")
+
+        # Uninvolved peer SRE cannot advance sre_approved via quality-review (403)
+        self.client.force_login(outsider_sre)
+        self.post_json(
+            f"{self.base}/report/quality-review",
+            {
+                "version": detail["version"],
+                "items": [
+                    {"key": "scenario_clear", "answer": True},
+                    {"key": "business_impact", "answer": "na"},
+                    {"key": "steps_clear", "answer": True},
+                    {"key": "one_click_recovery", "answer": "na"},
+                    {"key": "service_capability", "answer": "na"},
+                ],
+            },
+            code=403,
+        )
+
+        # Partial submission when quality_review is empty must be rejected (no fake 5/5)
+        self.client.force_login(self.sre)
+        self.post_json(
+            f"{self.base}/report/quality-review",
+            {"version": detail["version"], "items": [{"key": "business_impact", "answer": "na"}]},
+            code=400,
+        )
+        # Full 5-item submission succeeds and advances to ai_checked
+        detail = self.post_json(
+            f"{self.base}/report/quality-review",
+            {
+                "version": detail["version"],
+                "items": [
+                    {"key": "scenario_clear", "answer": True},
+                    {"key": "business_impact", "answer": "na"},
+                    {"key": "steps_clear", "answer": True},
+                    {"key": "one_click_recovery", "answer": False},
+                    {"key": "service_capability", "answer": "na"},
+                ],
+            },
+        )
+        self.assertEqual(detail["report_stage"], "ai_checked")
+        self.assertEqual(detail["quality_review"]["score"], 4)
+        self.assertFalse(detail["quality_review"]["passed"])
+
+        # After publish, quality-review cannot overwrite published report
+        self.client.force_login(self.peer_sre)
+        detail = self.post_json(
+            f"{self.base}/report/group-review",
+            {"version": detail["version"], "decision": "approve", "comment": "评审通过"},
+        )
+        self.assertEqual(detail["report_stage"], "published")
+        self.post_json(
+            f"{self.base}/report/quality-review",
+            {"version": detail["version"], "items": [{"key": "one_click_recovery", "answer": True}]},
+            code=400,
+        )
+
+    def test_patch_report_preserves_extra_issues_and_does_not_rehydrate_invalidated_quality(self):
+        self.client.force_login(self.sre)
+        five_yes = [
+            {"key": k, "index": idx, "label": lbl, "answer": True, "passed": True, "reason": "AI核验通过", "suggestion": ""}
+            for k, idx, lbl in (
+                ("scenario_clear", 1, "场景"),
+                ("business_impact", 2, "影响"),
+                ("steps_clear", 3, "步骤"),
+                ("one_click_recovery", 4, "一键恢复"),
+                ("service_capability", 5, "服务化"),
+            )
+        ]
+        detail = self.patch_json(
+            f"{self.base}/report",
+            {"version": 0, "scenario": "原始场景", "handling": "原始处置"},
+        )
+        with patch(
+            "ops.incident_report.evaluate_report_quality",
+            return_value={
+                "status": "failed",
+                "passed": False,
+                "score": 5,
+                "max_score": 5,
+                "checked_at": "2026-12-23T01:00:00Z",
+                "summary": "存在额外缺项",
+                "extra_issues": ["缺少耗时口径"],
+                "items": five_yes,
+            },
+        ):
+            detail = self.post_json(
+                f"{self.base}/report/sre-approve",
+                {"version": detail["version"], "auto_ai_review": True},
+            )
+        self.assertFalse(detail["quality_review"]["passed"])
+        # Saving with unchanged quality_items must not mark manually_adjusted or flip passed=True
+        same = self.patch_json(
+            f"{self.base}/report",
+            {
+                "version": detail["version"],
+                "quality_items": [{"key": row["key"], "answer": True} for row in five_yes],
+            },
+        )
+        self.assertFalse(same["quality_review"].get("manually_adjusted"))
+        self.assertFalse(same["quality_review"]["passed"])
+        self.assertEqual(same["quality_review"]["status"], "failed")
+
+        # Both clients must respect other outstanding sections. Only explicit quality changes may regrade.
+        revised = [{"key": "one_click_recovery", "answer": "na"}]
+        self.patch_json(f"{self.base}/report", {"version": same["version"], "quality_items": revised}, 400)
+        same = self.post_json(f"{self.base}/report/quality-review", {
+            "version": same["version"], "items": revised,
+        })
+        self.assertEqual(same["quality_review"]["score"], 5)
+        self.assertEqual(same["quality_review"]["extra_issues"], ["缺少耗时口径"])
+        self.assertFalse(same["quality_review"]["passed"])
+        self.assertEqual(same["quality_review"]["status"], "failed")
+        self.assertNotIn("已达标", same["quality_review"]["summary"])
+
+        # Changing report content invalidates review and must not write stale quality_items back
+        edited = self.patch_json(
+            f"{self.base}/report",
+            {
+                "version": same["version"],
+                "scenario": "更新后的场景说明",
+                "quality_items": [{"key": row["key"], "answer": True} for row in five_yes],
+            },
+        )
+        self.assertEqual(edited["report_stage"], "draft")
+        self.assertEqual(edited["quality_review"], {})
+        md_text = self.client.get(f"{self.base}/report/export?format=md").content.decode("utf-8")
+        self.assertIn("待 AI 质量复核", md_text)
+
+    def test_deleted_selected_events_and_group_switch_do_not_deadlock_agenda_or_lock_ghost_ids(self):
+        from .models import Meeting, ProjectEvent, ProjectGroup
+        ev2 = ProjectEvent.objects.create(
+            project=self.event_proj,
+            title="将被删除的事件",
+            recorder=self.sre,
+            occurred_at=timezone.now() - timedelta(days=30),
+        )
+        ev3 = ProjectEvent.objects.create(
+            project=self.event_proj,
+            title="保留的指定事件",
+            recorder=self.sre,
+            occurred_at=timezone.now() - timedelta(days=25),
+        )
+        std_group = ProjectGroup.objects.create(name="标准项目组", kind="standard", order=20)
+        std_proj = Project.objects.create(name="普通项目", reporter=self.sre, group=std_group)
+        today = timezone.localdate()
+        self.client.force_login(self.sre)
+        created = self.post_json(
+            "/api/meetings",
+            {
+                "kind": "week",
+                "title": "删除指定事件回归会",
+                "start_date": str(today - timedelta(days=6)),
+                "end_date": str(today),
+                "scheduled_at": timezone.now().isoformat(),
+                "place": "2706",
+                "attendees": [self.sre.username],
+            },
+            code=201,
+        )
+        # Non-event project rejects event_ids
+        self.post_json(
+            f"/api/meetings/{created['id']}/agenda",
+            {
+                "version": created["version"],
+                "items": [{"project_id": std_proj.pk, "minutes": 5, "event_ids": [ev2.pk]}],
+                "excluded_ids": [],
+            },
+            code=400,
+        )
+        # Select ev2 and ev3, then delete ev2 externally
+        updated = self.post_json(
+            f"/api/meetings/{created['id']}/agenda",
+            {
+                "version": created["version"],
+                "items": [{"project_id": self.event_proj.pk, "minutes": 10, "event_ids": [ev2.pk, ev3.pk]}],
+                "excluded_ids": [],
+            },
+        )
+        ev2.delete()
+        refreshed = self.client.get(f"/api/meetings/{created['id']}").json()
+        proj_row = next(p for p in refreshed["projects"] if p["id"] == self.event_proj.pk)
+        self.assertEqual(proj_row["selected_event_ids"], [ev3.pk])
+        self.assertEqual([e["id"] for e in proj_row["meeting_events"]], [ev3.pk])
+
+        # Locking strips deleted ev2 from m.agenda and preserves surviving ev3
+        locked = self.post_json(f"/api/meetings/{created['id']}/lock", {"version": refreshed["version"]})
+        m_db = Meeting.objects.get(pk=created["id"])
+        row_db = next(r for r in m_db.agenda if r["project_id"] == self.event_proj.pk)
+        self.assertEqual(row_db.get("event_ids"), [ev3.pk])
+        locked_row = next(p for p in locked["projects"] if p["id"] == self.event_proj.pk)
+        self.assertEqual(locked_row["selected_event_ids"], [ev3.pk])
+
+
+    def test_creating_a_meeting_with_stale_pins_cannot_leave_an_automatic_agenda(self):
+        from .models import Meeting
+
+        self.client.force_login(self.sre)
+        today = timezone.localdate()
+        row = {"project_id": self.event_proj.pk, "minutes": 15, "event_ids": [self.ev.pk + 1000]}
+        payload = {
+            "kind": "week", "title": "建会时核对事件", "start_date": str(today - timedelta(days=6)),
+            "end_date": str(today), "attendees": [self.sre.username],
+            "initial_agenda": {"items": [row], "excluded_ids": []},
+        }
+        self.post_json("/api/meetings", payload, 400)
+        self.assertFalse(Meeting.objects.filter(title=payload["title"]).exists())
+        row["event_ids"] = [self.ev.pk, self.ev.pk]
+        response = self.post_json("/api/meetings", payload, 201)
+        self.assertTrue(response["initial_agenda_saved"])
+        self.assertEqual(response["projects"][0]["selected_event_ids"], [self.ev.pk])
+        self.assertEqual(response["projects"][0]["minutes"], 15)
+        self.assertEqual(Meeting.objects.filter(title=payload["title"]).count(), 1)
+
+    def test_deleted_last_pin_requires_an_explicit_selection_before_lock(self):
+        from .models import ProjectEvent
+        self.client.force_login(self.sre)
+        today = timezone.localdate()
+        picked = ProjectEvent.objects.create(project=self.event_proj, title="原指定事件", recorder=self.sre,
+                                             occurred_at=timezone.now() - timedelta(days=30))
+        other = ProjectEvent.objects.create(project=self.event_proj, title="本期其他事件", recorder=self.sre,
+                                            occurred_at=timezone.now() - timedelta(days=1))
+        meeting = self.post_json("/api/meetings", {
+            "kind": "week", "title": "指定事件失效", "start_date": str(today - timedelta(days=6)),
+            "end_date": str(today), "scheduled_at": timezone.now().isoformat(), "place": "测试",
+            "attendees": [self.sre.username],
+        }, 201)
+        path = f"/api/meetings/{meeting['id']}"
+        item = {"project_id": self.event_proj.pk, "minutes": 10}
+
+        def project(response):
+            return next(p for p in response["projects"] if p["id"] == self.event_proj.pk)
+
+        def agenda(current, **selection):
+            return self.post_json(path + "/agenda", {
+                "version": current["version"], "items": [{**item, **selection}],
+            })
+
+        saved = agenda(meeting, event_ids=[picked.pk])
+        self.assertEqual(project(saved)["selected_event_ids"], [picked.pk])
+        picked.delete()
+        stale = self.client.get(path).json()
+        self.assertTrue(project(stale)["event_selection_invalid"])
+        self.assertEqual(project(stale)["meeting_events"], [])
+        self.post_json(path + "/lock", {"version": saved["version"]}, 409)
+        moved = agenda(stale, minutes=15)
+        self.assertEqual(project(moved)["minutes"], 15)
+        self.assertTrue(project(moved)["event_selection_invalid"])
+        self.assertEqual(project(moved)["meeting_events"], [])
+        self.post_json(path + "/lock", {"version": moved["version"]}, 409)
+        restored = agenda(moved, event_ids=[])
+        self.assertFalse(project(restored).get("event_selection_invalid"))
+        self.assertIn(other.pk, [e["id"] for e in project(restored)["meeting_events"]])
+        locked = self.post_json(path + "/lock", {"version": restored["version"]})
+        self.assertEqual(locked["status"], "locked")
 
 
 class ProjectOneClickSummaryTests(TestCase):

@@ -9,13 +9,23 @@ import type {
   AnalyticsLoadItem,
   AnalyticsOverviewResponse,
   AnalyticsProjectItem,
+  AnalyticsRepeatedIncident,
   ProjectHealthLevel,
   WorkItem
 } from '@/api/types'
 import { useClientPagination } from '@/composables/useClientPagination'
 import { useAppStore } from '@/stores/app'
-import { beijingTodayIso } from '@/utils/dateRangeFilter'
 import { calcRate, priorityLabel, priorityTagClass, shortDate, todoStatusMeta } from '@/utils/format'
+import {
+  beijingTodayIso,
+  isWorkItemBlocked,
+  isWorkItemDone,
+  isWorkItemDueSoon,
+  isWorkItemNormalOpen,
+  isWorkItemOverdue,
+  workItemDueDate,
+  workItemPriorityRank
+} from '@/utils/workItemStatus'
 
 type TableHealthFilter = '' | 'abnormal' | ProjectHealthLevel
 
@@ -230,44 +240,30 @@ const maxLoadOpen = computed(() => {
 // ==================== 原地展开任务明细（取消跳转到项目页/待办页） ====================
 type InlineTaskFilter = 'all' | 'open' | 'overdue' | 'blocked' | 'due_soon' | 'normal' | 'done'
 
-const todayIso = computed(() => beijingTodayIso())
-
-function addDaysIso(isoDate: string, days: number): string {
-  const parts = isoDate.split('-').map(Number)
-  if (parts.length !== 3 || parts.some(Number.isNaN)) return isoDate
-  const d = new Date(Date.UTC(parts[0]!, parts[1]! - 1, parts[2]! + days))
-  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`
-}
-
-const dueSoonEndIso = computed(() => addDaysIso(todayIso.value, 3))
+const todayIso = computed(() => activeAnalytics.value?.as_of || beijingTodayIso())
 
 function workDueOf(w: WorkItem): string | null {
-  return w.end_date || w.due_date || null
+  return workItemDueDate(w)
 }
 
 function isWorkDone(w: WorkItem): boolean {
-  return w.status === 'done'
+  return isWorkItemDone(w)
 }
 
 function isWorkOverdue(w: WorkItem): boolean {
-  if (isWorkDone(w)) return false
-  if (w.overdue) return true
-  const due = workDueOf(w)
-  return Boolean(due && due < todayIso.value)
+  return isWorkItemOverdue(w, todayIso.value)
 }
 
 function isWorkBlocked(w: WorkItem): boolean {
-  return !isWorkDone(w) && Boolean(w.block_reason && w.block_reason.trim())
+  return isWorkItemBlocked(w)
 }
 
 function isWorkDueSoon(w: WorkItem): boolean {
-  if (isWorkDone(w) || isWorkOverdue(w)) return false
-  const due = workDueOf(w)
-  return Boolean(due && due >= todayIso.value && due <= dueSoonEndIso.value)
+  return isWorkItemDueSoon(w, todayIso.value)
 }
 
 function isWorkNormalOpen(w: WorkItem): boolean {
-  return !isWorkDone(w) && !isWorkOverdue(w) && !isWorkBlocked(w) && !isWorkDueSoon(w)
+  return isWorkItemNormalOpen(w, todayIso.value)
 }
 
 function workStatusBadge(w: WorkItem): { label: string; cls: string } {
@@ -282,7 +278,7 @@ function workStatusBadge(w: WorkItem): { label: string; cls: string } {
 function workKindLabel(kind: WorkItem['item_kind']): string {
   if (kind === 'short_remediation') return '短期整改'
   if (kind === 'long_remediation') return '长期整改'
-  return '待办'
+  return '普通待办'
 }
 
 function summarizeTasks(list: WorkItem[]) {
@@ -304,13 +300,7 @@ function summarizeTasks(list: WorkItem[]) {
 }
 
 function filterTasksByMode(list: WorkItem[], mode: InlineTaskFilter): WorkItem[] {
-  const rank = (w: WorkItem) => {
-    if (isWorkOverdue(w)) return 0
-    if (isWorkBlocked(w)) return 1
-    if (isWorkDueSoon(w)) return 2
-    if (!isWorkDone(w)) return 3
-    return 4
-  }
+  const refDay = todayIso.value
   return list
     .filter((w) => {
       if (mode === 'open') return !isWorkDone(w)
@@ -322,7 +312,11 @@ function filterTasksByMode(list: WorkItem[], mode: InlineTaskFilter): WorkItem[]
       return true
     })
     .slice()
-    .sort((a, b) => rank(a) - rank(b) || (workDueOf(a) || '9999-12-31').localeCompare(workDueOf(b) || '9999-12-31'))
+    .sort(
+      (a, b) =>
+        workItemPriorityRank(a, refDay) - workItemPriorityRank(b, refDay) ||
+        (workDueOf(a) || '9999-12-31').localeCompare(workDueOf(b) || '9999-12-31')
+    )
 }
 
 // 项目健康度明细原地展开状态（Req 4）
@@ -331,19 +325,27 @@ const projectTaskFilter = reactive<Record<number, InlineTaskFilter>>({})
 const projectTasksCache = reactive<Record<number, WorkItem[]>>({})
 const projectTasksLoading = reactive<Record<number, boolean>>({})
 const projectTasksError = reactive<Record<number, string>>({})
+let inlineCacheEpoch = 0
 
 async function ensureProjectTasks(projectId: number, force = false) {
   if (!force && projectTasksCache[projectId]) return
   if (projectTasksLoading[projectId]) return
+  const reqUid = currentUserId.value
+  const epoch = inlineCacheEpoch
+  if (!reqUid) return
   projectTasksLoading[projectId] = true
   projectTasksError[projectId] = ''
   try {
     const rows = await api.listWorkItems({ scope: 'all', project_id: projectId })
+    if (unmounted || epoch !== inlineCacheEpoch || currentUserId.value !== reqUid) return
     projectTasksCache[projectId] = Array.isArray(rows) ? rows : []
   } catch (err) {
+    if (unmounted || epoch !== inlineCacheEpoch || currentUserId.value !== reqUid) return
     projectTasksError[projectId] = err instanceof ApiError && err.message ? err.message : '加载项目待办失败'
   } finally {
-    projectTasksLoading[projectId] = false
+    if (!unmounted && epoch === inlineCacheEpoch) {
+      projectTasksLoading[projectId] = false
+    }
   }
 }
 
@@ -372,15 +374,22 @@ async function ensureMemberTasks(assignee: string, force = false) {
   if (!assignee) return
   if (!force && memberTasksCache[assignee]) return
   if (memberTasksLoading[assignee]) return
+  const reqUid = currentUserId.value
+  const epoch = inlineCacheEpoch
+  if (!reqUid) return
   memberTasksLoading[assignee] = true
   memberTasksError[assignee] = ''
   try {
     const rows = await api.listWorkItems({ scope: 'all', assignee })
+    if (unmounted || epoch !== inlineCacheEpoch || currentUserId.value !== reqUid) return
     memberTasksCache[assignee] = Array.isArray(rows) ? rows : []
   } catch (err) {
+    if (unmounted || epoch !== inlineCacheEpoch || currentUserId.value !== reqUid) return
     memberTasksError[assignee] = err instanceof ApiError && err.message ? err.message : '加载成员待办失败'
   } finally {
-    memberTasksLoading[assignee] = false
+    if (!unmounted && epoch === inlineCacheEpoch) {
+      memberTasksLoading[assignee] = false
+    }
   }
 }
 
@@ -414,19 +423,37 @@ function onMemberHoverEnd(assignee: string) {
 // 逾期事项分布 / 长期未更新项目 / 事件整改清单 / 重复故障 原地展开（Req 8）
 const overdueInlineOpen = ref(false)
 const overdueInlineLoading = ref(false)
+const overdueInlineLoaded = ref(false)
+const overdueInlineError = ref('')
 const overdueInlineItems = ref<WorkItem[]>([])
+
+async function loadOverdueInline(force = false) {
+  if (!force && overdueInlineLoaded.value) return
+  if (overdueInlineLoading.value) return
+  const reqUid = currentUserId.value
+  const epoch = inlineCacheEpoch
+  if (!reqUid) return
+  overdueInlineLoading.value = true
+  overdueInlineError.value = ''
+  try {
+    const rows = await api.listWorkItems({ scope: 'all', filter: 'overdue' })
+    if (unmounted || epoch !== inlineCacheEpoch || currentUserId.value !== reqUid) return
+    overdueInlineItems.value = Array.isArray(rows) ? rows : []
+    overdueInlineLoaded.value = true
+  } catch (err) {
+    if (unmounted || epoch !== inlineCacheEpoch || currentUserId.value !== reqUid) return
+    overdueInlineError.value = err instanceof ApiError && err.message ? err.message : '加载逾期清单失败'
+  } finally {
+    if (!unmounted && epoch === inlineCacheEpoch) {
+      overdueInlineLoading.value = false
+    }
+  }
+}
 
 async function toggleOverdueInline() {
   overdueInlineOpen.value = !overdueInlineOpen.value
   if (!overdueInlineOpen.value) return
-  if (overdueInlineItems.value.length > 0 || overdueInlineLoading.value) return
-  overdueInlineLoading.value = true
-  try {
-    const rows = await api.listWorkItems({ scope: 'all', filter: 'overdue' })
-    overdueInlineItems.value = Array.isArray(rows) ? rows : []
-  } finally {
-    overdueInlineLoading.value = false
-  }
+  await loadOverdueInline(false)
 }
 
 const expandedStaleIds = ref<Set<number>>(new Set())
@@ -442,7 +469,29 @@ function toggleStaleProjectExpand(projectId: number) {
 
 const remediationInlineKind = ref<'short_remediation' | 'long_remediation' | null>(null)
 const remediationInlineCache = reactive<Record<string, WorkItem[]>>({})
+const remediationInlineError = reactive<Record<string, string>>({})
 const remediationInlineLoading = ref(false)
+
+async function loadRemediationInline(kind: 'short_remediation' | 'long_remediation', force = false) {
+  if (!force && remediationInlineCache[kind]) return
+  const reqUid = currentUserId.value
+  const epoch = inlineCacheEpoch
+  if (!reqUid) return
+  remediationInlineLoading.value = true
+  remediationInlineError[kind] = ''
+  try {
+    const rows = await api.listWorkItems({ scope: 'all', kind })
+    if (unmounted || epoch !== inlineCacheEpoch || currentUserId.value !== reqUid) return
+    remediationInlineCache[kind] = Array.isArray(rows) ? rows : []
+  } catch (err) {
+    if (unmounted || epoch !== inlineCacheEpoch || currentUserId.value !== reqUid) return
+    remediationInlineError[kind] = err instanceof ApiError && err.message ? err.message : '加载整改清单失败'
+  } finally {
+    if (!unmounted && epoch === inlineCacheEpoch && remediationInlineKind.value === kind) {
+      remediationInlineLoading.value = false
+    }
+  }
+}
 
 async function toggleRemediationInline(kind: 'short_remediation' | 'long_remediation') {
   if (remediationInlineKind.value === kind) {
@@ -450,25 +499,40 @@ async function toggleRemediationInline(kind: 'short_remediation' | 'long_remedia
     return
   }
   remediationInlineKind.value = kind
-  if (remediationInlineCache[kind]) return
-  remediationInlineLoading.value = true
-  try {
-    const rows = await api.listWorkItems({ scope: 'all', kind })
-    remediationInlineCache[kind] = Array.isArray(rows) ? rows : []
-  } finally {
-    remediationInlineLoading.value = false
-  }
+  await loadRemediationInline(kind, false)
 }
 
-const expandedIncidentProjKey = ref<string | null>(null)
-function toggleIncidentProjectExpand(key: string, projectId: number) {
-  if (expandedIncidentProjKey.value === key) {
-    expandedIncidentProjKey.value = null
+// Use the incident group and project, since refreshing can reorder groups.
+const expandedIncident = ref<{ title: string; projectId: number } | null>(null)
+function toggleIncidentProjectExpand(title: string, projectId: number) {
+  const current = expandedIncident.value
+  if (current?.title === title && current.projectId === projectId) {
+    expandedIncident.value = null
     return
   }
-  expandedIncidentProjKey.value = key
+  expandedIncident.value = { title, projectId }
   void ensureProjectTasks(projectId)
 }
+
+function incidentProjectTasksView(proj: AnalyticsRepeatedIncident['projects'][number]) {
+  const rows = projectTasksCache[proj.id] || []
+  // Only an older response *without* a scope may fall back to project-wide tasks.
+  const allowed = Array.isArray(proj.event_ids)
+    ? new Set(proj.event_ids.filter((id) => Number.isInteger(id) && id > 0))
+    : null
+  const tasks = allowed
+    ? rows.filter((t) => t.item_kind !== 'todo' && t.event_id != null && allowed.has(t.event_id))
+    : rows
+  return { tasks: filterTasksByMode(tasks, 'all'), scopedToEvents: allowed !== null }
+}
+
+const expandedIncidentView = computed(() => {
+  const current = expandedIncident.value
+  if (!current) return null
+  const incident = activeAnalytics.value?.repeated_incidents.find((row) => row.title === current.title)
+  const project = incident?.projects?.find((row) => row.id === current.projectId)
+  return project ? { ...current, name: project.name, ...incidentProjectTasksView(project) } : null
+})
 
 // ==================== 逾期事项分布 ====================
 const overdueBuckets = computed(() => activeAnalytics.value?.overdue_distribution || [])
@@ -525,6 +589,44 @@ let loadSeq = 0
 let unmounted = false
 let activeController: AbortController | null = null
 
+function resetInlineCaches() {
+  inlineCacheEpoch += 1
+  overdueInlineItems.value = []
+  overdueInlineLoaded.value = false
+  overdueInlineLoading.value = false
+  overdueInlineError.value = ''
+  remediationInlineLoading.value = false
+  for (const k of Object.keys(projectTasksCache)) delete projectTasksCache[Number(k)]
+  for (const k of Object.keys(projectTasksLoading)) delete projectTasksLoading[Number(k)]
+  for (const k of Object.keys(projectTasksError)) delete projectTasksError[Number(k)]
+  for (const k of Object.keys(memberTasksCache)) delete memberTasksCache[k]
+  for (const k of Object.keys(memberTasksLoading)) delete memberTasksLoading[k]
+  for (const k of Object.keys(memberTasksError)) delete memberTasksError[k]
+  for (const k of Object.keys(remediationInlineCache)) delete remediationInlineCache[k]
+  for (const k of Object.keys(remediationInlineError)) delete remediationInlineError[k]
+}
+
+function refreshExpandedInlineViews() {
+  const projectIdsToRefresh = new Set<number>([
+    ...expandedProjectIds.value,
+    ...expandedStaleIds.value
+  ])
+  if (expandedIncidentView.value) projectIdsToRefresh.add(expandedIncidentView.value.projectId)
+  else expandedIncident.value = null
+  for (const pid of projectIdsToRefresh) {
+    void ensureProjectTasks(pid, true)
+  }
+  for (const uid of expandedMemberIds.value) {
+    void ensureMemberTasks(uid, true)
+  }
+  if (overdueInlineOpen.value) {
+    void loadOverdueInline(true)
+  }
+  if (remediationInlineKind.value) {
+    void loadRemediationInline(remediationInlineKind.value, true)
+  }
+}
+
 function clearSnapshot() {
   analytics.value = null
   snapshotUserId.value = ''
@@ -534,12 +636,9 @@ function clearSnapshot() {
   expandedMemberIds.value = new Set()
   expandedStaleIds.value = new Set()
   overdueInlineOpen.value = false
-  overdueInlineItems.value = []
   remediationInlineKind.value = null
-  expandedIncidentProjKey.value = null
-  for (const k of Object.keys(projectTasksCache)) delete projectTasksCache[Number(k)]
-  for (const k of Object.keys(memberTasksCache)) delete memberTasksCache[k]
-  for (const k of Object.keys(remediationInlineCache)) delete remediationInlineCache[k]
+  expandedIncident.value = null
+  resetInlineCaches()
   projectPager.resetPage()
 }
 
@@ -590,6 +689,8 @@ async function loadAnalytics(silent = false) {
     snapshotUserId.value = reqUid
     errorMsg.value = ''
     staleWarning.value = ''
+    resetInlineCaches()
+    refreshExpandedInlineViews()
   } catch (err) {
     if (unmounted || seq !== loadSeq || controller.signal.aborted) return
     const msg =
@@ -1362,6 +1463,10 @@ onBeforeUnmount(() => {
 
           <div v-if="overdueInlineOpen" class="ap-card-inline-box">
             <div v-if="overdueInlineLoading" class="t-xs t-3">正在加载逾期清单…</div>
+            <div v-else-if="overdueInlineError" class="flex items-center justify-between gap-2">
+              <span class="t-xs t-error">{{ overdueInlineError }}</span>
+              <button type="button" class="btn btn-sm" @click="loadOverdueInline(true)">重试</button>
+            </div>
             <div v-else-if="overdueInlineItems.length === 0" class="t-xs t-3">暂无逾期未完成事项</div>
             <div v-else class="ap-inline-list">
               <div
@@ -1416,6 +1521,10 @@ onBeforeUnmount(() => {
               </button>
               <div v-if="expandedStaleIds.has(sp.id)" class="ap-card-inline-box">
                 <div v-if="projectTasksLoading[sp.id]" class="t-xs t-3">正在加载待办…</div>
+                <div v-else-if="projectTasksError[sp.id]" class="flex items-center justify-between gap-2">
+                  <span class="t-xs t-error">{{ projectTasksError[sp.id] }}</span>
+                  <button type="button" class="btn btn-sm" @click="ensureProjectTasks(sp.id, true)">重试</button>
+                </div>
                 <div
                   v-else-if="filterTasksByMode(projectTasksCache[sp.id] || [], 'open').length === 0"
                   class="t-xs t-3"
@@ -1539,6 +1648,19 @@ onBeforeUnmount(() => {
             </div>
             <div v-if="remediationInlineLoading" class="t-xs t-3">正在加载整改清单…</div>
             <div
+              v-else-if="remediationInlineError[remediationInlineKind]"
+              class="flex items-center justify-between gap-2"
+            >
+              <span class="t-xs t-error">{{ remediationInlineError[remediationInlineKind] }}</span>
+              <button
+                type="button"
+                class="btn btn-sm"
+                @click="loadRemediationInline(remediationInlineKind, true)"
+              >
+                重试
+              </button>
+            </div>
+            <div
               v-else-if="(remediationInlineCache[remediationInlineKind] || []).length === 0"
               class="t-xs t-3"
             >
@@ -1581,8 +1703,8 @@ onBeforeUnmount(() => {
           </div>
           <div v-else class="incident-list">
             <div
-              v-for="(inc, idx) in activeAnalytics.repeated_incidents"
-              :key="`${inc.title}-${idx}`"
+              v-for="inc in activeAnalytics.repeated_incidents"
+              :key="inc.title"
               class="incident-item"
             >
               <div class="inc-top">
@@ -1598,35 +1720,58 @@ onBeforeUnmount(() => {
                   :key="proj.id"
                   type="button"
                   class="inc-proj-btn"
-                  @click="toggleIncidentProjectExpand(`${idx}-${proj.id}`, proj.id)"
+                  @click="toggleIncidentProjectExpand(inc.title, proj.id)"
                 >
-                  {{ proj.name }} {{ expandedIncidentProjKey === `${idx}-${proj.id}` ? '▴' : '▾' }}
+                  {{ proj.name }} {{ expandedIncident?.title === inc.title && expandedIncident.projectId === proj.id ? '▴' : '▾' }}
                 </button>
               </div>
-              <div
-                v-for="proj in inc.projects || []"
-                :key="`exp-${idx}-${proj.id}`"
-              >
-                <div v-if="expandedIncidentProjKey === `${idx}-${proj.id}`" class="ap-card-inline-box mt-2">
-                  <div v-if="projectTasksLoading[proj.id]" class="t-xs t-3">正在加载「{{ proj.name }}」整改状态…</div>
+              <div v-if="expandedIncidentView?.title === inc.title" class="ap-card-inline-box mt-2">
+                <div v-if="projectTasksLoading[expandedIncidentView.projectId]" class="t-xs t-3">正在加载「{{ expandedIncidentView.name }}」关联任务…</div>
+                <div v-else-if="projectTasksError[expandedIncidentView.projectId]" class="flex items-center justify-between gap-2">
+                  <span class="t-xs t-error">{{ projectTasksError[expandedIncidentView.projectId] }}</span>
+                  <button type="button" class="btn btn-sm" @click="ensureProjectTasks(expandedIncidentView.projectId, true)">重试</button>
+                </div>
+                <template v-else>
                   <div
-                    v-else-if="filterTasksByMode(projectTasksCache[proj.id] || [], 'all').length === 0"
+                    v-if="!expandedIncidentView.scopedToEvents"
+                    class="t-xs t-3 mb-2"
+                  >
+                    未提供事件明细范围，以下展示「{{ expandedIncidentView.name }}」项目范围全部任务（含历史普通待办）
+                  </div>
+                  <div
+                    v-if="expandedIncidentView.tasks.length === 0"
                     class="t-xs t-3"
                   >
-                    暂无关联整改任务
+                    {{
+                      expandedIncidentView.scopedToEvents
+                        ? '该重复故障在此项目下暂无关联整改任务'
+                        : '该项目下暂无待办或整改任务'
+                    }}
                   </div>
                   <div v-else class="ap-inline-list">
                     <div
-                      v-for="task in filterTasksByMode(projectTasksCache[proj.id] || [], 'all').slice(0, 8)"
-                      :key="`inc-${task.id}`"
+                      v-for="task in expandedIncidentView.tasks.slice(0, 8)"
+                      :key="`inc-${task.item_kind}-${task.id}`"
                       class="ap-inline-task"
                     >
                       <span class="tag ap-mini-tag" :class="workStatusBadge(task).cls">{{ workStatusBadge(task).label }}</span>
+                      <span class="tag tag-default ap-mini-tag">{{ workKindLabel(task.item_kind) }}</span>
                       <span class="ap-task-title" :title="task.title">{{ task.title }}</span>
                       <span class="t-xs t-2">{{ task.assignee_name || store.personName(task.assignee) }}</span>
                     </div>
+                    <div
+                      v-if="expandedIncidentView.tasks.length > 8"
+                      class="t-xs t-3"
+                      style="padding-top: 4px"
+                    >
+                      {{
+                        expandedIncidentView.scopedToEvents
+                          ? `仅展示该故障前 8 项整改任务（共 ${expandedIncidentView.tasks.length} 项）`
+                          : `仅展示该项目前 8 项任务（共 ${expandedIncidentView.tasks.length} 项）`
+                      }}
+                    </div>
                   </div>
-                </div>
+                </template>
               </div>
             </div>
           </div>

@@ -76,6 +76,7 @@ const store = useAppStore()
 const route = useRoute()
 const router = useRouter()
 const recordModalsRef = ref<InstanceType<typeof ProjectEventRecordModals> | null>(null)
+const reportWorkspaceRef = ref<InstanceType<typeof IncidentReportWorkspace> | null>(null)
 
 const canCreateEvent = computed(() => store.canCreateEvent(props.project))
 const canEditCollectedOccurredAt = computed(() =>
@@ -1440,12 +1441,10 @@ function openEventDetail(eventId: number) {
 }
 
 function backToList() {
-  resetDetailEditors()
   emit('select-event', null)
 }
 
 function jumpToLinkedProject(refItem: EventRemediationProjectRef) {
-  resetDetailEditors()
   emit('jump-project-event', refItem)
 }
 
@@ -1593,6 +1592,10 @@ onBeforeUnmount(() => {
   ++listReqSeq
   ++detailReqSeq
   if (offSync) offSync()
+})
+
+defineExpose({
+  hasUnsavedDraft: () => Boolean(reportWorkspaceRef.value?.hasUnsavedDraft?.() || hasAnyOpenPlanEditor.value)
 })
 </script>
 
@@ -2001,6 +2004,7 @@ onBeforeUnmount(() => {
         <!-- 工作区一：7 步事件报告 + 5 项质量评价 + SRE 群体评审 -->
         <IncidentReportWorkspace
           v-show="detailWorkspaceTab === 'report'"
+          ref="reportWorkspaceRef"
           :key="detail.event.id"
           :project-id="project.id"
           :detail="detail"

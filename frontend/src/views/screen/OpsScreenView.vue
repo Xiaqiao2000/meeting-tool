@@ -42,6 +42,16 @@ import { useAppStore } from '@/stores/app'
 import { toAbsoluteAppUrl } from '@/utils/basePath'
 import { copyText } from '@/utils/clipboard'
 import {
+  beijingTodayIso,
+  diffDaysIso,
+  isWorkItemBlocked,
+  isWorkItemDone,
+  isWorkItemDueSoon as checkWorkItemDueSoon,
+  isWorkItemOverdue as checkWorkItemOverdue,
+  workItemDaysUntilDue as calcWorkItemDaysUntilDue,
+  workItemDueDate
+} from '@/utils/workItemStatus'
+import {
   calcRate,
   formatDateTime,
   meetingKindLabel,
@@ -72,10 +82,12 @@ const router = useRouter()
 
 // ==================== 1. 实时时钟 ====================
 const clockText = ref('')
+const currentDay = ref(beijingTodayIso())
 let clockTimer: ReturnType<typeof setInterval> | null = null
 
 function updateClock() {
   const d = new Date()
+  currentDay.value = beijingTodayIso(d)
   const p = (n: number) => String(n).padStart(2, '0')
   clockText.value = `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
 }
@@ -446,21 +458,19 @@ const scopeBadgeText = computed(() => {
 })
 
 // ==================== 3. 总览模式聚合计算（统一事项口径 + 健康度分析 + 整改进度） ====================
-function parseYmdUtc(dateStr: string | null | undefined): number | null {
-  if (!dateStr) return null
-  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateStr.trim())
-  if (!m) return null
-  return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]))
-}
+const screenRefDay = computed(() => {
+  const m = selectedMeeting.value
+  if (scopeType.value === 'meeting' && m?.status === 'ended' && m.end_date) {
+    return m.end_date.slice(0, 10)
+  }
+  return currentDay.value
+})
 
 function signedDaysBetween(
   fromDateStr: string | null | undefined,
   toDateStr: string | null | undefined
 ): number | null {
-  const t1 = parseYmdUtc(fromDateStr)
-  const t2 = parseYmdUtc(toDateStr)
-  if (t1 === null || t2 === null) return null
-  return Math.round((t2 - t1) / 86400000)
+  return diffDaysIso(fromDateStr, toDateStr)
 }
 
 function daysBetween(fromDateStr: string | null | undefined, toDateStr: string): number {
@@ -468,37 +478,16 @@ function daysBetween(fromDateStr: string | null | undefined, toDateStr: string):
   return diff === null ? 0 : Math.max(0, diff)
 }
 
-function isWorkItemDone(w: WorkItem): boolean {
-  return w.status === 'done' || Boolean((w as { done?: boolean }).done)
+function isWorkItemOverdue(w: WorkItem, refDay: string = screenRefDay.value): boolean {
+  return checkWorkItemOverdue(w, refDay)
 }
 
-function workItemDueDate(w: WorkItem): string | null {
-  const raw = w.end_date || w.due_date || null
-  return raw ? raw.slice(0, 10) : null
+function workItemDaysUntilDue(w: WorkItem, refDay: string = screenRefDay.value): number | null {
+  return calcWorkItemDaysUntilDue(w, refDay)
 }
 
-function isWorkItemOverdue(w: WorkItem): boolean {
-  if (isWorkItemDone(w)) return false
-  if (typeof w.overdue === 'boolean') return w.overdue
-  const due = workItemDueDate(w)
-  return Boolean(due && due < todayStr())
-}
-
-function isWorkItemBlocked(w: WorkItem): boolean {
-  return !isWorkItemDone(w) && Boolean((w.block_reason || '').trim())
-}
-
-function workItemDaysUntilDue(w: WorkItem, refDay: string): number | null {
-  if (isWorkItemDone(w)) return null
-  const due = workItemDueDate(w)
-  if (!due) return null
-  return signedDaysBetween(refDay, due)
-}
-
-function isWorkItemDueSoon(w: WorkItem, refDay: string): boolean {
-  if (isWorkItemDone(w) || isWorkItemOverdue(w)) return false
-  const diff = workItemDaysUntilDue(w, refDay)
-  return diff !== null && diff >= 0 && diff <= 3
+function isWorkItemDueSoon(w: WorkItem, refDay: string = screenRefDay.value): boolean {
+  return checkWorkItemDueSoon(w, refDay)
 }
 
 function workItemMatchesCustomRange(w: WorkItem, start: string, end: string): boolean {
@@ -688,7 +677,7 @@ const effectiveGeneralWorkItems = computed<WorkItem[]>(() =>
 const meetingWorkItems = computed<WorkItem[]>(() => {
   const m = selectedMeeting.value
   if (!m || m.id !== selectedMeetingId.value) return []
-  const refDay = m.status === 'ended' && m.end_date ? m.end_date.slice(0, 10) : todayStr()
+  const refDay = screenRefDay.value
   const out: WorkItem[] = []
   const remByTaskId = new Map<number, WorkItem>()
 
@@ -916,7 +905,7 @@ function evaluateFallbackProjectHealth(
 }
 
 const overviewProjects = computed<OverviewProjectCard[]>(() => {
-  const today = todayStr()
+  const refDay = screenRefDay.value
   const workByProj = new Map<
     number,
     { total: number; done: number; open: number; overdue: number; blocked: number; dueSoon: number }
@@ -924,9 +913,9 @@ const overviewProjects = computed<OverviewProjectCard[]>(() => {
 
   for (const w of scopedWorkItems.value) {
     const done = isWorkItemDone(w)
-    const overdue = isWorkItemOverdue(w)
+    const overdue = isWorkItemOverdue(w, refDay)
     const blocked = isWorkItemBlocked(w)
-    const dueSoon = isWorkItemDueSoon(w, today)
+    const dueSoon = isWorkItemDueSoon(w, refDay)
     for (const pid of workItemProjectIds(w)) {
       const bucket = workByProj.get(pid) || {
         total: 0,
@@ -974,7 +963,7 @@ const overviewProjects = computed<OverviewProjectCard[]>(() => {
       const evaluated = evaluateFallbackProjectHealth(
         sp,
         { open: workOpen, overdue: workOverdue, blocked: workBlocked, dueSoon: workDueSoon },
-        today
+        refDay
       )
       health = evaluated.health
       reasons = evaluated.reasons
@@ -1104,16 +1093,16 @@ const overviewKpi = computed(() => {
   let done = 0
   let overdue = 0
   let blocked = 0
-  const today = todayStr()
+  const refDay = screenRefDay.value
   let dueSoon = 0
   for (const w of scopedWorkItems.value) {
     if (isWorkItemDone(w)) {
       done += 1
     } else {
       open += 1
-      if (isWorkItemOverdue(w)) overdue += 1
+      if (isWorkItemOverdue(w, refDay)) overdue += 1
       if (isWorkItemBlocked(w)) blocked += 1
-      if (isWorkItemDueSoon(w, today)) dueSoon += 1
+      if (isWorkItemDueSoon(w, refDay)) dueSoon += 1
     }
   }
   const total = open + done
@@ -1199,11 +1188,11 @@ const blockedWorkItems = computed(() =>
 )
 
 const dueSoonWorkItems = computed(() => {
-  const today = todayStr()
+  const refDay = screenRefDay.value
   return scopedWorkItems.value
-    .filter((w) => isWorkItemDueSoon(w, today))
+    .filter((w) => isWorkItemDueSoon(w, refDay))
     .map((item) => {
-      const daysLeft = workItemDaysUntilDue(item, today) ?? 0
+      const daysLeft = workItemDaysUntilDue(item, refDay) ?? 0
       const dueText =
         daysLeft <= 0 ? '今天到期' : daysLeft === 1 ? '明天到期' : `${daysLeft} 天后`
       return {
@@ -1254,13 +1243,13 @@ const assigneeLoadRanking = computed(() => {
 
 // 滞留最久真正截取 TOP 10，供独立滚动容器渲染（无分页器）
 const oldestTop10List = computed(() => {
-  const today = todayStr()
+  const refDay = screenRefDay.value
   return scopedWorkItems.value
     .filter((w) => !isWorkItemDone(w))
     .map((item) => {
       const createdDay = item.created_at ? toDatetimeLocalInput(item.created_at).slice(0, 10) : ''
       const anchor = createdDay || item.start_date || workItemDueDate(item) || ''
-      const ageDays = anchor ? daysBetween(anchor, today) : 0
+      const ageDays = anchor ? daysBetween(anchor, refDay) : 0
       return {
         item,
         anchor: anchor || '—',
@@ -1517,6 +1506,10 @@ watch(
     blockModalOpen.value = false
     deleteTargetTodo.value = null
     if (!ended || pid !== prevPid || mid !== prevMid || !isReportDraftDirty.value) reportModalOpen.value = false
+    if (pid !== prevPid || mid !== prevMid || ended) {
+      reportAnalyticsOpen.value = false
+      screenHeaderExtrasOpen.value = false
+    }
     eventTimeModalOpen.value = false
     jiraModalOpen.value = false
     selectedTodoIds.value = []
@@ -1634,7 +1627,6 @@ const activeScreenEvent = computed(() => {
 watch(
   [() => currentProject.value?.id, () => activeScreenMeetingEvents.value],
   ([, list]) => {
-    screenHeaderExtrasOpen.value = false
     if (!list.length) {
       activeScreenEventId.value = null
       return
@@ -1649,12 +1641,12 @@ watch(
 const activeScreenEventSortedTasks = computed(() => {
   const ev = activeScreenEvent.value
   if (!ev || !Array.isArray(ev.tasks)) return []
-  const today = todayStr()
+  const refDay = screenRefDay.value
   return ev.tasks
     .map((t) => ({
       ...t,
       ...jiraFields(t),
-      overdue: Boolean(!t.done && t.due_date && t.due_date < today)
+      overdue: checkWorkItemOverdue(t, refDay)
     }))
     .sort((a, b) => {
       const pa = a.plan === 'short' ? 0 : 1
@@ -1683,12 +1675,12 @@ const activeScreenEventMetrics = computed(() => {
   const longList = activeScreenLongTasks.value
   const all = activeScreenEventSortedTasks.value
   const total = all.length
-  const done = all.filter((t) => t.done).length
+  const done = all.filter((t) => isWorkItemDone(t)).length
   const open = total - done
   const overdue = all.filter((t) => t.overdue).length
-  const blocked = all.filter((t) => !t.done && Boolean(t.block_reason)).length
-  const shortDone = shortList.filter((t) => t.done).length
-  const longDone = longList.filter((t) => t.done).length
+  const blocked = all.filter((t) => isWorkItemBlocked(t)).length
+  const shortDone = shortList.filter((t) => isWorkItemDone(t)).length
+  const longDone = longList.filter((t) => isWorkItemDone(t)).length
   return {
     total,
     done,
@@ -2957,6 +2949,8 @@ function clearAllScreenData() {
   meetings.value = []
   currentProjectEvents.value = []
   legacyTodoModalTarget.value = null
+  reportAnalyticsOpen.value = false
+  screenHeaderExtrasOpen.value = false
   drillType.value = null
   filterAssignee.value = ''
 }
@@ -3328,6 +3322,8 @@ async function reloadCurrentScope(silent = false) {
 
 async function handleScopeSelectChange(nextScope: ScopeType) {
   clearDrill()
+  reportAnalyticsOpen.value = false
+  screenHeaderExtrasOpen.value = false
   if (nextScope === 'meeting') {
     const targetId = selectedMeetingId.value || meetings.value[0]?.id || null
     if (targetId) {
@@ -3370,6 +3366,8 @@ async function handleMeetingDropdownChange(event: Event) {
   const val = Number((event.target as HTMLSelectElement).value)
   if (!val) return
   clearDrill()
+  reportAnalyticsOpen.value = false
+  screenHeaderExtrasOpen.value = false
   selectedMeetingId.value = val
   await loadMeetingScope(val, false, mode.value, null, false)
 }
@@ -4545,7 +4543,7 @@ onBeforeUnmount(() => {
                           </small>
                         </span>
                         <span class="u-pill is-danger">
-                          <b>{{ daysBetween(workItemDueDate(w), todayStr()) }}</b>
+                          <b>{{ daysBetween(workItemDueDate(w), screenRefDay) }}</b>
                           <small>天逾期</small>
                         </span>
                       </button>
@@ -4888,6 +4886,7 @@ onBeforeUnmount(() => {
                   </button>
 
                   <button
+                    v-if="!isMeetingEnded"
                     type="button"
                     class="btn btn-sm"
                     :class="{ 'btn-primary': reportAnalyticsOpen }"
@@ -5060,7 +5059,7 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
 
-                <div v-if="reportAnalyticsOpen && currentProject" class="mt-3">
+                <div v-if="reportAnalyticsOpen && !isMeetingEnded && currentProject" class="mt-3">
                   <ProjectSingleAnalyticsPanel :project="(currentProject as unknown as Project)" compact />
                 </div>
               </div>

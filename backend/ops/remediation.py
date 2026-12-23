@@ -5,7 +5,7 @@ from django.db.models import Count, Q
 from django.utils import timezone
 
 from .events import event_json
-from .http import audit, boolean, choice, date_field, endpoint, local_date_bounds, permit, person, require, stamp, text_field, version
+from .http import audit, boolean, choice, date_field, endpoint, local_date_bounds, manager, permit, person, require, stamp, text_field, version
 from .jira_create_api import READBACK_FAILED, create_url_configured, direct_configured, gateway_enabled
 from .models import EventRemediation, Incident, Person, Project, ProjectEvent, RemediationDay, RemediationJira, RemediationTask
 from .projects import project_manager
@@ -178,7 +178,7 @@ def _task_sort_key(task):
 
 
 def detail_json(user, event, case):
-    from .incident_report import can_group_review_user, normalized_report
+    from .incident_report import normalized_report
 
     manage = can_manage(user, event, case)
     links = events_query().filter(incident_id=event.incident_id) if event.incident_id else events_query().filter(pk=event.pk)
@@ -199,7 +199,7 @@ def detail_json(user, event, case):
         "jira_create_configured": create_url_configured() if gateway else direct_configured(),
         "projects": projects,
         "can_manage": manage,
-        "can_group_review": can_group_review_user(user, event, case),
+        "can_group_review": manager(user),
         "report_stage": (case.report_stage if case and case.report_stage else "draft"),
         "report_data": normalized_report(event, case, tasks=rows),
         "quality_review": (case.quality_review if (case and isinstance(case.quality_review, dict)) else {}),
@@ -356,11 +356,9 @@ def meeting_events(project_ids, start, end, selected_events=None):
     result = defaultdict(list)
     if not project_ids:
         return result
-    selected_map = {
-        int(pid): list(dict.fromkeys(int(eid) for eid in eids))
-        for pid, eids in (selected_events or {}).items()
-        if eids
-    }
+    # A deleted pin still means "only these events". The pinned query below
+    # already omits missing rows. Never widen an empty result to the full period.
+    selected_map = selected_events or {}
     begin, until = local_date_bounds(start, end)
     active_cases = RemediationDay.objects.filter(day__range=(start, end)).values("remediation_id")
     today = timezone.localdate()
