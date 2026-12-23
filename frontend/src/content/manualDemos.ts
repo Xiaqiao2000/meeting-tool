@@ -23,7 +23,7 @@ function demo(group: string, path: string, related: string[], ...frames: Chapter
 }
 
 export const manualDemos: Record<string, ChapterDemo> = {
-  工具简介: demo('快速入门', 'r22 · 待办、工单与例会', ['角色与权限', '工具助手', '转 Jira'],
+  工具简介: demo('快速入门', 'r23 · 待办、工单与例会', ['角色与权限', '工具助手', '转 Jira'],
     frame('board', '工作台 · 工具助手', '今日简报', ['今天到期', '3'], ['待参加会议', '1'], ['项目风险', '2']),
     frame('document', '复核告警阈值', '待办列表', ['本地待办', '进行中'], ['Jira 单号', 'DEMO-102'], ['Jira 状态', '已关闭']),
     frame('chat', '会议内容预览 · 工具助手', '会前看点', ['我', '哪些事项需要协调？'], ['助手', '网关升级需确认窗口'], ['来源', '周例会 · 项目汇报'])

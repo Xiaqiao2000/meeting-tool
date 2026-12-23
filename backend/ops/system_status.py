@@ -17,7 +17,7 @@ from .runtime_log import event
 from .summary_push import gateway_url
 
 
-VERSION = "ops-meetings r22"
+VERSION = "ops-meetings r23"
 LABELS = {
     "incident_collection": "事件采集",
     "jira_sync": "Jira 同步",

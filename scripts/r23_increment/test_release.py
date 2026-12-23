@@ -32,12 +32,19 @@ def tests(base_path, archive_path):
             self.assertEqual(tar_bytes(files), raw)
             self.assertEqual(installed(delta, "old"), base[0].files)
             self.assertEqual(len(installed(delta, "new")), 229)
-            self.assertEqual(len(delta["unchanged"]), 164)
+            self.assertEqual(len(delta["unchanged"]), 163)
             self.assertEqual(sum(not h for h in delta["old"].values()), 56)
             self.assertEqual(sum(not h for h in delta["new"].values()), 51)
             self.assertEqual({k for k in delta["new"] if k.startswith("backend/")}, BACKEND)
             self.assertIn(base[0].avatar, delta["unchanged"])
             self.assertNotIn("delta/" + base[0].avatar, files)
+
+        def test_installed_version_and_manual_match_release(self):
+            product, number = RELEASE.rsplit("-", 1)
+            status = files.get("delta/backend/ops/system_status.py", b"")
+            self.assertIn(f'VERSION = "{product} {number}"'.encode(), status.splitlines())
+            label = f"{number} · 待办、工单与例会".encode()
+            self.assertTrue(any(label in data for path, data in files.items() if path.endswith(".js")))
 
         def test_wrong_parent_even_with_same_size(self):
             with TemporaryDirectory() as temp:

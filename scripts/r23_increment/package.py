@@ -27,13 +27,13 @@ RELEASE = "ops-meetings-r23"
 BASE_ARCHIVE = "1f9085b49a9684fb331f99f83b43466e64c7f9b108369f8ca8a43855b6cf0ef4"
 PATCH_ID = "63ab57b506173b58b88782b30f1b9bbf08811a713baaaf5053c34406ad9f50da"
 START = "2d90bb824d094dded583dbd3ca29eaaab99cbe019060ef40320a833f54d10649"
-TARGET = "c189799e68bc9255cc1740703b34dec1a8ad07eb8b046abfd690f220ff5825d8"
-TAR_SHA = "c4940e12cd0134206ac2879cd3f43f55140fb857b3e53cfba937ffbb4d79ce59"
+TARGET = "1997a55d2b111dfc46a95038d3e457eb4f396b4774baa99ffed59b610a3f6171"
+TAR_SHA = "813ffdd525cd8f3641ce2d950010d584796949eb8248931634d8754f3443e91a"
 LIMIT = 6 * 1024 * 1024
 BACKEND = {
     "backend/config/urls.py", "backend/ops/analytics.py", "backend/ops/incident_report.py",
     "backend/ops/meetings.py", "backend/ops/read.py", "backend/ops/remediation.py",
-    "backend/ops/remediation_jira.py",
+    "backend/ops/remediation_jira.py", "backend/ops/system_status.py",
 }
 SUPPORT = {"upgrade.py", "一键升级.sh", "现场说明.md", "delta.json", "SHA256SUMS"}
 
@@ -83,7 +83,7 @@ def allowed(name):
 def manifest(old, target):
     require(len(target) == 229 and manifest_id(target) == TARGET, "目标文件与已验收的 r23 不一致")
     paths = {p for p in old.keys() | target.keys() if old.get(p) != target.get(p)}
-    require(len(paths) == 116 and BACKEND <= paths and all(map(allowed, paths)), "变更范围超出 r23 清单")
+    require(len(paths) == 117 and BACKEND <= paths and all(map(allowed, paths)), "变更范围超出 r23 清单")
     return json.dumps({
         "bases": {PATCH_ID: {"previous": BASE_ID}},
         "old": {p: old.get(p) for p in paths},
@@ -145,7 +145,7 @@ def members(data):
             require(name in SUPPORT or name.startswith("delta/") and allowed(name[6:]), "文件超出发布范围")
             files[name] = tar.extractfile(item).read()
     # Re-encoding also verifies modes, timestamps, owners, ordering and all padding.
-    require(len(files) == 70 and SUPPORT <= files.keys() and raw == tar_bytes(files), "包内文件数量或格式异常")
+    require(len(files) == 71 and SUPPORT <= files.keys() and raw == tar_bytes(files), "包内文件数量或格式异常")
     return files, sha(raw)
 
 
@@ -204,7 +204,7 @@ if __name__ == "__main__":
             require(path.is_file() and path.stat().st_size <= LIMIT, "归档缺失或过大")
             data = path.read_bytes()
             verify(data, source)
-        print("r23 核对通过，7 个后端文件，58 个前端文件，5 个升级支持文件。受管文件 224 → 229 → 224。")
+        print("r23 核对通过，8 个后端文件，58 个前端文件，5 个升级支持文件。受管文件 224 → 229 → 224。")
         print(f"{sha(data)}  {path}")
     except (UnicodeError, KeyError, TypeError, AttributeError, tarfile.TarError, zlib.error):
         parser.exit(1, "校验失败，归档内容或格式异常。\n")
