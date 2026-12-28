@@ -32,10 +32,14 @@ from package import (
     compress,
     installed,
     read_base,
+    schema_plan,
     sha,
     tar_bytes,
     verify,
 )
+
+
+BASE_HISTORY = tuple(schema_plan()["base_history"])
 
 
 class FakeMySQLError(Exception):
@@ -54,7 +58,7 @@ class FakeMySQLState:
         self.table_count = 44
         self.fk_count = 0
         self.columns = {}
-        self.migrations = {("ops", f"{i:04d}_m") for i in range(1, 41)} | {("ops", "0026_incident_system")}
+        self.migrations = set(BASE_HISTORY)
         self.project_rows = [{"id": 1, "sprint_active": 0, "sprint_target_date": None, "sprint_scope": None}]
         self.locked = False
 
@@ -222,7 +226,8 @@ def tests(base_path, archive_path):
             self.assertEqual(installed(delta, "old"), base[0].files)
             self.assertEqual(len(installed(delta, "old")), R23_FILE_COUNT)
             self.assertEqual({k for k in delta["new"] if k.startswith("backend/")}, BACKEND)
-            self.assertEqual(len(BACKEND), 14)
+            self.assertEqual(len(BACKEND), 15)
+            self.assertIn("delta/backend/ops/jira_create_api.py", files)
             self.assertIn(base[0].avatar, delta["unchanged"])
             self.assertNotIn("delta/" + base[0].avatar, files)
             self.assertIn("delta/backend/ops/sprints.py", files)
@@ -716,6 +721,27 @@ def tests(base_path, archive_path):
                 code, out, err = self._exec(pkg, root, "apply", db, ff, answer="y")
                 self.assertEqual(code, 0, err)
                 self.assertEqual(len(db.migrations), 43)
+
+        def test_rejects_incompatible_defaults_and_corrupt_history_before_upgrade(self):
+            with TemporaryDirectory() as tmp:
+                root, pkg, db, ff, _, _ = self._setup_sandbox(tmp, initial_services=["web"])
+                db.pre_add_columns()
+                for col, default in (("sprint_active", "1"), ("sprint_target_date", "2026-01-01"),
+                                     ("sprint_scope", "{}")):
+                    with self.subTest(column=col):
+                        db.columns[col] = (*db.columns[col][:2], default)
+                        code, _, err = self._exec(pkg, root, "status", db, ff)
+                        self.assertNotEqual(code, 0)
+                        self.assertIn(col, err)
+                        db.pre_add_columns()
+                for history in (list(BASE_HISTORY) + [BASE_HISTORY[0]],
+                                [("ops", "unknown"), *BASE_HISTORY[1:]]):
+                    db.migrations = history
+                    code, _, err = self._exec(pkg, root, "status", db, ff)
+                    self.assertNotEqual(code, 0)
+                    self.assertIn("迁移记录", err)
+                self.assertFalse((root / ".omt-r24-upgrade").exists())
+                self.assertEqual(json.loads((root / "logs/fake_services.json").read_text())["history"], [])
 
         def test_rejects_bad_baseline_modified_file_extra_migration_and_concurrent_lock(self):
             # 1. Modified managed file

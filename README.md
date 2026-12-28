@@ -59,7 +59,7 @@ npm run build
 
 ## 部署提示
 
-- r22 修复沿用 `ops.0026_incident_system`。已应用 0026 的源码实例无需重复迁移。旧版请先备份数据库，再按[升级提示](docs/2026-12-20-update.md#升级提示)核对迁移并同步更新前后端。
+- r24 源码使用 `ops.0028_project_sprint_scope`，从 r23 升级前备份并按上方 r24 说明核对迁移。旧版请先备份数据库，再按[升级提示](docs/2026-12-20-update.md#升级提示)核对迁移并同步更新前后端。
 - 业务站需显式配置 `OPS_PUBLIC_ORIGIN` 和 `OPS_FRONTEND_DIST`。构建产物位于 `frontend/dist`，部署时保留整个目录，包括助手检索用的 `assets/usage.md`。反向代理路径须与 `OPS_BASE_PATH` 匹配。新站点示例使用 `/ops-meetings`，已有站点沿用自己的路径。
 - 留言附件每个最多 10 MiB，每帖最多 10 个。代理应允许保存接口接收 101 MiB 的表单，并能写入请求体临时目录。使用 `OPS_NOTE_ATTACHMENT_DIR` 指定受访问控制的持久目录。
 - 数据表关联由应用维护。升级前备份数据库、附件、站点密钥、模型和规则配置。请勿提交本地 `.env`、`.local/` 或实际网关配置。
@@ -67,7 +67,7 @@ npm run build
 ## 可选联动
 
 - 在「后台设置 → AI 与模型管理」配置模型，也可通过 `ASSISTANT_LLM_URL`、`ASSISTANT_LLM_API_KEY` 和可选的 `ASSISTANT_LLM_MODEL` 提供部署配置。未接入模型时可用站内速查。启用模型后，问题、相关历史和检索摘要可能发送给已配置的服务，请按数据授权选择接入地址。
-- Jira 网关配置使用 `OPS_JIRA_CREATE_CONFIG` 指向仓库外的 JSON 文件。建单使用 `url`，状态查询使用 `query_url`。查询传入 `issue_key` 和 `format="yes"`，返回字段为「工单号」「状态」和「经办人」。启动 `jira_worker` 后，后台每分钟检查 Jira 状态，单独展示接口返回值，保留本地待办的完成状态。
+- Jira 网关配置使用 `OPS_JIRA_CREATE_CONFIG` 指向仓库外的 JSON 文件。建单使用 `url`，状态查询使用 `query_url`。建单仍要求整数 `retCode=200` 与 `retData.key`。查询传入 `issue_key` 和 `format="yes"`，接受字符串 `code="0000"` 配 `data` 或整数 `retCode=200` 配 `retData`，拒绝混用。核对「工单号」与非空「状态」，「经办人」仅用于显示。成功回查后自动清除查单失败提示。启动 `jira_worker` 后，后台每分钟检查 Jira 状态，单独展示接口返回值，保留本地待办的完成状态。
 - OPS_ROBOT_URL 用于消息推送。项目总结提醒要求所有收件人资料齐全。逾期提醒可跳过缺号成员，同一成员每天最多提醒一次。
 - LDAP、事件采集和 CMDB 须对接自己的服务。未配置的第三方服务不可用。仅在获准的环境中启动后台任务。
 

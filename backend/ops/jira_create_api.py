@@ -71,7 +71,31 @@ def create_url_configured():
     return ready
 
 
-def _post(url, body, request_id=None):
+def _query_data(result):
+    """Require a complete, unambiguous receipt from one query protocol."""
+    message = "生产 Jira 查询结果无效"
+    if not isinstance(result, dict):
+        raise JiraError(message, reason="query_envelope")
+    if "code" in result or "data" in result:
+        if "retCode" in result or "retData" in result:
+            raise JiraError(message, reason="query_mixed_envelope")
+        code, data = result.get("code"), result.get("data")
+        if not isinstance(code, str):
+            raise JiraError(message, reason="query_code_invalid")
+        if code != "0000":
+            raise JiraError(message, reason="query_business_error")
+    else:
+        code, data = result.get("retCode"), result.get("retData")
+        if type(code) is not int:
+            raise JiraError(message, reason="query_code_invalid")
+        if code != 200:
+            raise JiraError(message, reason=f"business_{code}")
+    if not isinstance(data, dict):
+        raise JiraError(message, reason="query_data_invalid")
+    return data
+
+
+def _post(url, body, request_id=None, *, query=False):
     try:
         parsed = urlsplit(url)
         if (
@@ -119,6 +143,8 @@ def _post(url, body, request_id=None):
     except ValueError:
         raise JiraError(unknown, bool(request_id), reason="invalid_json") from None
 
+    if query:
+        return _query_data(result)
     if not isinstance(result, dict) or type(result.get("retCode")) is not int:
         raise JiraError(unknown, bool(request_id), reason="response_schema")
     if result["retCode"] != 200:
@@ -191,12 +217,12 @@ def _issue_text(value, limit):
 
 
 def issue_status(key):
-    data = _post(_config().get("query_url"), {"issue_key": key, "format": "yes"})
+    data = _post(_config().get("query_url"), {"issue_key": key, "format": "yes"}, query=True)
     if data.get("工单号") != key:
         raise JiraError("生产 Jira 查询返回的工单号不符", reason="key_mismatch")
     status = _issue_text(data.get("状态"), 100)
     if not status:
-        raise JiraError("生产 Jira 查询缺少有效状态", reason="response_schema")
+        raise JiraError("生产 Jira 查询缺少有效状态", reason="query_status_invalid")
     # Formatted issues expose a display name only. Never grant access by name
     # or retain an account from a previous assignment.
     return {

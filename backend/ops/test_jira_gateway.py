@@ -14,10 +14,13 @@ from django.core.cache import cache
 from django.test import TestCase
 from django.utils import timezone
 
-from .jira import next_job, refresh_gateway_statuses, refresh_statuses
-from .jira_create_api import CONFIG_ENV
+from .jira import gateway_lookup, next_job, refresh_gateway_statuses, refresh_statuses
+from .jira_create_api import CONFIG_ENV, READBACK_FAILED
 from .jira_permissions import can_manage_jira
-from .models import Audit, JiraJob, Milestone, Person, Project, Todo
+from .models import (
+    Audit, EventRemediation, JiraJob, Milestone, Person, Project, ProjectEvent,
+    ProjectGroup, RemediationJira, RemediationTask, Todo,
+)
 from .system_catalog import jira_systems
 
 
@@ -522,6 +525,96 @@ class GatewayTests(TestCase):
                 self.assertEqual((self.t.jira_assignee_account, self.t.jira_assignee_name), ("", display))
                 self.assertFalse(can_manage_jira(self.other, self.t, self.project))
                 self.assertEqual((self.t.status, self.t.completed_at, self.t.assignee_id), ("open", None, self.owner.pk))
+
+    def test_new_query_receipt_first_read_and_scheduled_recovery(self):
+        Todo.objects.filter(pk=self.t.pk).update(end_date="2026-12-02")
+        self.created["retDesc"] = "success"
+        self.queried = {"code": "0000", "data": {
+            "工单号": "YWFW-31", "状态": "已关闭", "经办人": "示例经办人", "描述": None, "工作日志": [],
+        }}
+        self.submit(options={str(self.t.pk): {"estimate_hours": "8", "assignee": "other"}})
+        self.run_job()
+        self.assertEqual(self.requests[0][1], {
+            "project_key": "YWFW", "issue_type": "运维支持-脚本开发",
+            "summary": "待办甲", "description": "联调说明", "original_estimate": "8h",
+            "start_date": "2026-12-02", "end_date": "2026-12-02",
+            "assignee": "jira-other", "reporter": "jira-lead",
+        })
+        self.assertEqual((self.t.jira_key, self.t.jira_status, self.t.jira_assignee_name,
+                          self.t.sync_state, self.t.sync_error, self.t.status),
+                         ("YWFW-31", "已关闭", "示例经办人", "synced", "", "open"))
+        self.queried["code"] = "0001"
+        self.assertTrue(refresh_gateway_statuses())
+        self.t.refresh_from_db()
+        self.assertEqual(self.t.jira_status, "已关闭")
+        self.assertEqual(self.t.sync_error, READBACK_FAILED)
+        self.queried = {"code": "0000", "data": {"工单号": "YWFW-31", "状态": "处理中"}}
+        self.assertFalse(refresh_gateway_statuses())
+        self.t.refresh_from_db()
+        self.assertEqual((self.t.jira_status, self.t.sync_error, self.t.jira_assignee_name), ("处理中", "", ""))
+        self.queried = {"retCode": 200, "retData": {"工单号": "YWFW-31", "状态": "已完成"}}
+        self.assertFalse(refresh_gateway_statuses())
+        self.t.refresh_from_db()
+        self.assertEqual((self.t.jira_status, self.t.status), ("已完成", "open"))
+        self.assertEqual([path for path, _, _ in self.requests], ["/jira/create"] + ["/jira/get_issue"] * 4)
+        for _, body, headers in self.requests[1:]:
+            self.assertEqual(body, {"issue_key": "YWFW-31", "format": "yes"})
+            self.assertNotIn("X-Request-ID", headers)
+
+    def test_existing_todo_and_remediation_recover_with_one_query(self):
+        group, _ = ProjectGroup.objects.get_or_create(name="事件维护", defaults={"kind": "events"})
+        project = Project.objects.create(name="演练", group=group, reporter=self.lead)
+        event = ProjectEvent.objects.create(project=project, title="事件", recorder=self.lead)
+        case = EventRemediation.objects.create(manual_event=event, owner=self.owner)
+        task = RemediationTask.objects.create(remediation=case, plan="short", title="整改", assignee=self.owner)
+        link = RemediationJira.objects.create(
+            task=task, jira_gateway=True, payload={}, state="synced", jira_key="YWFW-31",
+            detail=READBACK_FAILED, jira_status="处理中",
+        )
+        Todo.objects.filter(pk=self.t.pk).update(
+            jira_gateway=True, jira_key="YWFW-31", sync_state="synced",
+            sync_error=READBACK_FAILED, jira_status="处理中",
+        )
+        self.queried = {"code": "0000", "data": {"工单号": "YWFW-31", "状态": "已关闭"}}
+        self.assertFalse(refresh_gateway_statuses())
+        self.t.refresh_from_db()
+        link.refresh_from_db()
+        task.refresh_from_db()
+        self.assertEqual((self.t.jira_status, self.t.sync_error, self.t.status), ("已关闭", "", "open"))
+        self.assertEqual((link.jira_status, link.detail, task.done), ("已关闭", "", False))
+        self.assertEqual([path for path, _, _ in self.requests], ["/jira/get_issue"])
+
+    def test_query_rejects_mixed_receipts_and_reports_safe_reasons(self):
+        data = {"工单号": "YWFW-31", "状态": "已关闭"}
+        for reply, reason in (
+            ([], "query_envelope"),
+            ({"code": 0, "data": data}, "query_code_invalid"),
+            ({"retCode": "200", "retData": data}, "query_code_invalid"),
+            ({"retCode": 500, "retData": data}, "business_500"),
+            ({"code": "private-marker", "data": data}, "query_business_error"),
+            ({"code": "0000", "data": [data]}, "query_data_invalid"),
+            ({"retCode": 200, "retData": None}, "query_data_invalid"),
+            ({"code": "0000", "retData": data}, "query_mixed_envelope"),
+            ({"retCode": 200, "data": data}, "query_mixed_envelope"),
+            ({"code": "0000", "data": data, "retCode": 500}, "query_mixed_envelope"),
+            ({"retCode": 200, "retData": data, "code": "0001"}, "query_mixed_envelope"),
+            ({"code": "0000", "data": {**data, "工单号": "YWFW-32"}}, "key_mismatch"),
+            ({"code": "0000", "data": {**data, "状态": "  "}}, "query_status_invalid"),
+            ({"code": "0000", "data": {**data, "状态": {"name": "已完成"}}}, "query_status_invalid"),
+        ):
+            with self.subTest(reason=reason):
+                self.queried = reply
+                self.assertEqual(gateway_lookup("YWFW-31"), (None, reason))
+
+    def test_query_success_code_cannot_confirm_a_create(self):
+        self.created = {"code": "0000", "data": {"key": "YWFW-31"}}
+        self.submit()
+        self.run_job()
+        self.assertEqual(self.t.sync_state, "uncertain")
+        self.assertFalse(self.t.jira_key)
+        self.assertEqual(self.submit(action="retry")[0]["state"], "failed")
+        self.assertFalse(next_job())
+        self.assertEqual([r[0] for r in self.requests], ["/jira/create"])
 
     def test_formatted_query_requires_matching_issue_number_and_rejects_old_fields(self):
         self.submit()

@@ -68,28 +68,19 @@ class Schema:
                 require(
                     dtype == spec["data_type"]
                     and nullable == spec["is_nullable"]
-                    and (default_val is not None if spec["has_default"] else True),
+                    and default_val == spec["default"],
                     f"omt_project.{col_name} 列定义与 r24 期望不符",
                 )
             missing = []
 
         c.execute("SELECT app, name FROM omt_django_migrations")
-        history = set(c.fetchall())
-        has_0026 = ("ops", self.expected["base_migration"]) in history
-        has_new = all(m in history for m in self.migrations)
-        has_any_new = any(m in history for m in self.migrations)
-        if has_new:
-            require(
-                len(history) == self.expected["target_migration_count"] and has_0026,
-                f"迁移记录数量异常（当前 {len(history)}，期望 {self.expected['target_migration_count']}）",
-            )
-            applied = True
-        else:
-            require(
-                not has_any_new and has_0026 and len(history) == self.expected["base_migration_count"],
-                "迁移记录不匹配，要求完整的 0026（共 41 条）或 0028（共 43 条）基线",
-            )
-            applied = False
+        history = sorted(c.fetchall())
+        base = [tuple(row) for row in self.expected["base_history"]]
+        applied = history == sorted(base + self.migrations)
+        require(
+            applied or history == base,
+            "迁移记录不匹配，要求完整的 0026（共 41 条）或 0028（共 43 条）基线",
+        )
         require(not (missing and applied), "已登记 0027/0028 迁移但 omt_project 缺少新增字段")
         return missing, applied
 
