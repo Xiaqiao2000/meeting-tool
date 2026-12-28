@@ -18,7 +18,7 @@ python scripts/r24_increment/package.py --base "$BASE" --archive "$ARCHIVE"
 python scripts/r24_increment/test_release.py --base "$BASE" --archive "$ARCHIVE"
 ```
 
-构建器拒绝覆盖已存在的同名压缩包，并自动统一文本文件为 `LF` 换行符、固定归档成员排序、权限与时间戳（`mtime=0`），以实现跨平台可复现构建。
+构建器拒绝覆盖已存在的同名压缩包，校验前端源码为 `LF` 换行符（Windows 构建前请使用 `git -c core.autocrlf=false` 检出干净副本，避免 CRLF 改变 Vue scoped CSS 哈希），并固定归档成员排序、权限与时间戳（`mtime=0`），以实现跨平台逐字节可复现构建。
 
 ## 构建与验收范围
 

@@ -110,6 +110,13 @@ def template(name):
 def frontend_files(base):
     frontend = ROOT / "frontend"
     require((frontend / "node_modules/vite").is_dir(), "请先在 frontend 目录执行 npm ci")
+    for src_file in [frontend / "index.html", *(frontend / "src").rglob("*")]:
+        if src_file.is_file() and src_file.suffix in {".html", ".vue", ".ts", ".js", ".css", ".md", ".json"}:
+            require(
+                b"\r\n" not in src_file.read_bytes(),
+                "前端源码含 CRLF 换行符（会影响 Vue scoped CSS 哈希）；"
+                f"请用 git -c core.autocrlf=false 检出干净 LF 副本后构建：{src_file.relative_to(ROOT).as_posix()}",
+            )
     npm_bin = shutil.which("npm")
     node_bin = shutil.which("node")
     require(bool(npm_bin and node_bin), "未找到 node 或 npm 可执行程序")
