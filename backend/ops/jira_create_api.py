@@ -71,21 +71,36 @@ def create_url_configured():
     return ready
 
 
-def _query_data(result):
-    """Validate the status endpoint independently from the create receipt."""
-    message = "生产 Jira 查询结果无效"
-    if not isinstance(result, dict) or ("code" not in result and "data" not in result):
-        raise JiraError(message, reason="query_envelope")
-    if "retCode" in result or "retData" in result:
-        raise JiraError(message, reason="query_mixed_envelope")
-    code = result.get("code")
-    if not isinstance(code, str):
-        raise JiraError(message, reason="query_code_invalid")
-    if code != "0000":
-        raise JiraError(message, reason="query_business_error")
-    if not isinstance(result.get("data"), dict):
-        raise JiraError(message, reason="query_data_invalid")
-    return result["data"]
+def _receipt_data(result, *, query, unknown):
+    """Detect each receipt independently. Never retry a POST to negotiate protocol."""
+    def invalid(reason):
+        raise JiraError(unknown, not query, reason=reason if query else "response_schema")
+
+    if not isinstance(result, dict):
+        invalid("query_envelope")
+    modern = "code" in result or "data" in result
+    legacy = "retCode" in result or "retData" in result
+    if modern and legacy:
+        invalid("query_mixed_envelope")
+    if not modern and not legacy:
+        invalid("query_envelope")
+
+    code = result.get("code" if modern else "retCode")
+    if type(code) is not (str if modern else int):
+        invalid("query_code_invalid")
+    if code != ("0000" if modern else 200):
+        # Upstream error strings may contain private data. Only expose short numeric codes.
+        safe = str(code) if re.fullmatch(r"[0-9]{1,6}", str(code)) else ""
+        if query:
+            reason = "query_business_error" + ("_" + safe if safe else "")
+            raise JiraError(unknown, reason=reason)
+        detail = f"生产 Jira 返回业务码 {safe}。" if safe else ""
+        raise JiraError(detail + unknown, True, reason="business_" + (safe or "error"))
+
+    data = result.get("data" if modern else "retData")
+    if not isinstance(data, dict):
+        invalid("query_data_invalid")
+    return data
 
 
 def _post(url, body, request_id=None, *, query=False):
@@ -133,23 +148,10 @@ def _post(url, body, request_id=None, *, query=False):
         raise JiraError(f"{message}。{unknown}", True, reason=f"http_{exc.code}") from None
     except (OSError, URLError, HTTPException):
         raise JiraError(unknown, bool(request_id), reason="transport") from None
-    except ValueError:
+    except (ValueError, RecursionError):
         raise JiraError(unknown, bool(request_id), reason="invalid_json") from None
 
-    if query:
-        return _query_data(result)
-    if (not isinstance(result, dict) or type(result.get("retCode")) is not int
-            or "code" in result or "data" in result):
-        raise JiraError(unknown, bool(request_id), reason="response_schema")
-    if result["retCode"] != 200:
-        # Only the success code is documented for this gateway.
-        raise JiraError(
-            f"生产 Jira 返回业务码 {result['retCode']}。{unknown}", bool(request_id),
-            reason=f"business_{result['retCode']}",
-        )
-    if not isinstance(result.get("retData"), dict):
-        raise JiraError(unknown, bool(request_id), reason="response_schema")
-    return result["retData"]
+    return _receipt_data(result, query=query, unknown=unknown)
 
 
 def create_issue(job, *, request_id=None):
@@ -163,6 +165,10 @@ def create_issue(job, *, request_id=None):
     config = _config()
     payload = job.payload
     project = payload["project_key"]
+    # Keep queued jobs unchanged. Select a single outgoing field before sending.
+    system_field = config.get("create_system_field", "systemId")
+    if system_field not in ("systemId", "project_key"):
+        raise JiraError("请检查 Jira 配置项 create_system_field", reason="configuration")
     accounts = config.get("assigneeAccounts", {})
     if not isinstance(accounts, dict):
         raise JiraError("请检查生产 Jira 账号映射")
@@ -174,7 +180,7 @@ def create_issue(job, *, request_id=None):
     data = _post(
         config.get("url"),
         {
-            "project_key": project,
+            system_field: project,
             "issue_type": "运维支持-" + payload["category"],
             "summary": payload["title"],
             "description": payload["description"],
@@ -193,7 +199,7 @@ def create_issue(job, *, request_id=None):
         or not re.fullmatch(re.escape(project) + r"-[0-9]+", key)
     ):
         raise JiraError(
-            f"生产 Jira 返回的工单号无效，请按请求编号 {request_id} 核对", True
+            f"生产 Jira 返回的工单号无效，请按请求编号 {request_id} 核对", True, reason="create_key_invalid"
         )
     return key
 

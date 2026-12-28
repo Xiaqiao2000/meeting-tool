@@ -1,0 +1,99 @@
+"""Check the existing r24 MySQL schema. No changes to data or migration history."""
+from contextlib import contextmanager
+import hashlib
+import json
+from pathlib import Path
+import re
+
+import mysql.connector
+
+
+class UpgradeError(ValueError):
+    pass
+
+
+def require(ok, message):
+    if not ok:
+        raise UpgradeError(message)
+
+
+def check_schema(c):
+    expected = json.loads(Path(__file__).with_name("schema.json").read_bytes())
+    c.execute(
+        "SELECT COUNT(*) FROM information_schema.TABLES "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' "
+        "AND LEFT(LOWER(TABLE_NAME), 4) = 'omt_'"
+    )
+    table_count = c.fetchone()[0]
+    require(
+        table_count == expected["expected_table_count"],
+        f"omt_ 表数量异常（当前 {table_count}，期望 {expected['expected_table_count']}），请核对库结构",
+    )
+    c.execute(
+        "SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE "
+        "WHERE TABLE_SCHEMA = DATABASE() AND LEFT(LOWER(TABLE_NAME), 4) = 'omt_' "
+        "AND REFERENCED_TABLE_NAME IS NOT NULL"
+    )
+    require(c.fetchone()[0] == 0, "检测到 omt_ 表存在物理外键，违反应用维护关联约束")
+
+    c.execute(
+        "SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT "
+        "FROM information_schema.COLUMNS "
+        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s "
+        "AND COLUMN_NAME IN ('sprint_active', 'sprint_target_date', 'sprint_scope')",
+        (expected["table"],),
+    )
+    found_cols = {row[0]: row[1:] for row in c.fetchall()}
+    require(set(found_cols) == set(expected["columns"]), "omt_project 冲刺字段不完整，请核对 r24 表结构。")
+    for name, spec in expected["columns"].items():
+        require(
+            found_cols[name] == (spec["data_type"], spec["is_nullable"], spec["default"]),
+            f"omt_project.{name} 列定义与 r24 期望不符",
+        )
+    history = [tuple(row) for row in expected["base_history"]]
+    history.extend(("ops", name) for name in expected["migrations"])
+    c.execute("SELECT app, name FROM omt_django_migrations")
+    require(sorted(c.fetchall()) == sorted(history), "数据库迁移记录不匹配，要求完整的 0028（共 43 条）。")
+
+
+@contextmanager
+def database(cfg, r24_receipt, data):
+    db_name = cfg.get("OPS_DB_NAME", "")
+    require(
+        bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", db_name))
+        and cfg.get("OPS_DB_APPLICATION_RELATIONS") == "true",
+        "配置缺少有效的 OPS_DB_NAME 或未启用应用维护关联（OPS_DB_APPLICATION_RELATIONS=true）",
+    )
+    identity = hashlib.sha256(
+        json.dumps([cfg["OPS_DB_HOST"], cfg["OPS_DB_PORT"], db_name]).encode()
+    ).hexdigest()
+    require(
+        isinstance(r24_receipt, dict) and r24_receipt.get("database") == identity,
+        "目标数据库与 r24 安装收据记录不一致",
+    )
+    if data is not None:
+        require(data["database"] == identity, "目标数据库与 r25 安装收据记录不一致")
+    lock_name = "omt.schema." + hashlib.sha256(db_name.encode("ascii")).hexdigest()[:48]
+    with mysql.connector.connect(
+        host=cfg["OPS_DB_HOST"],
+        port=int(cfg["OPS_DB_PORT"]),
+        database=db_name,
+        user=cfg["OPS_DB_USER"],
+        password=cfg["OPS_DB_PASSWORD"],
+        autocommit=True,
+        use_pure=True,
+        connection_timeout=8,
+        charset="utf8mb4",
+    ) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT GET_LOCK(%s, 5), DATABASE(), @@character_set_database, LEFT(VERSION(), 4) = '8.0.'",
+                (lock_name,),
+            )
+            require(
+                cur.fetchone() == (1, db_name, "utf8mb4", 1),
+                "维护锁、库名、utf8mb4 字符集或 MySQL 8.0 版本核对失败",
+            )
+            check_schema(cur)
+            # Connection close releases the same advisory lock used by the r24 installer.
+            yield identity

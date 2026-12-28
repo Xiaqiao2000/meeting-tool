@@ -1,5 +1,6 @@
 {
   "url": "",
   "query_url": "",
+  "create_system_field": "systemId",
   "assigneeAccounts": {}
 }

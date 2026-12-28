@@ -142,7 +142,7 @@ def next_remediation_job(client_factory=Client):
         token = uuid.uuid4()
         job.state, job.claim = "running", token
         job.save()
-    state, message, key = "synced", "", None
+    state, message, key, reason = "synced", "", None, None
     fields = {}
     try:
         if job.jira_gateway:
@@ -151,6 +151,7 @@ def next_remediation_job(client_factory=Client):
             key, baseline, fields["jira_status"] = execute(job, client_factory(), target=job)
             fields["jira_assignee_account"] = (baseline.get("assignee") or {}).get("name") or ""
     except JiraError as exc:
+        reason = exc.reason
         state, message = ("uncertain" if exc.uncertain or job.verify_only else "failed"), str(exc)
     except (KeyError, TypeError, ValueError, IndexError, AttributeError):
         state, message = "uncertain", "Jira 返回结构无法确认，请核对工单"
@@ -171,7 +172,8 @@ def next_remediation_job(client_factory=Client):
         audit("jira-worker", "jira_" + state, job.task, result="success" if state == "synced" else "failed",
               after={"action": "create", "jira_key": key, "detail": job.detail, "project_id": job.payload.get("project_id")})
     event("worker", "remediation_jira.result", "INFO" if state == "synced" else "ERROR",
-          task_id=job.task_id, result=state, request_id=job.payload.get("_request_id"), job_ref=job.link_label.hex)
+          task_id=job.task_id, result=state, reason=reason,
+          request_id=job.payload.get("_request_id"), job_ref=job.link_label.hex)
     if job.jira_gateway and state == "synced":
         # Commit the link before querying. The periodic worker can resume a lost readback.
         report = RefreshSummary("remediation_readback")

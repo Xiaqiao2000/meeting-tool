@@ -21,6 +21,7 @@ from .models import (
     Audit, EventRemediation, JiraJob, Milestone, Person, Project, ProjectEvent,
     ProjectGroup, RemediationJira, RemediationTask, Todo,
 )
+from .remediation_jira import next_remediation_job
 from .system_catalog import jira_systems
 
 
@@ -264,7 +265,7 @@ class GatewayTests(TestCase):
         self.assertEqual(
             self.requests[0][1],
             {
-                "project_key": "YWFW",
+                "systemId": "YWFW",
                 "issue_type": "运维支持-脚本开发",
                 "summary": "待办甲",
                 "description": "联调说明",
@@ -564,7 +565,12 @@ class GatewayTests(TestCase):
         self.assertEqual(second.sync_state, "uncertain")
 
     def test_lost_response_and_business_error_do_not_repeat_creation(self):
-        for reply in (None, {"retCode": 503, "retDesc": "upstream unavailable"}):
+        for reply in (
+            None, {"retCode": 503, "retDesc": "upstream unavailable"},
+            {"code": "0500", "data": {"key": "YWFW-31"}, "msg": "private-marker"},
+            {"code": "private-marker", "data": None}, {"code": "0000", "data": {"key": "OTHER-1"}},
+            {"code": 0, "data": {"key": "YWFW-31"}}, {"code": "0000", "data": []},
+        ):
             with self.subTest(reply=reply):
                 t = self.todo("请求回执异常")
                 self.created = reply
@@ -572,6 +578,9 @@ class GatewayTests(TestCase):
                 self.run_job()
                 t.refresh_from_db()
                 self.assertEqual(t.sync_state, "uncertain")
+                self.assertIn(t.link_label.hex, t.sync_error)
+                self.assertNotIn("private-marker", t.sync_error)
+                self.assertFalse(t.jira_key)
                 total = len(self.requests)
                 self.assertEqual(
                     self.submit([t.pk], action="retry")[0]["state"], "failed"
@@ -613,7 +622,7 @@ class GatewayTests(TestCase):
         self.submit(options={str(self.t.pk): {"estimate_hours": "8", "assignee": "other"}})
         self.run_job()
         self.assertEqual(self.requests[0][1], {
-            "project_key": "YWFW", "issue_type": "运维支持-脚本开发",
+            "systemId": "YWFW", "issue_type": "运维支持-脚本开发",
             "summary": "待办甲", "description": "联调说明", "original_estimate": "8h",
             "start_date": "2026-12-02", "end_date": "2026-12-02",
             "assignee": "jira-other", "reporter": "jira-lead",
@@ -630,10 +639,10 @@ class GatewayTests(TestCase):
         self.assertFalse(refresh_gateway_statuses())
         self.t.refresh_from_db()
         self.assertEqual((self.t.jira_status, self.t.sync_error, self.t.jira_assignee_name), ("处理中", "", ""))
-        self.queried = {"retCode": 200, "retData": {"工单号": "YWFW-31", "状态": "已完成"}}
-        self.assertTrue(refresh_gateway_statuses())
+        self.queried = {"retCode": 200, "retData": {"工单号": "YWFW-31", "状态": "待验收"}}
+        self.assertFalse(refresh_gateway_statuses())
         self.t.refresh_from_db()
-        self.assertEqual((self.t.jira_status, self.t.status, self.t.sync_error), ("处理中", "open", READBACK_FAILED))
+        self.assertEqual((self.t.jira_status, self.t.status, self.t.sync_error), ("待验收", "open", ""))
         self.queried = {"code": "0000", "data": {"工单号": "YWFW-31", "状态": "已完成"}}
         self.assertFalse(refresh_gateway_statuses())
         self.t.refresh_from_db()
@@ -642,6 +651,26 @@ class GatewayTests(TestCase):
         for _, body, headers in self.requests[1:]:
             self.assertEqual(body, {"issue_key": "YWFW-31", "format": "yes"})
             self.assertNotIn("X-Request-ID", headers)
+
+    def test_remediation_new_receipt_then_legacy_readback_sends_only_once(self):
+        group, _ = ProjectGroup.objects.get_or_create(name="事件维护", defaults={"kind": "events"})
+        project = Project.objects.create(name="演练", group=group, reporter=self.lead)
+        event = ProjectEvent.objects.create(project=project, title="事件", recorder=self.lead)
+        case = EventRemediation.objects.create(manual_event=event, owner=self.owner)
+        task = RemediationTask.objects.create(remediation=case, plan="short", title="整改", assignee=self.owner)
+        self.submit()
+        link = RemediationJira.objects.create(
+            task=task, jira_gateway=True, payload=JiraJob.objects.get().payload, state="queued",
+        )
+        self.created = {"code": "0000", "data": {"key": "YWFW-31"}, "msg": "ok"}
+        self.queried = {"retCode": 200, "retData": self.queried["data"]}
+        self.assertTrue(next_remediation_job())
+        self.assertFalse(next_remediation_job())
+        link.refresh_from_db()
+        self.assertEqual((link.state, link.jira_key, link.jira_status), ("synced", "YWFW-31", "已关闭"))
+        self.assertEqual([r[0] for r in self.requests], ["/jira/create", "/jira/get_issue"])
+        self.assertEqual(self.requests[0][2]["X-Request-ID"], link.link_label.hex)
+        self.assertEqual(self.requests[0][1]["systemId"], "YWFW")
 
     def test_existing_todo_and_remediation_recover_with_one_query(self):
         group, _ = ProjectGroup.objects.get_or_create(name="事件维护", defaults={"kind": "events"})
@@ -671,12 +700,15 @@ class GatewayTests(TestCase):
         for reply, reason in (
             ([], "query_envelope"),
             ({"code": 0, "data": data}, "query_code_invalid"),
-            ({"retCode": "200", "retData": data}, "query_envelope"),
-            ({"retCode": 500, "retData": data}, "query_envelope"),
-            ({"retCode": 200, "retData": data}, "query_envelope"),
+            ({"retCode": "200", "retData": data}, "query_code_invalid"),
+            ({"retCode": True, "retData": data}, "query_code_invalid"),
+            ({"retCode": 500, "retData": data}, "query_business_error_500"),
+            ({"retCode": 200, "retData": {**data, "工单号": "OTHER-1"}}, "key_mismatch"),
+            ({"code": "0300", "msg": "private-marker"}, "query_business_error_0300"),
+            ({"code": "1234567"}, "query_business_error"),
             ({"code": "private-marker", "data": data}, "query_business_error"),
             ({"code": "0000", "data": [data]}, "query_data_invalid"),
-            ({"retCode": 200, "retData": None}, "query_envelope"),
+            ({"retCode": 200, "retData": None}, "query_data_invalid"),
             ({"code": "0000", "data": None}, "query_data_invalid"),
             ({"code": "0000", "retData": data}, "query_mixed_envelope"),
             ({"retCode": 200, "data": data}, "query_mixed_envelope"),
@@ -690,8 +722,42 @@ class GatewayTests(TestCase):
                 self.queried = reply
                 self.assertEqual(gateway_lookup("YWFW-31"), (None, reason))
 
-    def test_query_success_code_cannot_confirm_a_create(self):
+    def test_new_create_then_old_query_and_new_refresh(self):
+        self.created = {"code": "0000", "data": {"key": "YWFW-31"}, "msg": "ok"}
+        self.queried = {"retCode": 200, "retData": self.queried["data"], "retDesc": "ok"}
+        self.submit()
+        self.run_job()
+        self.assertEqual((self.t.jira_key, self.t.jira_status, self.t.sync_state), ("YWFW-31", "已关闭", "synced"))
+        self.assertEqual(self.requests[0][1]["systemId"], "YWFW")
+        self.assertNotIn("project_key", self.requests[0][1])
+        self.assertEqual(JiraJob.objects.get().payload["project_key"], "YWFW")
+        self.queried = {"code": "0000", "data": {"工单号": "YWFW-31", "状态": "已恢复"}}
+        self.assertFalse(refresh_gateway_statuses())
+        self.t.refresh_from_db()
+        self.assertEqual(self.t.jira_status, "已恢复")
+        self.assertEqual([r[0] for r in self.requests], ["/jira/create", "/jira/get_issue", "/jira/get_issue"])
+
+    def test_legacy_request_field_is_explicit_and_does_not_change_receipt_detection(self):
+        self.submit()
+        cfg = Path(os.environ[CONFIG_ENV])
+        cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "create_system_field": "project_key"}))
         self.created = {"code": "0000", "data": {"key": "YWFW-31"}}
+        self.run_job()
+        self.assertEqual(self.t.jira_key, "YWFW-31")
+        self.assertEqual(self.requests[0][1]["project_key"], "YWFW")
+        self.assertNotIn("systemId", self.requests[0][1])
+        self.assertEqual(self.requests[0][2]["X-Request-ID"], self.t.link_label.hex)
+
+    def test_invalid_create_field_fails_before_send(self):
+        cfg = Path(os.environ[CONFIG_ENV])
+        self.submit()
+        cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "create_system_field": "summary"}))
+        self.run_job()
+        self.assertEqual(self.t.sync_state, "failed")
+        self.assertEqual(self.requests, [])
+
+    def test_query_success_code_cannot_confirm_a_create(self):
+        self.created = {"code": "0000", "data": {"工单号": "YWFW-31"}}
         self.submit()
         self.run_job()
         self.assertEqual(self.t.sync_state, "uncertain")
@@ -800,7 +866,7 @@ class GatewayTests(TestCase):
                 self.assertEqual(
                     self.requests[-2][1]["issue_type"], "运维支持-" + category
                 )
-                self.assertEqual(self.requests[-2][1]["project_key"], "MDW")
+                self.assertEqual(self.requests[-2][1]["systemId"], "MDW")
                 todo.refresh_from_db()
                 self.assertEqual(todo.jira_key, key)
 

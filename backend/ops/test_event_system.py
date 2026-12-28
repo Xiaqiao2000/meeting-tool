@@ -425,7 +425,7 @@ class EventSystemTests(TestCase):
             self.assertTrue(next_remediation_job())
             self.assertFalse(next_remediation_job())
         send.assert_called_once()
-        self.assertEqual(send.call_args.args[1]["project_key"], "PAY")
+        self.assertEqual(send.call_args.args[1]["systemId"], "PAY")
         job = RemediationJira.objects.get()
         self.assertEqual((job.jira_key, job.state, job.task.assignee_id), ("PAY-8", "synced", self.member.pk))
 
