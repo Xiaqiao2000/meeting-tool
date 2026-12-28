@@ -265,11 +265,41 @@ def tasks(request, data, project_id, pk, task_id=None):
     return write_task(request, data, project_id, pk, task_id)
 
 
-@transaction.atomic
 def write_task(request, data, project_id, pk, task_id=None):
+    # Discover shared links before the transaction so snapshot reads follow the project locks.
+    project_ids = set()
+    if request.method == "DELETE" or (request.method == "PATCH" and "plan" in data):
+        project_ids.add(project_id)
+        incident_id = ProjectEvent.objects.filter(pk=pk, project_id=project_id).values_list("incident_id", flat=True).first()
+        if incident_id:
+            project_ids.update(ProjectEvent.objects.filter(incident_id=incident_id).values_list("project_id", flat=True))
+    return _write_task(request, data, project_id, pk, task_id, project_ids)
+
+
+def _prune_task_sprints(actor, projects, event, case, old_plan, *, deleted_id=None):
+    from .sprints import prune_sprint_scope
+
+    links = {event.project_id: event.pk}
+    if case.incident_id:
+        links = dict(ProjectEvent.objects.select_for_update().filter(
+            incident_id=case.incident_id
+        ).values_list("project_id", "pk"))
+        require(set(links) == {p.pk for p in projects}, "项目关联事件已变化，请刷新后重试", 409)
+    # A phase is selectable only while it has tasks. Keep explicit task IDs on a phase move.
+    empty = not case.tasks.select_for_update().filter(plan=old_plan).exists()
+    for project in projects:
+        phase = {"event_id": links[project.pk], "plan": old_plan} if empty else None
+        prune_sprint_scope(project, actor, task_id=deleted_id, empty_plan=phase)
+
+
+@transaction.atomic
+def _write_task(request, data, project_id, pk, task_id, project_ids):
     create = request.method == "POST"
     require(create == (task_id is None), "无效路径", 405)
     require(task_id is None or task_id <= 2**63 - 1, "待办不存在", 404)
+    if project_ids:
+        # All affected projects in primary-key order, then incident -> case -> task.
+        locked_projects = list(Project.all_objects.select_for_update().filter(pk__in=project_ids).order_by("pk"))
     event, case = source_and_case(project_id, pk, write=True)
     manage = can_manage(request.user, event, case)
     if create:
@@ -298,9 +328,8 @@ def write_task(request, data, project_id, pk, task_id=None):
                     "待办已提交 Jira，不能删除", 409)
             job.delete()
         audit(request.user, "delete", task, before={**before, "remediation_id": case.pk, "project_id": project_id})
-        from .sprints import prune_sprint_scope
-        prune_sprint_scope(task_id=task_id, incident_id=case.incident_id, event_id=case.manual_event_id)
         task.delete()
+        _prune_task_sprints(request.user, locked_projects, event, case, before["plan"], deleted_id=task_id)
         unbound = False
         for field in ("short_plan_items", "long_plan_items"):
             for row in (case.report_data or {}).get(field, []):
@@ -333,6 +362,8 @@ def write_task(request, data, project_id, pk, task_id=None):
         if not create:
             task.version += 1
         task.save()
+        if not create and task.plan != before["plan"]:
+            _prune_task_sprints(request.user, locked_projects, event, case, before["plan"])
         changed(case)
         context = {"remediation_id": case.pk, "project_id": project_id}
         audit(request.user, "create" if create else "update", task, before={**before, **context} if before else None,

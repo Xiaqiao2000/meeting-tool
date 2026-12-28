@@ -72,27 +72,20 @@ def create_url_configured():
 
 
 def _query_data(result):
-    """Require a complete, unambiguous receipt from one query protocol."""
+    """Validate the status endpoint independently from the create receipt."""
     message = "生产 Jira 查询结果无效"
-    if not isinstance(result, dict):
+    if not isinstance(result, dict) or ("code" not in result and "data" not in result):
         raise JiraError(message, reason="query_envelope")
-    if "code" in result or "data" in result:
-        if "retCode" in result or "retData" in result:
-            raise JiraError(message, reason="query_mixed_envelope")
-        code, data = result.get("code"), result.get("data")
-        if not isinstance(code, str):
-            raise JiraError(message, reason="query_code_invalid")
-        if code != "0000":
-            raise JiraError(message, reason="query_business_error")
-    else:
-        code, data = result.get("retCode"), result.get("retData")
-        if type(code) is not int:
-            raise JiraError(message, reason="query_code_invalid")
-        if code != 200:
-            raise JiraError(message, reason=f"business_{code}")
-    if not isinstance(data, dict):
+    if "retCode" in result or "retData" in result:
+        raise JiraError(message, reason="query_mixed_envelope")
+    code = result.get("code")
+    if not isinstance(code, str):
+        raise JiraError(message, reason="query_code_invalid")
+    if code != "0000":
+        raise JiraError(message, reason="query_business_error")
+    if not isinstance(result.get("data"), dict):
         raise JiraError(message, reason="query_data_invalid")
-    return data
+    return result["data"]
 
 
 def _post(url, body, request_id=None, *, query=False):
@@ -145,7 +138,8 @@ def _post(url, body, request_id=None, *, query=False):
 
     if query:
         return _query_data(result)
-    if not isinstance(result, dict) or type(result.get("retCode")) is not int:
+    if (not isinstance(result, dict) or type(result.get("retCode")) is not int
+            or "code" in result or "data" in result):
         raise JiraError(unknown, bool(request_id), reason="response_schema")
     if result["retCode"] != 200:
         # Only the success code is documented for this gateway.

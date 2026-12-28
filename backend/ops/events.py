@@ -124,7 +124,7 @@ def events(request, data, project_id, pk=None):
             case.delete()
         audit(request.user, "delete", record, before=before)
         from .sprints import prune_sprint_scope
-        prune_sprint_scope(project=project, event_id=record.pk)
+        prune_sprint_scope(project, request.user, event_id=record.pk)
         record.delete()
         return None, 204
     require(

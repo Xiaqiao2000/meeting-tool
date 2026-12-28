@@ -18,10 +18,12 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'saved'): void
+  (e: 'conflict'): void
 }>()
 
 const store = useAppStore()
 const saving = ref(false)
+const conflicted = ref(false)
 const errorMsg = ref('')
 
 const form = reactive({
@@ -51,6 +53,7 @@ watch(
   ([open, item]) => {
     if (!open || !item) return
     errorMsg.value = ''
+    conflicted.value = false
     form.status = item.status
     form.done = item.done
     form.start_date = item.start_date || ''
@@ -84,7 +87,7 @@ function selectTodoStatus(next: TodoStatus) {
 
 async function handleSave() {
   const item = props.item
-  if (!item || saving.value || isReadOnly.value) return
+  if (!props.open || !item || saving.value || conflicted.value || isReadOnly.value) return
   errorMsg.value = ''
 
   if (canFullEdit.value && isTodo.value && form.start_date && form.end_date && form.start_date > form.end_date) {
@@ -142,8 +145,9 @@ async function handleSave() {
     emit('close')
   } catch (err) {
     if (err instanceof ApiError && err.status === 409) {
-      errorMsg.value = err.message || '该任务已被他人修改，已为您刷新最新数据，请核对后重试'
-      emit('saved')
+      conflicted.value = true
+      errorMsg.value = (err.message || '任务已变化') + '。本次修改未保存，请保留所需内容，关闭后重新打开核对。'
+      emit('conflict')
     } else {
       errorMsg.value = err instanceof Error && err.message ? err.message : '保存失败，请重试'
     }
@@ -154,7 +158,7 @@ async function handleSave() {
 </script>
 
 <template>
-  <AppModal :open="open" :title="modalTitle" width="540px" @close="emit('close')">
+  <AppModal :open="open" :title="modalTitle" width="540px" :dismissible="!saving" @close="emit('close')">
     <div v-if="item" class="stem-body">
       <div class="stem-summary">
         <div class="stem-badges">
@@ -343,7 +347,7 @@ async function handleSave() {
           v-if="!isReadOnly"
           type="button"
           class="btn btn-primary"
-          :disabled="saving"
+          :disabled="saving || conflicted"
           @click="handleSave"
         >
           {{ saving ? '保存中...' : '保存修改' }}

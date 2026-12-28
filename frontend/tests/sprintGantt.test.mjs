@@ -1,5 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
+import { compileScript, parse } from 'vue/compiler-sfc'
+import * as vue from 'vue'
+import ts from 'typescript'
+import * as builder from '../src/utils/sprintDragBuilder.ts'
 import {
   computeBarGeometry,
   computeTimelineWindow,
@@ -295,6 +301,188 @@ test('拖拉拽编排支持拖入子事件短期里程碑、单条待办、排�
   const preservedPatches = diffDraftToPatches(cleanDraft, [staleCand], { preserveOrder: true })
   assert.equal(preservedPatches.length, 1)
   assert.deepEqual(preservedPatches[0].sprint_scope, { order: 4, milestone_ids: [20] })
+})
+
+function candidate(overrides = {}) {
+  return {
+    id: 1, version: 4, can_manage: true, group_kind: 'standard',
+    sprint_active: true, sprint_target_date: '2026-12-31',
+    sprint_scope: { order: 7, todo_ids: [21] },
+    scope_options: [{ id: 2, tasks: [{ id: 21 }, { id: 22 }] }],
+    ...overrides
+  }
+}
+
+test('选定项全部失效或移除最后一项时退出冲刺，保留目标日，不改只读项目与原整项目', () => {
+  const candidates = [
+    candidate({ scope_options: [] }),
+    candidate({ id: 2, group_kind: 'events', sprint_scope: {
+      event_ids: [80], event_plans: [{ event_id: 81, plan: 'short' }], task_ids: [{ event_id: 82, task_id: 90 }]
+    }, scope_options: [] }),
+    candidate({ id: 3, can_manage: false, scope_options: [] }),
+    candidate({ id: 4, sprint_scope: { order: 9 } }),
+    candidate({ id: 5 })
+  ]
+  const draft = removeChipFromDraft(initDraftFromCandidates(candidates), { kind: 'todo', projectId: 5, todoId: 21 })
+  assert.deepEqual(draft.map(d => d.projectId), [4])
+  assert.equal(draft[0].fullProject, true)
+  assert.deepEqual(diffDraftToPatches(draft, candidates), [1, 2, 5].map(projectId => ({
+    projectId, version: 4, sprint_active: false, sprint_target_date: '2026-12-31', sprint_scope: {}
+  })))
+})
+
+test('全局编排清理部分失效范围，保留有效子项及原项目顺序', () => {
+  const candidates = [
+    candidate({ sprint_scope: { order: 7, milestone_ids: [999], todo_ids: [21, 999] } }),
+    candidate({ id: 2, group_kind: 'events', sprint_scope: {
+      order: 2, event_ids: [70, 71], event_plans: [{ event_id: 72, plan: 'short' }],
+      task_ids: [{ event_id: 72, task_id: 90 }, { event_id: 72, task_id: 91 }]
+    }, scope_options: [{ id: 71 }, { id: 72, plans: [{ plan: 'long', tasks: [{ id: 91 }] }] }] })
+  ]
+  const draft = initDraftFromCandidates(candidates)
+  assert.deepEqual(draft.map(d => d.projectId), [2, 1])
+  assert.deepEqual(diffDraftToPatches(draft, candidates).map(p => p.sprint_scope), [
+    { order: 7, todo_ids: [21] },
+    { order: 2, event_ids: [71], task_ids: [{ event_id: 72, task_id: 91 }] }
+  ])
+})
+
+class Conflict extends Error {
+  status = 409
+}
+
+// 直接运行组件 setup，保留 Vue 响应式和生命周期，接口只使用内存数据。
+function mountSprint(t, path, initial, api) {
+  const props = vue.reactive(initial)
+  const emitted = []
+  const store = { emitLiveSync() {}, onLiveSync() {}, toast() {}, notifyError(err) { throw err } }
+  const modules = {
+    vue, '@/api/client': { api, ApiError: Conflict }, '@/utils/sprintDragBuilder': builder,
+    '@/stores/app': { useAppStore: () => store }
+  }
+  const source = readFileSync(new URL('../src/' + path + '.vue', import.meta.url), 'utf8')
+  const script = compileScript(parse(source).descriptor, { id: 'sprint' })
+  const { outputText } = ts.transpileModule(script.content, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+  })
+  const exports = {}
+  runInNewContext(outputText, { exports, require: id => modules[id] ?? {}, window: { addEventListener() {}, removeEventListener() {} } })
+  let vm
+  const app = vue.createRenderer({ createComment: () => ({}), insert() {}, remove() {} }).createApp({
+    setup() {
+      vm = exports.default.setup(props, { expose() {}, emit: name => emitted.push(name) })
+      return () => null
+    }
+  })
+  app.mount({})
+  t.after(() => app.unmount())
+  return { vm, props, emitted }
+}
+
+test('看板未加载或加载失败时不能打开编排', async t => {
+  const { vm } = mountSprint(t, 'views/sprints/SprintWarRoomView', {}, {
+    getSprintBoard: async () => { throw new Error('加载失败') }
+  })
+  vm.openBuilder()
+  assert.equal(vm.builderOpen.value, false)
+  await vue.nextTick()
+  vm.openBuilder()
+  assert.equal(vm.builderOpen.value, false)
+})
+
+test('空列表打开后收到数据、编辑中刷新或失去权限，均不能把旧草稿写入新版本', async t => {
+  const calls = []
+  const { vm, props } = mountSprint(t, 'components/SprintDragBuilderModal', { open: true, candidates: [] }, {
+    updateProject: async (id, patch) => { calls.push(patch); return { version: patch.version + 1 } }
+  })
+  props.candidates = [candidate()]
+  await vue.nextTick()
+  await vm.handleApply()
+  assert.equal(calls.length, 0)
+  for (const changed of [candidate({ version: 5, sprint_scope: { order: 7, todo_ids: [22] } }), candidate({ can_manage: false })]) {
+    props.open = false
+    props.candidates = [candidate()]
+    await vue.nextTick()
+    props.open = true
+    await vue.nextTick()
+    vm.handleClearPanel()
+    props.candidates = [changed]
+    await vue.nextTick()
+    await vm.handleApply()
+    assert.equal(calls.length, 0)
+  }
+})
+
+test('编排保存中途冲突时仅推进已保存的项目，保留未完成变更并阻止旧版本重试', async t => {
+  const calls = []
+  const { vm, props, emitted } = mountSprint(t, 'components/SprintDragBuilderModal', {
+    open: true, candidates: [candidate(), candidate({ id: 2 })]
+  }, {
+    updateProject: async (id, patch) => {
+      calls.push([id, patch.version])
+      if (id === 2) throw new Conflict('版本冲突')
+      return { version: patch.version + 1 }
+    }
+  })
+  vm.handleClearPanel()
+  await vm.handleApply()
+  assert.deepEqual(emitted, ['conflict'])
+  assert.deepEqual(vm.pendingPatches.value.map(p => p.projectId), [2])
+  assert.equal(props.candidates[0].version, 4)
+  props.candidates = [candidate({ version: 5, sprint_active: false }), candidate({ id: 2, version: 5 })]
+  await vue.nextTick()
+  await vm.handleApply()
+  assert.deepEqual(calls, [[1, 4], [2, 4]])
+})
+
+test('任务冲突保留草稿，重复保存不再提交旧版本，重开使用最新版本', async t => {
+  const versions = []
+  const { vm, props, emitted } = mountSprint(t, 'components/SprintTaskEditModal', { open: true, item: makeItem({ version: 1, can_edit: true }) }, {
+    updateTodo: async (id, patch) => {
+      versions.push(patch.version)
+      if (patch.version === 1) throw new Conflict('版本冲突')
+    }
+  })
+  vm.form.block_reason = '待核对'
+  await vm.handleSave()
+  await vm.handleSave()
+  assert.equal(vm.form.block_reason, '待核对')
+  assert.deepEqual(versions, [1])
+  assert.deepEqual(emitted, ['conflict'])
+  props.open = false
+  await vue.nextTick()
+  props.item = makeItem({ version: 2, can_edit: true })
+  props.open = true
+  await vue.nextTick()
+  await vm.handleSave()
+  assert.deepEqual(versions, [1, 2])
+})
+
+test('全局和单项目风险编辑均保留草稿，刷新后禁止覆盖新版本，重新编辑读取新内容', async t => {
+  for (const global of [true, false]) {
+    let project = candidate({ risk: '旧内容', groups: [] })
+    const calls = []
+    const { vm } = mountSprint(t, global ? 'views/sprints/SprintWarRoomView' : 'views/projects/ProjectSprintPanel', { projectId: 1 }, {
+      getSprintBoard: async () => ({ projects: [project] }),
+      updateProject: async (id, patch) => calls.push(patch)
+    })
+    const refresh = global ? vm.loadBoard : vm.loadPanel
+    const edit = () => global ? vm.startEditRisk(project) : vm.toggleRisk()
+    const save = () => global ? vm.saveProjectRisk(project) : vm.saveRisk()
+    await refresh()
+    edit()
+    vm.riskDraft.value = '未保存'
+    project = { ...project, version: 5, risk: '新内容' }
+    await refresh(true)
+    await save()
+    assert.equal(vm.riskDraft.value, '未保存')
+    assert.equal(calls.length, 0)
+    edit()
+    edit()
+    assert.equal(vm.riskDraft.value, '新内容')
+    await save()
+    assert.equal(calls[0].version, 5)
+  }
 })
 
 test('按人去重保留更高编辑权限、仅看风险保留未排期项、过滤过期已完成项', () => {

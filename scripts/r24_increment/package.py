@@ -50,6 +50,7 @@ BACKEND = {
     "backend/ops/events.py",
     "backend/ops/http.py",
     "backend/ops/incident_report.py",
+    "backend/ops/jira.py",
     "backend/ops/jira_create_api.py",
     "backend/ops/models.py",
     "backend/ops/projects.py",

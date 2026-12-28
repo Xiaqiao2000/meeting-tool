@@ -5,7 +5,7 @@ import SprintDailyTaskList from '@/components/SprintDailyTaskList.vue'
 import SprintDragBuilderModal from '@/components/SprintDragBuilderModal.vue'
 import SprintGanttChart from '@/components/SprintGanttChart.vue'
 import SprintTaskEditModal from '@/components/SprintTaskEditModal.vue'
-import { api } from '@/api/client'
+import { api, ApiError } from '@/api/client'
 import type {
   Project,
   SprintBoardResponse,
@@ -41,6 +41,7 @@ const targetDateDraft = ref('')
 const builderOpen = ref(false)
 const savingMeta = ref(false)
 const editingRisk = ref(false)
+const riskVersion = ref<number | null>(null)
 const riskDraft = ref('')
 
 const busyIds = reactive(new Set<string>())
@@ -60,7 +61,6 @@ async function loadPanel(silent = false) {
     const sp = res.projects[0]
     if (sp) {
       targetDateDraft.value = sp.sprint_target_date || ''
-      if (!editingRisk.value) riskDraft.value = sp.risk || ''
     }
   } catch (err) {
     if (seq !== reqSeq) return
@@ -71,6 +71,7 @@ async function loadPanel(silent = false) {
 }
 
 const sprintProject = computed(() => board.value?.projects[0] || null)
+const panelReady = computed(() => sprintProject.value?.id === props.projectId && !loading.value && !errorMsg.value)
 const scopeUnitLabel = computed(() => (sprintProject.value?.group_kind === 'events' ? '子事件/阶段' : '里程碑/待办'))
 
 // Adapt single SprintProject to SprintCandidate[] so the exact same Drag-and-Drop Builder works inside a single project!
@@ -206,13 +207,23 @@ async function toggleAllScopeTemp() {
   await loadPanel(false)
 }
 
+function toggleRisk() {
+  const sp = sprintProject.value
+  if (savingMeta.value || !panelReady.value || !sp?.can_manage) return
+  editingRisk.value = !editingRisk.value
+  if (editingRisk.value) {
+    riskVersion.value = sp.version
+    riskDraft.value = sp.risk || ''
+  }
+}
+
 async function saveRisk() {
   const sp = sprintProject.value
-  if (!sp || !sp.can_manage || savingMeta.value) return
+  if (!sp?.can_manage || savingMeta.value || !editingRisk.value || riskVersion.value !== sp.version) return
   savingMeta.value = true
   try {
     await api.updateProject(sp.id, {
-      version: sp.version,
+      version: riskVersion.value,
       risk: riskDraft.value.trim()
     })
     store.emitLiveSync('project', { projectId: sp.id })
@@ -221,13 +232,19 @@ async function saveRisk() {
     await loadPanel(true)
     emit('updated')
   } catch (err) {
-    store.notifyError(err, '保存风险说明失败')
+    if (err instanceof ApiError && err.status === 409) {
+      riskVersion.value = null
+      await loadPanel()
+    } else {
+      store.notifyError(err, '保存风险说明失败')
+    }
   } finally {
     savingMeta.value = false
   }
 }
 
 function openEditModal(item: SprintTaskItem) {
+  if (!panelReady.value) return
   editingItem.value = item
   editModalOpen.value = true
 }
@@ -285,6 +302,9 @@ function onTaskOrBuilderSaved() {
 watch(
   () => props.projectId,
   () => {
+    board.value = null
+    editModalOpen.value = false
+    editingItem.value = null
     editingRisk.value = false
     builderOpen.value = false
     showAllScopeTemp.value = false
@@ -364,6 +384,7 @@ onBeforeUnmount(() => {
               type="button"
               class="btn btn-sm"
               :class="{ 'btn-scope-active': sprintProject.scope_selected_count > 0 }"
+              :disabled="!panelReady || savingMeta"
               @click="builderOpen = true"
             >
               ⇄
@@ -464,7 +485,8 @@ onBeforeUnmount(() => {
             v-if="sprintProject.can_manage"
             type="button"
             class="btn btn-sm"
-            @click="editingRisk = !editingRisk"
+            :disabled="!panelReady || savingMeta"
+            @click="toggleRisk"
           >
             {{ editingRisk ? '收起风险编辑' : '编辑风险与应对' }}
           </button>
@@ -474,6 +496,9 @@ onBeforeUnmount(() => {
 
       <!-- Inline Project Risk Editor / Display -->
       <div v-if="editingRisk" class="panel psp-risk-edit">
+        <span v-if="riskVersion !== sprintProject.version || !sprintProject.can_manage" role="alert">
+          项目或权限已变化，本次修改未保存。请保留所需内容，关闭后重新编辑。
+        </span>
         <textarea
           v-model="riskDraft"
           class="input"
@@ -481,11 +506,11 @@ onBeforeUnmount(() => {
           placeholder="记录本项目冲刺风险、依赖阻塞与应对方案..."
         />
         <div class="psp-risk-actions">
-          <button type="button" class="btn btn-sm" @click="editingRisk = false">取消</button>
+          <button type="button" class="btn btn-sm" :disabled="savingMeta" @click="editingRisk = false">取消</button>
           <button
             type="button"
             class="btn btn-sm btn-primary"
-            :disabled="savingMeta"
+            :disabled="savingMeta || !sprintProject.can_manage || riskVersion !== sprintProject.version"
             @click="saveRisk"
           >
             {{ savingMeta ? '保存中...' : '保存风险说明' }}
@@ -531,6 +556,7 @@ onBeforeUnmount(() => {
       :project="sprintProject"
       :today="board?.today || ''"
       @close="editModalOpen = false"
+      @conflict="loadPanel()"
       @saved="onTaskOrBuilderSaved"
     />
 
@@ -541,6 +567,7 @@ onBeforeUnmount(() => {
       :focus-project-id="projectId"
       :single-project-mode="true"
       @close="builderOpen = false"
+      @conflict="loadPanel()"
       @saved="onTaskOrBuilderSaved"
     />
   </div>

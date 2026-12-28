@@ -1,11 +1,16 @@
 from datetime import timedelta
+from unittest.mock import Mock
 
 from django.test import TestCase
 from django.utils import timezone
 
+from .jira import next_job
+from .jira_client import JiraError
 from .models import (
+    Audit,
     EventRemediation,
     Incident,
+    JiraJob,
     Milestone,
     Person,
     Project,
@@ -460,9 +465,225 @@ class SprintBoardTests(TestCase):
         std_item_ids = {i["raw_id"] for g in p_std["groups"] for i in g["items"]}
         self.assertEqual(std_item_ids, {td1.pk})
 
-    def test_audit_pruning_create_validation_and_inactive_target_date(self):
-        from .models import Audit
+    def test_invalid_scope_does_not_silently_select_the_whole_project(self):
+        standard = Project.objects.create(name="普通项目", group=self.std_group, reporter=self.sre)
+        events = Project.objects.create(name="事件项目", group=self.event_group, reporter=self.sre)
+        for project, scope in (
+            (standard, []),
+            (standard, {"todo_ids": False}),
+            (standard, {"milestone_ids": {}}),
+            (standard, {"event_ids": [1]}),
+            (standard, {"event_plans": [{"event_id": 1, "plan": "short"}]}),
+            (standard, {"task_ids": [{"event_id": 1, "task_id": 1}]}),
+            (events, {"event_ids": 0}),
+            (events, {"event_plans": ""}),
+            (events, {"task_ids": {}}),
+            (events, {"milestone_ids": [1]}),
+            (events, {"todo_ids": [1]}),
+        ):
+            with self.subTest(project=project.pk, scope=scope):
+                response = self.client.patch(
+                    f"/api/projects/{project.pk}",
+                    {"version": project.version, "sprint_active": True, "sprint_scope": scope},
+                    content_type="application/json",
+                )
+                self.assertEqual(response.status_code, 400, response.content)
+                version = project.version
+                project.refresh_from_db()
+                self.assertEqual(project.version, version)
+                self.assertFalse(project.sprint_active)
+                self.assertEqual(project.sprint_scope, {})
 
+    def test_deleting_one_selected_todo_keeps_order_and_remaining_selection(self):
+        project = Project.objects.create(name="限选待办", group=self.std_group, reporter=self.sre, sprint_active=True)
+        milestone = Milestone.objects.create(project=project, title="上线")
+        removed, kept, other = [
+            Todo.objects.create(milestone=milestone, title=title, assignee=self.member)
+            for title in ("删除项", "保留项", "未选项")
+        ]
+        project.sprint_scope = {"order": 0, "todo_ids": [removed.pk, kept.pk]}
+        project.save(update_fields=["sprint_scope"])
+        version = project.version
+        response = self.client.delete(
+            f"/api/todos/{removed.pk}", {"version": removed.version}, content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 204, response.content)
+        project.refresh_from_db()
+        self.assertEqual(project.version, version + 1)
+        self.assertTrue(project.sprint_active)
+        self.assertEqual(project.sprint_scope, {"order": 0, "todo_ids": [kept.pk]})
+        board = self.client.get("/api/sprints/board").json()
+        self.assertEqual([i["raw_id"] for i in board["projects"][0]["groups"][0]["items"]], [kept.pk])
+        self.assertTrue(Todo.objects.filter(pk=other.pk, deleted=False).exists())
+        stale = self.client.patch(
+            f"/api/projects/{project.pk}", {"version": version, "sprint_scope": {}}, content_type="application/json",
+        )
+        self.assertEqual(stale.status_code, 409)
+
+    def test_kind_switch_cannot_turn_a_detail_selection_into_the_whole_project(self):
+        for whole in (False, True):
+            project = Project.objects.create(name=f"切换{whole}", group=self.std_group, reporter=self.sre,
+                                             sprint_active=True, sprint_target_date=self.today)
+            milestone = Milestone.objects.create(project=project, title="上线")
+            project.sprint_scope = {"order": 1} if whole else {"order": 1, "milestone_ids": [milestone.pk]}
+            project.save(update_fields=["sprint_scope"])
+            for group in (self.event_group, self.std_group):
+                response = self.client.patch(
+                    f"/api/projects/{project.pk}", {"version": project.version, "group_id": group.pk},
+                    content_type="application/json",
+                )
+                self.assertEqual(response.status_code, 200, response.content)
+                project.refresh_from_db()
+                self.assertEqual(project.sprint_active, whole)
+                self.assertEqual(project.sprint_target_date, self.today)
+                self.assertEqual(project.sprint_scope, {"order": 1} if whole else {})
+
+    def test_removing_last_milestone_or_manual_event_exits_sprint(self):
+        for group in (self.std_group, self.event_group):
+            project = Project.objects.create(name=group.name, group=group, reporter=self.sre,
+                                             sprint_active=True, sprint_target_date=self.today)
+            if group == self.event_group:
+                row = ProjectEvent.objects.create(project=project, title="手工事件", occurred_at=timezone.now(),
+                                                  recorder=self.sre)
+                case = EventRemediation.objects.create(manual_event=row, owner=self.sre)
+                task = RemediationTask.objects.create(remediation=case, plan="short", title="待办", assignee=self.sre)
+                project.sprint_scope = {"event_ids": [row.pk], "event_plans": [{"event_id": row.pk, "plan": "long"}],
+                                        "task_ids": [{"event_id": row.pk, "task_id": task.pk}]}
+                url = f"/api/projects/{project.pk}/events/{row.pk}"
+            else:
+                row = Milestone.objects.create(project=project, title="上线")
+                project.sprint_scope = {"milestone_ids": [row.pk]}
+                url = f"/api/milestones/{row.pk}"
+            project.save(update_fields=["sprint_scope"])
+            response = self.client.delete(url, {"version": row.version}, content_type="application/json")
+            self.assertEqual(response.status_code, 204, response.content)
+            project.refresh_from_db()
+            self.assertFalse(project.sprint_active)
+            self.assertEqual(project.sprint_scope, {})
+            self.assertEqual(project.sprint_target_date, self.today)
+
+    def test_sdk_delete_prunes_only_after_success_and_leaves_whole_project_intact(self):
+        for whole in (False, True):
+            project = Project.objects.create(name=f"联动删除{whole}", group=self.std_group, reporter=self.sre,
+                                             sprint_active=True, sprint_target_date=self.today)
+            milestone = Milestone.objects.create(project=project, title="上线")
+            todo = Todo.objects.create(milestone=milestone, title="联动待办", assignee=self.member,
+                                       sync_state="queued", jira_key=f"OPS-{project.pk}", jira_gateway=False)
+            scope = {"order": 1} if whole else {"order": 1, "todo_ids": [todo.pk]}
+            project.sprint_scope = scope
+            project.save(update_fields=["sprint_scope"])
+            job = JiraJob.objects.create(todo=todo, action="delete", payload={"title": todo.title, "description": ""})
+            client = Mock()
+            client.request.side_effect = JiraError("删除失败")
+            self.assertTrue(next_job(lambda: client))
+            project.refresh_from_db()
+            todo.refresh_from_db()
+            self.assertFalse(todo.deleted)
+            self.assertTrue(project.sprint_active)
+            self.assertEqual(project.sprint_scope, scope)
+            version = project.version
+            JiraJob.objects.filter(pk=job.pk, state="failed").update(state="queued")
+            client.request.side_effect = None
+            self.assertTrue(next_job(lambda: client))
+            project.refresh_from_db()
+            todo.refresh_from_db()
+            self.assertTrue(todo.deleted)
+            self.assertEqual(project.sprint_active, whole)
+            self.assertEqual(project.sprint_target_date, self.today)
+            self.assertEqual(project.sprint_scope, scope if whole else {})
+            self.assertEqual(project.version, version if whole else version + 1)
+
+    def test_last_task_deleted_or_moved_out_of_selected_phase(self):
+        for delete in (True, False):
+            project = Project.objects.create(name=f"选定整改阶段{delete}", group=self.event_group, reporter=self.sre,
+                                             sprint_active=True, sprint_target_date=self.today)
+            event = ProjectEvent.objects.create(project=project, title="手工事件", occurred_at=timezone.now(),
+                                                recorder=self.sre)
+            case = EventRemediation.objects.create(manual_event=event, owner=self.sre)
+            first, last = [
+                RemediationTask.objects.create(remediation=case, plan="short", title=name, assignee=self.sre)
+                for name in ("第一项", "最后一项")
+            ]
+            scope = {"order": 7, "event_plans": [{"event_id": event.pk, "plan": "short"}]}
+            project.sprint_scope = scope
+            project.save(update_fields=["sprint_scope"])
+            version = project.version
+            path = f"/api/projects/{project.pk}/events/{event.pk}/remediation/tasks/"
+            response = self.client.delete(path + str(first.pk), {"version": first.version}, content_type="application/json")
+            self.assertEqual(response.status_code, 204, response.content)
+            project.refresh_from_db()
+            self.assertTrue(project.sprint_active)
+            self.assertEqual(project.sprint_scope, scope)
+            self.assertEqual(project.version, version)
+            if delete:
+                response = self.client.delete(path + str(last.pk), {"version": last.version}, content_type="application/json")
+                self.assertEqual(response.status_code, 204, response.content)
+            else:
+                response = self.client.patch(path + str(last.pk), {"version": last.version, "plan": "long"},
+                                             content_type="application/json")
+                self.assertEqual(response.status_code, 200, response.content)
+                self.assertTrue(RemediationTask.objects.filter(pk=last.pk, plan="long").exists())
+            project.refresh_from_db()
+            self.assertFalse(project.sprint_active)
+            self.assertEqual(project.sprint_scope, {})
+            self.assertEqual(project.sprint_target_date, self.today)
+            self.assertEqual(project.version, version + 1)
+            stale = self.client.patch(f"/api/projects/{project.pk}",
+                                      {"version": project.version, "sprint_scope": scope, "sprint_active": True},
+                                      content_type="application/json")
+            self.assertEqual(stale.status_code, 400)
+
+    def test_preserved_wrong_kind_scope_after_rollback_never_expands(self):
+        project = Project.objects.create(name="回退后切换过类型", group=self.std_group, reporter=self.sre,
+                                         sprint_active=True, sprint_scope={"event_ids": [123]})
+        milestone = Milestone.objects.create(project=project, title="里程碑")
+        Todo.objects.create(milestone=milestone, title="未选中", assignee=self.member)
+        row = self.client.get(f"/api/sprints/board?project_id={project.pk}").json()["projects"][0]
+        self.assertTrue(row["scope_stale"])
+        self.assertEqual(row["groups"], [])
+
+    def test_last_shared_remediation_task_removes_both_projects_from_sprints(self):
+        incident = Incident.objects.create(jira_key="INC-902", reason="共享事件", occurred_at=timezone.now())
+        case = EventRemediation.objects.create(incident=incident, owner=self.sre)
+        selected = RemediationTask.objects.create(remediation=case, plan="short", title="选中整改", assignee=self.member)
+        other = RemediationTask.objects.create(remediation=case, plan="long", title="其他整改", assignee=self.member)
+        links = []
+        for order in (0, 1):
+            project = Project.objects.create(
+                name=f"共享事件项目{order}", group=self.event_group, reporter=self.sre,
+                sprint_active=True, sprint_target_date=self.today,
+            )
+            event = ProjectEvent.objects.create(
+                project=project, incident=incident, title="共享事件", description="演练",
+                occurred_at=incident.occurred_at, recorder=self.sre,
+            )
+            project.sprint_scope = {"order": order, "task_ids": [{"event_id": event.pk, "task_id": selected.pk}]}
+            project.save(update_fields=["sprint_scope"])
+            links.append((project, event))
+
+        # Delete through the higher project ID to exercise cleanup of the other link.
+        source, event = links[-1]
+        response = self.client.delete(
+            f"/api/projects/{source.pk}/events/{event.pk}/remediation/tasks/{selected.pk}",
+            {"version": selected.version}, content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 204, response.content)
+        for project, _ in links:
+            previous, version = project.sprint_scope, project.version
+            project.refresh_from_db()
+            self.assertFalse(project.sprint_active)
+            self.assertEqual(project.sprint_target_date, self.today)
+            self.assertEqual(project.sprint_scope, {})
+            self.assertEqual(project.version, version + 1)
+            change = Audit.objects.get(object_type="Project", object_id=str(project.pk), action="update")
+            self.assertEqual(change.before["sprint_scope"], previous)
+            self.assertEqual(change.after["sprint_scope"], {})
+            self.assertFalse(change.after["sprint_active"])
+        self.assertFalse(RemediationTask.objects.filter(pk=selected.pk).exists())
+        self.assertTrue(RemediationTask.objects.filter(pk=other.pk).exists())
+        self.assertEqual(self.client.get("/api/sprints/board").json()["projects"], [])
+
+    def test_audit_pruning_create_validation_and_inactive_target_date(self):
         # 1. Create with non-empty sprint_scope IDs rejected
         bad_create = self.client.post(
             "/api/projects",
@@ -487,6 +708,7 @@ class SprintBoardTests(TestCase):
         proj.followers.add(self.sre, self.member)
         m1 = Milestone.objects.create(project=proj, title="里程碑1")
         td1 = Todo.objects.create(milestone=m1, title="待办1", assignee=self.member, end_date=self.today)
+        other = Todo.objects.create(milestone=m1, title="未选待办", assignee=self.member)
 
         before_audits = Audit.objects.filter(object_type="Project", object_id=str(proj.pk)).count()
         upd = self.client.patch(
@@ -514,6 +736,21 @@ class SprintBoardTests(TestCase):
         self.assertEqual(del_res.status_code, 204)
         proj.refresh_from_db()
         self.assertEqual(proj.sprint_scope, {})
+        self.assertFalse(proj.sprint_active)
+        self.assertEqual(proj.sprint_target_date, self.today + timedelta(days=2))
+        self.assertEqual(proj.version, upd.json()["version"] + 1)
+        updates = Audit.objects.filter(object_type="Project", object_id=str(proj.pk), action="update")
+        self.assertEqual(updates.count(), 2)
+        change = updates.order_by("pk").last()
+        self.assertEqual(change.actor, self.sre.username)
+        self.assertEqual(change.before["sprint_scope"], {"todo_ids": [td1.pk]})
+        self.assertTrue(change.before["sprint_active"])
+        self.assertEqual(change.after["sprint_scope"], {})
+        self.assertFalse(change.after["sprint_active"])
+        self.assertTrue(Todo.objects.filter(pk=other.pk, deleted=False).exists())
+        board = self.client.get("/api/sprints/board").json()
+        self.assertEqual(board["projects"], [])
+        self.assertEqual(board["summary"]["total"], 0)
 
         # 4. Deactivating sprint and moving start_date past old sprint_target_date auto-clears stale target
         off = self.client.patch(

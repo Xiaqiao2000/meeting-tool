@@ -376,7 +376,11 @@ def next_job(client_factory=Client, *, readbacks=None):
     except (KeyError, TypeError, ValueError, IndexError, AttributeError):
         state, message = "uncertain", "Jira 返回结构无法确认，请核对后回查"
         reason = "response_schema"
+    # Finalize SDK deletes in project -> todo -> job lock order, after the remote call.
+    delete_project_id = t.milestone.project_id if result and job.action == "delete" else None
     with transaction.atomic():
+        if delete_project_id is not None:
+            project = Project.all_objects.select_for_update().get(pk=delete_project_id)
         t = Todo.objects.select_for_update().get(pk=candidate["todo_id"])
         job = JiraJob.objects.select_for_update().get(pk=candidate["id"])
         if job.claim != token:
@@ -399,6 +403,9 @@ def next_job(client_factory=Client, *, readbacks=None):
                 )
                 t.refresh_from_db()
                 reason = "key_conflict"
+            if job.action == "delete":
+                from .sprints import prune_sprint_scope
+                prune_sprint_scope(project, "jira-worker", todo_id=t.pk)
         ref = job.payload.get("_request_id", "")
         if state != "done":
             suffix = f"（排查编号 {ref or 'job-' + str(job.pk)}）"

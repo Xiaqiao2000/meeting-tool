@@ -58,11 +58,9 @@ def _directory_pages(url):
         if remaining < 0 or monotonic() > deadline:
             raise ValueError
         result = json.loads(raw)
-        if page == 1 and isinstance(result, list):
-            # Older gateways send the complete directory as a bare array.
-            yield result
-            return
         if not isinstance(result, dict) or result.get("code") != "0000":
+            raise ValueError
+        if "retCode" in result or "retData" in result:
             raise ValueError
         rows = result.get("data")
         if not isinstance(rows, list) or rows == previous:

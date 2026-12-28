@@ -125,6 +125,12 @@ def projects(request, data, pk=None):
     return _projects(request, data, pk, linked_ids)
 
 
+def has_sprint_details(scope):
+    return isinstance(scope, dict) and any(
+        scope.get(key) for key in ("milestone_ids", "todo_ids", "event_ids", "event_plans", "task_ids")
+    )
+
+
 def _parse_sprint_scope(raw, project):
     if raw is None:
         return {}
@@ -137,12 +143,14 @@ def _parse_sprint_scope(raw, project):
         cleaned["order"] = integer(raw["order"], "order", 0, 10000)
 
     is_events = bool(project.group_id and project.group.kind == "events")
+    incompatible = {"milestone_ids", "todo_ids"} if is_events else {"event_ids", "event_plans", "task_ids"}
+    require(all(raw.get(key, []) == [] for key in incompatible), "冲刺明细范围与项目类型不符")
     if is_events:
-        ev_raw = raw.get("event_ids") or []
+        ev_raw = raw.get("event_ids", [])
         require(isinstance(ev_raw, list) and len(ev_raw) <= 200, "event_ids 应为不超过 200 项的列表")
         event_ids = list(dict.fromkeys(integer(v, "event_ids") for v in ev_raw))
 
-        plans_raw = raw.get("event_plans") or []
+        plans_raw = raw.get("event_plans", [])
         require(isinstance(plans_raw, list) and len(plans_raw) <= 200, "event_plans 应为不超过 200 项的列表")
         event_plans = []
         seen_plans = set()
@@ -156,7 +164,7 @@ def _parse_sprint_scope(raw, project):
                 seen_plans.add(key)
                 event_plans.append({"event_id": eid, "plan": plan})
 
-        tasks_raw = raw.get("task_ids") or []
+        tasks_raw = raw.get("task_ids", [])
         require(isinstance(tasks_raw, list) and len(tasks_raw) <= 500, "task_ids 应为不超过 500 项的列表")
         task_pairs = []
         seen_tasks = set()
@@ -183,12 +191,19 @@ def _parse_sprint_scope(raw, project):
                     )
                 )
                 require(len(ev_rows) == len(all_eids), "所选子事件不存在或不属于本项目")
-                if task_pairs:
+                if task_pairs or event_plans:
                     case_by_ev = {}
                     for ev in ev_rows:
                         case = getattr(ev.incident, "remediation", None) if ev.incident_id else getattr(ev, "private_remediation", None)
                         if case:
                             case_by_ev[ev.pk] = case.pk
+                if event_plans:
+                    available = set(RemediationTask.objects.filter(
+                        remediation_id__in=case_by_ev.values()
+                    ).values_list("remediation_id", "plan").distinct())
+                    require(all((case_by_ev.get(eid), plan) in available for eid, plan in seen_plans),
+                            "所选整改阶段已无待办，请重新编排")
+                if task_pairs:
                     req_tids = {t["task_id"] for t in task_pairs}
                     rem_by_tid = dict(
                         RemediationTask.objects.filter(pk__in=req_tids).values_list("pk", "remediation_id")
@@ -207,11 +222,11 @@ def _parse_sprint_scope(raw, project):
         if task_pairs:
             cleaned["task_ids"] = task_pairs
     else:
-        ms_raw = raw.get("milestone_ids") or []
+        ms_raw = raw.get("milestone_ids", [])
         require(isinstance(ms_raw, list) and len(ms_raw) <= 200, "milestone_ids 应为不超过 200 项的列表")
         milestone_ids = list(dict.fromkeys(integer(v, "milestone_ids") for v in ms_raw))
 
-        todo_raw = raw.get("todo_ids") or []
+        todo_raw = raw.get("todo_ids", [])
         require(isinstance(todo_raw, list) and len(todo_raw) <= 500, "todo_ids 应为不超过 500 项的列表")
         todo_ids = list(dict.fromkeys(integer(v, "todo_ids") for v in todo_raw))
 
@@ -348,9 +363,6 @@ def _projects(request, data, pk, linked_ids):
             )
     if before:
         check_project_type_change(p, before["group_kind"], linked_ids)
-        next_kind = p.group.kind if p.group_id else "standard"
-        if before["group_kind"] != next_kind:
-            p.sprint_scope = {}
     if "event_system_ids" in data:
         systems = data["event_system_ids"]
         require(isinstance(systems, list) and len(systems) <= 100 and all(
@@ -368,6 +380,12 @@ def _projects(request, data, pk, linked_ids):
         p.sprint_target_date = date_field(data["sprint_target_date"])
     if "sprint_scope" in data:
         p.sprint_scope = _parse_sprint_scope(data["sprint_scope"], p)
+    elif before and has_sprint_details(p.sprint_scope):
+        next_kind = p.group.kind if p.group_id else "standard"
+        if before["group_kind"] != next_kind:
+            # The old selection no longer applies. Do not implicitly select the entire new project.
+            p.sprint_active = False
+            p.sprint_scope = {}
     if (
         p.start_date
         and p.sprint_target_date
@@ -478,7 +496,7 @@ def write_milestone(request, data, pk, pid):
         m.deleted = True
         save_change(m)
         from .sprints import prune_sprint_scope
-        prune_sprint_scope(project=p, milestone_id=m.pk)
+        prune_sprint_scope(p, request.user, milestone_id=m.pk)
         return None, 204
     m.title = text_field(data, "title", m.title, 30, True)
     m.description = text_field(data, "description", m.description)
@@ -639,7 +657,7 @@ def write_todo(request, data, pk, m, *, validate_only=False):
         save_change(t)
         if not linked:
             from .sprints import prune_sprint_scope
-            prune_sprint_scope(project=p, todo_id=t.pk)
+            prune_sprint_scope(p, request.user, todo_id=t.pk)
         audit(
             request.user,
             "delete_requested" if linked else "delete",

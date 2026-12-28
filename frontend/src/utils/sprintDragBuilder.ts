@@ -33,31 +33,21 @@ export interface SprintProjectPatch {
   sprint_scope: SprintScope
 }
 
-function hasScopeSelection(scope: SprintScope | undefined, isEvents: boolean): boolean {
-  if (!scope) return false
-  if (isEvents) {
-    return Boolean(
-      (scope.event_ids && scope.event_ids.length > 0) ||
-        (scope.event_plans && scope.event_plans.length > 0) ||
-        (scope.task_ids && scope.task_ids.length > 0)
-    )
-  }
-  return Boolean(
-    (scope.milestone_ids && scope.milestone_ids.length > 0) ||
-      (scope.todo_ids && scope.todo_ids.length > 0)
-  )
+function hasScopeSelection(scope: SprintScope): boolean {
+  return Boolean(scope.event_ids?.length || scope.event_plans?.length || scope.task_ids?.length ||
+    scope.milestone_ids?.length || scope.todo_ids?.length)
+}
+
+function compareSprintOrder(a: SprintCandidate, b: SprintCandidate) {
+  const oa = a.sprint_scope?.order ?? 999999
+  const ob = b.sprint_scope?.order ?? 999999
+  return oa - ob || a.id - b.id
 }
 
 export function initDraftFromCandidates(candidates: SprintCandidate[]): SprintPanelDraftEntry[] {
-  const active = candidates.filter((c) => c.sprint_active)
-  active.sort((a, b) => {
-    const oa = typeof a.sprint_scope?.order === 'number' ? a.sprint_scope.order : 999999
-    const ob = typeof b.sprint_scope?.order === 'number' ? b.sprint_scope.order : 999999
-    if (oa !== ob) return oa - ob
-    return a.id - b.id
-  })
-
-  return active.map((c) => {
+  const active = candidates.filter((c) => c.sprint_active).sort(compareSprintOrder)
+  const draft: SprintPanelDraftEntry[] = []
+  for (const c of active) {
     const isEvents = c.group_kind === 'events'
     const sc = c.sprint_scope || {}
     const opts = c.scope_options || []
@@ -95,7 +85,9 @@ export function initDraftFromCandidates(candidates: SprintCandidate[]): SprintPa
     const scoped = isEvents
       ? eventIds.length > 0 || eventPlans.length > 0 || taskPairs.length > 0
       : milestoneIds.length > 0 || todoIds.length > 0
-    return {
+    // 整项目必须来自原本未限定的范围。最后一个选定项失效时，按移出冲刺处理。
+    if (!scoped && hasScopeSelection(sc)) continue
+    draft.push({
       projectId: c.id,
       targetDate: c.sprint_target_date || '',
       fullProject: !scoped,
@@ -104,8 +96,9 @@ export function initDraftFromCandidates(candidates: SprintCandidate[]): SprintPa
       taskPairs,
       milestoneIds,
       todoIds
-    }
-  })
+    })
+  }
+  return draft
 }
 
 function cloneDraft(draft: SprintPanelDraftEntry[]): SprintPanelDraftEntry[] {
@@ -359,12 +352,15 @@ export function diffDraftToPatches(
   const patches: SprintProjectPatch[] = []
   const draftByPid = new Map<number, { entry: SprintPanelDraftEntry; order: number }>()
   draft.forEach((entry, idx) => draftByPid.set(entry.projectId, { entry, order: idx }))
+  // 仅清理失效项或移除项目时，不重排其余项目，也不产生多余更新。
+  const retained = candidates.filter(c => c.sprint_active && draftByPid.has(c.id)).sort(compareSprintOrder)
+  const preserveOrder = options.preserveOrder || draft.every((entry, idx) => retained[idx]?.id === entry.projectId)
 
   for (const c of candidates) {
     if (!c.can_manage) continue
     const found = draftByPid.get(c.id)
     if (found) {
-      const nextOrder = options.preserveOrder
+      const nextOrder = preserveOrder
         ? (typeof c.sprint_scope?.order === 'number' ? c.sprint_scope.order : null)
         : found.order
       const nextScope = serializeEntryScope(found.entry, c.group_kind === 'events', nextOrder)

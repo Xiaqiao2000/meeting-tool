@@ -67,9 +67,9 @@ npm run build
 ## 可选联动
 
 - 在「后台设置 → AI 与模型管理」配置模型，也可通过 `ASSISTANT_LLM_URL`、`ASSISTANT_LLM_API_KEY` 和可选的 `ASSISTANT_LLM_MODEL` 提供部署配置。未接入模型时可用站内速查。启用模型后，问题、相关历史和检索摘要可能发送给已配置的服务，请按数据授权选择接入地址。
-- Jira 网关配置使用 `OPS_JIRA_CREATE_CONFIG` 指向仓库外的 JSON 文件。建单使用 `url`，状态查询使用 `query_url`。建单仍要求整数 `retCode=200` 与 `retData.key`。查询传入 `issue_key` 和 `format="yes"`，接受字符串 `code="0000"` 配 `data` 或整数 `retCode=200` 配 `retData`，拒绝混用。核对「工单号」与非空「状态」，「经办人」仅用于显示。成功回查后自动清除查单失败提示。启动 `jira_worker` 后，后台每分钟检查 Jira 状态，单独展示接口返回值，保留本地待办的完成状态。
+- Jira 网关配置使用 `OPS_JIRA_CREATE_CONFIG` 指向仓库外的 JSON 文件。建单使用 `url`，状态查询使用 `query_url`。建单仍要求整数 `retCode=200` 与 `retData.key`。查询传入 `issue_key` 和 `format="yes"`，仅接受字符串 `code="0000"` 和 `data` 对象。核对「工单号」与非空「状态」，「经办人」仅用于显示。成功回查后自动清除查单失败提示。启动 `jira_worker` 后，后台每分钟检查 Jira 状态，单独展示接口返回值，保留本地待办的完成状态。
 - OPS_ROBOT_URL 用于消息推送。项目总结提醒要求所有收件人资料齐全。逾期提醒可跳过缺号成员，同一成员每天最多提醒一次。
-- 用 `OPS_CMDB_SYSTEM_URL` 指定完整接口地址。CMDB 投产系统清单从 `page=1` 开始，每页 `pageSize=500`。支持 `code="0000"` 配 `data` 数组及原有的直接数组。分页响应满 500 条时继续查询，按系统 ID 去重，完整读取成功后缓存 5 分钟。
+- 用 `OPS_CMDB_SYSTEM_URL` 指定完整接口地址。CMDB 投产系统清单从 `page=1` 开始，每页 `pageSize=500`。仅接受字符串 `code="0000"` 和 `data` 数组。分页响应满 500 条时继续查询，按系统 ID 去重，完整读取成功后缓存 5 分钟。
 - LDAP、事件采集和 CMDB 须对接自己的服务。未配置的第三方服务不可用。仅在获准的环境中启动后台任务。
 
 本仓库提供应用源码、迁移、配置模板和使用合成数据的回归用例。现有实例升级前，请核对迁移、附件目录、反向代理与本地配置。本仓库不含现场数据、部署凭据或历史升级包。

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
 import AppModal from '@/components/AppModal.vue'
-import { api } from '@/api/client'
+import { api, ApiError } from '@/api/client'
 import type {
   EventRemediationPlanType,
   SprintCandidate,
@@ -36,6 +36,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   (e: 'close'): void
   (e: 'saved'): void
+  (e: 'conflict'): void
 }>()
 
 const store = useAppStore()
@@ -43,6 +44,8 @@ const store = useAppStore()
 const search = ref('')
 const kindFilter = ref<'all' | 'events' | 'standard' | 'overdue'>('all')
 const draft = ref<SprintPanelDraftEntry[]>([])
+const baseline = ref<SprintCandidate[]>([])
+const conflict = ref('')
 const saving = ref(false)
 
 // Tree expansion states (Left resource panel)
@@ -58,15 +61,18 @@ const dropOverCardPid = ref<number | null>(null)
 
 const candidateById = computed(() => {
   const map = new Map<number, SprintCandidate>()
-  for (const c of props.candidates) map.set(c.id, c)
+  for (const c of baseline.value) map.set(c.id, c)
   return map
 })
 
 watch(
   () => props.open,
   (isOpen) => {
+    // 基线与草稿同时建立，后台刷新不能单独替换版本号或增减待比较的项目。
+    baseline.value = isOpen ? props.candidates.map(c => ({ ...c })) : []
+    draft.value = initDraftFromCandidates(baseline.value)
+    conflict.value = ''
     if (!isOpen) return
-    draft.value = initDraftFromCandidates(props.candidates)
     expandedProjects.clear()
     expandedGroups.clear()
     expandedPlans.clear()
@@ -74,8 +80,8 @@ watch(
       expandedProjects.add(props.focusProjectId)
     } else {
       // Auto-expand first event project and first standard project so user immediately sees draggable sub-events & milestones
-      const firstEv = props.candidates.find((c) => c.group_kind === 'events')
-      const firstStd = props.candidates.find((c) => c.group_kind === 'standard')
+      const firstEv = baseline.value.find((c) => c.group_kind === 'events')
+      const firstStd = baseline.value.find((c) => c.group_kind === 'standard')
       if (firstEv) expandedProjects.add(firstEv.id)
       if (firstStd) expandedProjects.add(firstStd.id)
     }
@@ -84,7 +90,7 @@ watch(
 )
 
 const pendingPatches = computed(() =>
-  diffDraftToPatches(draft.value, props.candidates, { preserveOrder: props.singleProjectMode })
+  diffDraftToPatches(draft.value, baseline.value, { preserveOrder: props.singleProjectMode })
 )
 
 function optionMatchesQuery(opt: SprintScopeOption, kw: string): boolean {
@@ -108,7 +114,7 @@ function optionMatchesQuery(opt: SprintScopeOption, kw: string): boolean {
 
 const filteredCandidates = computed(() => {
   const kw = search.value.trim().toLowerCase()
-  return props.candidates.filter((c) => {
+  return baseline.value.filter((c) => {
     if (kindFilter.value === 'events' && c.group_kind !== 'events') return false
     if (kindFilter.value === 'standard' && c.group_kind !== 'standard') return false
     if (kindFilter.value === 'overdue') {
@@ -243,7 +249,7 @@ function addPayload(payload: SprintDragPayload) {
     store.toast('需项目汇报人或项目 SRE 权限才能编排该项目', 'info')
     return
   }
-  draft.value = dropPayloadIntoDraft(draft.value, props.candidates, payload)
+  draft.value = dropPayloadIntoDraft(draft.value, baseline.value, payload)
 }
 
 function removePayload(payload: SprintDragPayload) {
@@ -290,7 +296,7 @@ function onCardDragEnd() {
 
 function handleAddAllOverdue() {
   const beforeCount = JSON.stringify(draft.value)
-  draft.value = addAllOverdueToDraft(draft.value, props.candidates)
+  draft.value = addAllOverdueToDraft(draft.value, baseline.value)
   if (JSON.stringify(draft.value) === beforeCount) {
     store.toast('所有逾期子事件阶段与里程碑均已在冲刺面板中', 'info')
   } else {
@@ -336,20 +342,24 @@ function planBadge(pl: SprintScopePlanOption): string {
   return pl.plan === 'short' ? '短期里程碑' : '长期里程碑'
 }
 
-const savedVersions = reactive<Record<number, number>>({})
-
-watch(
-  () => props.candidates,
-  () => {
-    for (const k of Object.keys(savedVersions)) delete savedVersions[Number(k)]
-  }
-)
+function reportConflict(suffix = '') {
+  conflict.value = '项目或权限已变化' + suffix + '，请关闭后重新打开编排并核对。'
+  emit('conflict')
+}
 
 async function handleApply() {
-  if (saving.value) return
+  if (saving.value || conflict.value || !props.open) return
   const patches = pendingPatches.value
   if (patches.length === 0) {
     emit('close')
+    return
+  }
+  const live = new Map(props.candidates.map(c => [c.id, c]))
+  if (patches.some(p => {
+    const current = live.get(p.projectId)
+    return !current?.can_manage || current.version !== p.version
+  })) {
+    reportConflict()
     return
   }
   saving.value = true
@@ -357,12 +367,19 @@ async function handleApply() {
   try {
     for (const p of patches) {
       const updated = await api.updateProject(p.projectId, {
-        version: savedVersions[p.projectId] ?? p.version,
+        version: p.version,
         sprint_active: p.sprint_active,
         sprint_target_date: p.sprint_target_date,
         sprint_scope: p.sprint_scope
       })
-      savedVersions[p.projectId] = updated.version
+      // 部分成功后重试时，只推进已确认保存的项目，保留其余项目的原始版本。
+      const saved = candidateById.value.get(p.projectId)
+      if (saved) {
+        saved.version = updated.version
+        saved.sprint_active = p.sprint_active
+        saved.sprint_target_date = p.sprint_target_date
+        saved.sprint_scope = p.sprint_scope
+      }
       succeeded += 1
       store.emitLiveSync('project', { projectId: p.projectId })
     }
@@ -371,8 +388,12 @@ async function handleApply() {
     emit('close')
   } catch (err) {
     const suffix = succeeded > 0 ? `（此前已成功保存 ${succeeded} 个项目）` : ''
-    store.notifyError(err, `保存冲刺面板失败${suffix}，请核对后重试`)
-    if (succeeded > 0) emit('saved')
+    if (err instanceof ApiError && err.status === 409) {
+      reportConflict(suffix)
+    } else {
+      store.notifyError(err, `保存冲刺面板失败${suffix}，请核对后重试`)
+      if (succeeded > 0) emit('saved')
+    }
   } finally {
     saving.value = false
   }
@@ -382,6 +403,7 @@ async function handleApply() {
 <template>
   <AppModal
     :open="open"
+    :dismissible="!saving"
     title="拖拉拽编排冲刺面板（支持整项目 / 子事件 / 短期·长期里程碑 / 单条待办）"
     width="1080px"
     @close="emit('close')"
@@ -936,17 +958,18 @@ async function handleApply() {
     <template #footer>
       <div class="sdb-footer">
         <span class="t-xs t-2">
-          <template v-if="pendingPatches.length > 0">
+          <span v-if="conflict" role="alert">{{ conflict }}</span>
+          <template v-else-if="pendingPatches.length > 0">
             待保存变更：<b class="t-primary t-num">{{ pendingPatches.length }}</b> 个项目
           </template>
-          <template v-else>当前配置与线上一致</template>
+          <template v-else>暂无待保存变更</template>
         </span>
         <div class="sdb-footer-btns">
           <button type="button" class="btn" :disabled="saving" @click="emit('close')">取消</button>
           <button
             type="button"
             class="btn btn-primary"
-            :disabled="saving"
+            :disabled="saving || !!conflict"
             @click="handleApply"
           >
             {{ saving ? '正在生成面板...' : '应用并生成冲刺面板' }}

@@ -11,11 +11,11 @@ from django.db import transaction
 from django.db.models import Count, F, Prefetch, Q
 from django.utils import timezone
 
-from .http import endpoint, positive_query_int, stamp
+from .http import audit, endpoint, positive_query_int, stamp
 from .jira_create_api import gateway_enabled
 from .jira_permissions import linked_assignee
-from .models import Milestone, Project, ProjectEvent, RemediationTask
-from .projects import can_manage_project
+from .models import Milestone, Project, RemediationTask
+from .projects import can_manage_project, has_sprint_details
 from .read import todos_query
 from .remediation import case_of, events_query, identity, task_counts
 from .work_items import ARCHIVED, remediation_times
@@ -182,85 +182,55 @@ def _remediation_visual_range(task, jira_start, created_date, occurred_date):
     return start, end, True
 
 
-def prune_sprint_scope(*, project=None, milestone_id=None, todo_id=None, event_id=None, task_id=None, incident_id=None):
-    """Remove deleted milestone/todo/event/task IDs from Project.sprint_scope inside the active transaction."""
-    if project is not None:
-        targets = [project]
-    elif incident_id is not None:
-        pids = list(
-            ProjectEvent.objects.filter(incident_id=incident_id)
-            .values_list("project_id", flat=True)
-            .distinct()
-        )
-        targets = list(Project.all_objects.select_for_update().filter(pk__in=pids).order_by("pk")) if pids else []
-    elif event_id is not None:
-        pid = ProjectEvent.objects.filter(pk=event_id).values_list("project_id", flat=True).first()
-        targets = list(Project.all_objects.select_for_update().filter(pk=pid)) if pid else []
+def prune_sprint_scope(project, actor, *, milestone_id=None, todo_id=None, event_id=None, task_id=None, empty_plan=None):
+    """Prune one deleted item under the caller's project lock, preserving explicit whole-project scopes."""
+    raw = project.sprint_scope
+    if not isinstance(raw, dict) or not raw:
+        return
+    updated = dict(raw)
+
+    def remove(field, value, member=None):
+        items = raw.get(field)
+        if value is None or not isinstance(items, list):
+            return
+        kept = [item for item in items if (item.get(member) if member and isinstance(item, dict) else item) != value]
+        if len(kept) != len(items):
+            if kept:
+                updated[field] = kept
+            else:
+                updated.pop(field)
+
+    remove("milestone_ids", milestone_id)
+    remove("todo_ids", todo_id)
+    remove("event_ids", event_id)
+    if empty_plan is not None:
+        remove("event_plans", empty_plan)
     else:
+        remove("event_plans", event_id, "event_id")
+    if event_id is not None:
+        remove("task_ids", event_id, "event_id")
+    else:
+        remove("task_ids", task_id, "task_id")
+    if updated == raw:
         return
 
-    for p in targets:
-        raw = p.sprint_scope
-        if not isinstance(raw, dict) or not raw:
-            continue
-        updated = dict(raw)
-        changed = False
-        if milestone_id is not None and isinstance(updated.get("milestone_ids"), list):
-            next_ms = [x for x in updated["milestone_ids"] if x != milestone_id]
-            if len(next_ms) != len(updated["milestone_ids"]):
-                changed = True
-                if next_ms:
-                    updated["milestone_ids"] = next_ms
-                else:
-                    updated.pop("milestone_ids", None)
-        if todo_id is not None and isinstance(updated.get("todo_ids"), list):
-            next_td = [x for x in updated["todo_ids"] if x != todo_id]
-            if len(next_td) != len(updated["todo_ids"]):
-                changed = True
-                if next_td:
-                    updated["todo_ids"] = next_td
-                else:
-                    updated.pop("todo_ids", None)
-        if event_id is not None and task_id is None:
-            if isinstance(updated.get("event_ids"), list):
-                next_ev = [x for x in updated["event_ids"] if x != event_id]
-                if len(next_ev) != len(updated["event_ids"]):
-                    changed = True
-                    if next_ev:
-                        updated["event_ids"] = next_ev
-                    else:
-                        updated.pop("event_ids", None)
-            if isinstance(updated.get("event_plans"), list):
-                next_ep = [x for x in updated["event_plans"] if not (isinstance(x, dict) and x.get("event_id") == event_id)]
-                if len(next_ep) != len(updated["event_plans"]):
-                    changed = True
-                    if next_ep:
-                        updated["event_plans"] = next_ep
-                    else:
-                        updated.pop("event_plans", None)
-            if isinstance(updated.get("task_ids"), list):
-                next_tk = [x for x in updated["task_ids"] if not (isinstance(x, dict) and x.get("event_id") == event_id)]
-                if len(next_tk) != len(updated["task_ids"]):
-                    changed = True
-                    if next_tk:
-                        updated["task_ids"] = next_tk
-                    else:
-                        updated.pop("task_ids", None)
-        if task_id is not None and isinstance(updated.get("task_ids"), list):
-            next_tk = [x for x in updated["task_ids"] if not (isinstance(x, dict) and x.get("task_id") == task_id)]
-            if len(next_tk) != len(updated["task_ids"]):
-                changed = True
-                if next_tk:
-                    updated["task_ids"] = next_tk
-                else:
-                    updated.pop("task_ids", None)
-        if changed:
-            p.sprint_scope = updated
-            p.save(update_fields=["sprint_scope"])
+    fields = ("sprint_active", "sprint_scope", "version")
+    before = {field: getattr(project, field) for field in fields}
+    # An active scope with no detail keys means the entire project. Never widen a selection on delete.
+    if not has_sprint_details(updated):
+        project.sprint_active = False
+        updated = {}
+    project.sprint_scope = updated
+    project.version += 1
+    project.save(update_fields=fields)
+    audit(actor, "update", project, before=before, after={field: getattr(project, field) for field in fields})
 
 
 def _parse_project_scope(project):
     raw = project.sprint_scope if isinstance(project.sprint_scope, dict) else {}
+    # A project may have changed kind while running r23 after rollback. Keep a stale
+    # detail selection restrictive until it is reviewed, even if no current IDs match.
+    has_filter = has_sprint_details(raw)
     order = raw.get("order") if type(raw.get("order")) is int and raw.get("order") >= 0 else None
     is_events = bool(project.group_id and project.group.kind == "events")
     if is_events:
@@ -276,7 +246,7 @@ def _parse_project_scope(project):
             if isinstance(e, dict) and type(e.get("event_id")) is int and type(e.get("task_id")) is int
         }
         return {
-            "has_filter": bool(event_ids or event_plans or task_pairs),
+            "has_filter": has_filter,
             "event_ids": event_ids,
             "event_plans": event_plans,
             "task_pairs": task_pairs,
@@ -287,7 +257,7 @@ def _parse_project_scope(project):
     milestone_ids = {v for v in (raw.get("milestone_ids") or []) if type(v) is int and v > 0}
     todo_ids = {v for v in (raw.get("todo_ids") or []) if type(v) is int and v > 0}
     return {
-        "has_filter": bool(milestone_ids or todo_ids),
+        "has_filter": has_filter,
         "event_ids": set(),
         "event_plans": set(),
         "task_pairs": set(),
@@ -654,7 +624,7 @@ def board(request, data):
             .order_by("-occurred_at", "-pk")
         )
         pool_case_ids = []
-        target_case_ids = []
+        target_case_ids = set()
         target_incident_ids = set()
         for ev in all_events:
             events_by_project[ev.project_id].append(ev)
@@ -662,7 +632,7 @@ def board(request, data):
             if case:
                 pool_case_ids.append(case.pk)
                 if ev.project_id in target_event_project_ids:
-                    target_case_ids.append(case.pk)
+                    target_case_ids.add(case.pk)
             if ev.incident_id and ev.project_id in target_event_project_ids:
                 target_incident_ids.add(ev.incident_id)
         if pool_case_ids:
@@ -674,7 +644,7 @@ def board(request, data):
             )
             for t in rem_tasks:
                 tasks_by_case[t.remediation_id].append(t)
-            target_task_ids = [t.pk for t in rem_tasks if t.remediation_id in set(target_case_ids)]
+            target_task_ids = [t.pk for t in rem_tasks if t.remediation_id in target_case_ids]
             if target_task_ids:
                 created_map, completed_map = remediation_times(target_task_ids)
         if target_incident_ids:

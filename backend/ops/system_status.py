@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 import os
 from pathlib import Path
 
-from django.db import DatabaseError, connection
+from django.db import DatabaseError, connection, transaction
 from django.db.migrations.recorder import MigrationRecorder
 from django.db.models import Count, Max, Q
 from django.utils import timezone
@@ -61,7 +61,12 @@ def record_status(key, *, error="", counts=None):
     else:
         data["last_success_at"] = now
     try:
-        RuntimeStatus.objects.update_or_create(key=key, defaults=data)
+        # Avoid locking the gap for a missing primary key on concurrent first writes.
+        # Update only this outcome's fields so success and failure history coexist.
+        with transaction.atomic():
+            RuntimeStatus.objects.bulk_create(
+                [RuntimeStatus(key=key, **data)], update_conflicts=True, update_fields=list(data),
+            )
     except DatabaseError:
         # An observability write must not disrupt the normal response or trigger another dispatch.
         event("worker", "runtime_status.unavailable", "WARNING", service_key=key)

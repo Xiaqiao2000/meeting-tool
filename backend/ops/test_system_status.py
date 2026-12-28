@@ -1,12 +1,14 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import time, timedelta
 import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 from unittest.mock import Mock, patch
 
-from django.db import OperationalError
-from django.test import TestCase
+from django.db import OperationalError, connection, connections
+from django.test import TestCase, TransactionTestCase
 from django.utils import timezone
 
 from .incident_collector import collect_incidents, collect_initial_periods
@@ -180,13 +182,31 @@ class RuntimeStatusTests(TestCase):
         self.assertEqual(self.readings()["assistant"]["state"], "warning")
         with mock_gateway([chat_answer("成功"), chat_answer("成功")], config=False):
             self.assertEqual(ask()["mode"], "llm")
-            with patch.object(RuntimeStatus.objects, "update_or_create", side_effect=OperationalError("private-marker")):
+            with patch.object(RuntimeStatus.objects, "bulk_create", side_effect=OperationalError("private-marker")) as save:
                 self.assertEqual(ask()["mode"], "llm")
+                save.assert_called_once()
         result = self.readings()["assistant"]
         self.assertEqual(result["state"], "ok")
         self.assertTrue(result["last_failure_at"])
         self.assertEqual(RuntimeStatus.objects.count(), 1)
         self.assertNotIn("private-marker", json.dumps(list(RuntimeStatus.objects.values()), default=str))
+
+    def test_heartbeat_updates_preserve_opposite_outcome_and_other_keys(self):
+        record_status("worker", counts={"checked": 1})
+        success = RuntimeStatus.objects.get(pk="worker").last_success_at
+        record_status("worker", error="待办同步进程异常退出", counts={"failed": 1})
+        failed = RuntimeStatus.objects.get(pk="worker")
+        self.assertEqual(failed.last_success_at, success)
+        self.assertEqual(failed.last_failure_at, failed.last_run_at)
+        self.assertEqual((failed.result, failed.counts), ("failed", {"failed": 1}))
+        record_status("jira_scan")
+        record_status("worker", counts={"checked": 2})
+        recovered = RuntimeStatus.objects.get(pk="worker")
+        self.assertEqual(recovered.last_success_at, recovered.last_run_at)
+        self.assertEqual(recovered.last_failure_at, failed.last_failure_at)
+        self.assertEqual(recovered.last_error, "待办同步进程异常退出")
+        self.assertEqual((recovered.result, recovered.counts), ("success", {"checked": 2}))
+        self.assertEqual(RuntimeStatus.objects.get(pk="jira_scan").counts, {})
 
     def test_jobs_wait_for_first_jira_scan_then_report_stale_heartbeat(self):
         record_status("worker")
@@ -259,3 +279,35 @@ class RuntimeStatusTests(TestCase):
         self.assertEqual(status["assistant"]["state"], "ok")
         self.assertEqual(status["background_jobs"]["state"], "warning")
         self.assertEqual(self.metrics(status["background_jobs"])["定时草稿"], "异常")
+
+
+class ConcurrentHeartbeatTests(TransactionTestCase):
+    def test_two_initial_heartbeats_insert_without_locking_missing_keys(self):
+        # Synchronize immediately before the inserts, after any lock reads.
+        ready = Barrier(2)
+
+        def write(key):
+            statements = []
+
+            def coordinate(execute, sql, params, many, context):
+                if RuntimeStatus._meta.db_table in sql:
+                    statements.append(sql)
+                    if sql.startswith("INSERT"):
+                        ready.wait(timeout=5)
+                return execute(sql, params, many, context)
+
+            try:
+                with connection.execute_wrapper(coordinate):
+                    record_status(key)
+                return statements
+            finally:
+                connections.close_all()
+
+        keys = ("worker", "jira_scan")
+        with patch("ops.system_status.event") as warning, ThreadPoolExecutor(max_workers=2) as pool:
+            calls = list(pool.map(write, keys))
+        warning.assert_not_called()
+        self.assertCountEqual(RuntimeStatus.objects.values_list("key", flat=True), keys)
+        for statements in calls:
+            self.assertEqual(len(statements), 1)
+            self.assertNotIn("FOR UPDATE", statements[0])

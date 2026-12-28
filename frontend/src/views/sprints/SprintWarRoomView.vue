@@ -6,7 +6,7 @@ import SprintDailyTaskList from '@/components/SprintDailyTaskList.vue'
 import SprintDragBuilderModal from '@/components/SprintDragBuilderModal.vue'
 import SprintGanttChart from '@/components/SprintGanttChart.vue'
 import SprintTaskEditModal from '@/components/SprintTaskEditModal.vue'
-import { api } from '@/api/client'
+import { api, ApiError } from '@/api/client'
 import type {
   SprintBoardResponse,
   SprintProject,
@@ -22,6 +22,7 @@ const store = useAppStore()
 const loading = ref(true)
 const errorMsg = ref('')
 const board = ref<SprintBoardResponse | null>(null)
+const boardReady = computed(() => !!board.value && !loading.value && !errorMsg.value)
 const activeTab = ref<'daily' | 'gantt'>('daily')
 const dailyGroupBy = ref<'project' | 'person'>('project')
 const onlyRisk = ref(false)
@@ -38,6 +39,7 @@ const editModalOpen = ref(false)
 
 // Inline Project Risk editing state
 const editingRiskProjectId = ref<number | null>(null)
+const riskVersion = ref<number | null>(null)
 const riskDraft = ref('')
 const savingRisk = ref(false)
 
@@ -170,6 +172,7 @@ watch(focusOptions, (opts) => {
 })
 
 function openBuilder(focusProjectId: number | null = null) {
+  if (!boardReady.value) return
   builderFocusProjectId.value = focusProjectId
   builderOpen.value = true
 }
@@ -183,6 +186,7 @@ function projectAllItems(project: SprintProject): SprintTaskItem[] {
 }
 
 function openEditModal(item: SprintTaskItem) {
+  if (!boardReady.value) return
   editingItem.value = item
   editModalOpen.value = true
 }
@@ -231,20 +235,24 @@ async function handleQuickToggle(item: SprintTaskItem) {
 }
 
 function startEditRisk(project: SprintProject) {
+  if (savingRisk.value || !project.can_manage) return
   if (editingRiskProjectId.value === project.id) {
     editingRiskProjectId.value = null
     return
   }
+  if (!boardReady.value) return
   editingRiskProjectId.value = project.id
+  riskVersion.value = project.version
   riskDraft.value = project.risk || ''
 }
 
 async function saveProjectRisk(project: SprintProject) {
-  if (savingRisk.value) return
+  if (savingRisk.value || !project.can_manage || editingRiskProjectId.value !== project.id ||
+      riskVersion.value !== project.version) return
   savingRisk.value = true
   try {
     await api.updateProject(project.id, {
-      version: project.version,
+      version: riskVersion.value,
       risk: riskDraft.value.trim()
     })
     store.emitLiveSync('project', { projectId: project.id })
@@ -252,7 +260,12 @@ async function saveProjectRisk(project: SprintProject) {
     editingRiskProjectId.value = null
     await loadBoard(true)
   } catch (err) {
-    store.notifyError(err, '保存风险说明失败')
+    if (err instanceof ApiError && err.status === 409) {
+      riskVersion.value = null
+      await loadBoard()
+    } else {
+      store.notifyError(err, '保存风险说明失败')
+    }
   } finally {
     savingRisk.value = false
   }
@@ -296,7 +309,7 @@ onBeforeUnmount(() => {
         <span class="t-xs t-3">拖拉拽编排 · 支持整项目 / 子事件 / 短期·长期里程碑 / 单条待办</span>
       </div>
       <div class="swr-header-actions">
-        <button type="button" class="btn btn-primary btn-sm" @click="openBuilder(null)">
+        <button type="button" class="btn btn-primary btn-sm" :disabled="!boardReady" @click="openBuilder(null)">
           ⇄ 拖拽编排冲刺面板
         </button>
         <button
@@ -547,6 +560,7 @@ onBeforeUnmount(() => {
                     v-if="project.can_manage"
                     type="button"
                     class="btn btn-sm"
+                    :disabled="!boardReady"
                     @click="openBuilder(project.id)"
                   >
                     ⇄ 编排范围
@@ -555,6 +569,7 @@ onBeforeUnmount(() => {
                     v-if="project.can_manage"
                     type="button"
                     class="btn btn-sm"
+                    :disabled="savingRisk || !boardReady"
                     @click="startEditRisk(project)"
                   >
                     {{ editingRiskProjectId === project.id ? '收起风险编辑' : '风险与应对' }}
@@ -564,6 +579,9 @@ onBeforeUnmount(() => {
 
               <!-- Current Risk Banner or Inline Editor -->
               <div v-if="editingRiskProjectId === project.id" class="swr-risk-editor">
+                <span v-if="riskVersion !== project.version || !project.can_manage" role="alert">
+                  项目或权限已变化，本次修改未保存。请保留所需内容，关闭后重新编辑。
+                </span>
                 <textarea
                   v-model="riskDraft"
                   class="input"
@@ -571,13 +589,13 @@ onBeforeUnmount(() => {
                   placeholder="记录该项目当前核心风险、依赖协调事项与应对计划..."
                 />
                 <div class="swr-risk-editor-actions">
-                  <button type="button" class="btn btn-sm" @click="editingRiskProjectId = null">
+                  <button type="button" class="btn btn-sm" :disabled="savingRisk" @click="editingRiskProjectId = null">
                     取消
                   </button>
                   <button
                     type="button"
                     class="btn btn-sm btn-primary"
-                    :disabled="savingRisk"
+                    :disabled="savingRisk || !project.can_manage || riskVersion !== project.version"
                     @click="saveProjectRisk(project)"
                   >
                     {{ savingRisk ? '保存中...' : '保存风险说明' }}
@@ -667,6 +685,7 @@ onBeforeUnmount(() => {
       :project="editingProject"
       :today="board?.today || ''"
       @close="editModalOpen = false"
+      @conflict="loadBoard()"
       @saved="loadBoard(true)"
     />
 
@@ -676,6 +695,7 @@ onBeforeUnmount(() => {
       :candidates="board?.candidates || []"
       :focus-project-id="builderFocusProjectId"
       @close="builderOpen = false"
+      @conflict="loadBoard()"
       @saved="loadBoard(true)"
     />
   </div>

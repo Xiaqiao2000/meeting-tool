@@ -32,9 +32,8 @@ class GatewayTests(TestCase):
             "retData": {"key": "YWFW-31", "id": "900", "self": "unused"},
         }
         self.queried = {
-            "retCode": 200,
-            "retData": {"工单号": "YWFW-31", "状态": "已关闭", "经办人": "示例经办人", "标题": "工单示例"},
-            "retDesc": "success",
+            "code": "0000",
+            "data": {"工单号": "YWFW-31", "状态": "已关闭", "经办人": "示例经办人", "标题": "工单示例"},
         }
         scenario = self
 
@@ -120,7 +119,7 @@ class GatewayTests(TestCase):
             self.catalog = {"unexpected": []}
             self.assertEqual(self.client.get("/api/jira/systems").status_code, 502)
             item = {"systemId": "ARMS", "systemName": "资产管理"}
-            self.catalog = [item, item]
+            self.catalog = {"code": "0000", "data": [item, item]}
             for _ in range(2):
                 self.assertEqual(self.client.get("/api/jira/systems").json(), {"configured": True, "systems": [item]})
             self.assertEqual(len(self.requests), 2)
@@ -183,11 +182,23 @@ class GatewayTests(TestCase):
         rows = [{"systemId": "TEST", "systemName": "示例"}]
         with patch.dict(os.environ, {"OPS_CMDB_SYSTEM_URL": url}):
             for reply in ({"code": 0, "data": rows}, {"code": "0001", "data": rows}, {"data": rows},
+                          {"code": "0000", "data": rows, "retCode": 500},
                           {"code": "0000"}, {"code": "0000", "data": {}}, {"code": "0000", "data": [None]}):
                 self.catalog = reply
                 self.assertEqual(self.client.get("/api/jira/systems").status_code, 502)
             self.catalog = {"code": "0000", "data": []}
             self.assertEqual(self.client.get("/api/jira/systems").json(), {"configured": True, "systems": []})
+
+    def test_system_directory_rejects_bare_arrays_without_caching(self):
+        url = json.loads(Path(os.environ[CONFIG_ENV]).read_text())["url"].rsplit("/", 1)[0] + "/systems"
+        rows = [{"systemId": "DEMO", "systemName": "示例"}]
+        with patch.dict(os.environ, {"OPS_CMDB_SYSTEM_URL": url}):
+            for reply in ([], rows):
+                self.catalog = reply
+                self.assertEqual(self.client.get("/api/jira/systems").status_code, 502)
+            self.catalog = {"code": "0000", "data": rows}
+            self.assertEqual(self.client.get("/api/jira/systems").json()["systems"], rows)
+        self.assertEqual(len(self.requests), 3)
 
     def test_system_directory_rejects_malformed_urls_before_request(self):
         for url in ("http://@example.invalid/", "https://example.invalid/#part", "http://example.invalid:0/"):
@@ -198,7 +209,7 @@ class GatewayTests(TestCase):
 
     def test_system_directory_coalesces_simultaneous_cache_misses(self):
         url = json.loads(Path(os.environ[CONFIG_ENV]).read_text())["url"].rsplit("/", 1)[0] + "/systems"
-        self.catalog = [{"systemId": "OPS", "systemName": "演练"}]
+        self.catalog = {"code": "0000", "data": [{"systemId": "OPS", "systemName": "演练"}]}
         misses, thread = Barrier(2), local()
 
         def read(key):
@@ -212,7 +223,7 @@ class GatewayTests(TestCase):
                 patch("ops.system_catalog.cache", wraps=cache) as cached, ThreadPoolExecutor(max_workers=2) as pool:
             cached.get.side_effect = read
             results = list(pool.map(lambda _: jira_systems.__wrapped__(None, {}), range(2)))
-        self.assertEqual(results, [{"configured": True, "systems": self.catalog}] * 2)
+        self.assertEqual(results, [{"configured": True, "systems": self.catalog["data"]}] * 2)
         self.assertEqual(len(self.requests), 1)
 
     def test_system_directory_preserves_usable_entries_and_normalizes_project_keys(self):
@@ -221,11 +232,14 @@ class GatewayTests(TestCase):
         self.assertFalse(self.requests)
         url = json.loads(Path(os.environ[CONFIG_ENV]).read_text())["url"].rsplit("/", 1)[0] + "/systems"
         with patch.dict(os.environ, {"OPS_CMDB_SYSTEM_URL": url}):
-            self.catalog = [None, {"systemId": "EMPTY", "systemName": None},
-                            {"systemId": "BAD-1", "systemName": "异常"},
-                            {"systemId": "X" * 99, "systemName": "过长"}]
+            rows = [
+                None, {"systemId": "EMPTY", "systemName": None},
+                {"systemId": "BAD-1", "systemName": "异常"},
+                {"systemId": "X" * 99, "systemName": "过长"},
+            ]
+            self.catalog = {"code": "0000", "data": rows}
             self.assertEqual(self.client.get("/api/jira/systems").status_code, 502)
-            self.catalog.append({"systemId": " ok_1 ", "systemName": " 可选系统 "})
+            rows.append({"systemId": " ok_1 ", "systemName": " 可选系统 "})
             self.assertEqual(self.client.get("/api/jira/systems").json()["systems"],
                              [{"systemId": "OK_1", "systemName": "可选系统"}])
 
@@ -274,7 +288,7 @@ class GatewayTests(TestCase):
         local = Mock()
         refresh_statuses(local)
         local.read.assert_not_called()
-        self.queried["retData"].update({"经办人": None, "状态": "处理中"})
+        self.queried["data"].update({"经办人": None, "状态": "处理中"})
         refresh_gateway_statuses()
         self.assertEqual(len(self.requests), 3)
         self.assertEqual(self.requests[-1][:2], ("/jira/get_issue", {"issue_key": "YWFW-31", "format": "yes"}))
@@ -385,7 +399,7 @@ class GatewayTests(TestCase):
         self.assertEqual(self.t.assignee_id, self.owner.pk)
 
     def test_local_transfer_does_not_reassign_linked_gateway_issue(self):
-        self.queried["retData"]["经办人"] = "网关经办人"
+        self.queried["data"]["经办人"] = "网关经办人"
         self.assertEqual(self.submit(options={str(self.t.pk): {"assignee": "other"}})[0]["state"], "queued")
         self.run_job()
         self.client.force_login(self.owner)
@@ -566,7 +580,7 @@ class GatewayTests(TestCase):
                 self.assertEqual(len(self.requests), total)
 
     def test_status_is_verbatim_and_independent_of_partial_assignee(self):
-        self.queried["retData"]["状态"] = " 等待会签 / Ready for review "
+        self.queried["data"]["状态"] = " 等待会签 / Ready for review "
         self.submit()
         self.run_job()
         self.assertEqual(self.t.jira_status, " 等待会签 / Ready for review ")
@@ -582,7 +596,7 @@ class GatewayTests(TestCase):
             ("验" * 100, {"经办人": None}, ""),
         ):
             with self.subTest(status=status):
-                self.queried["retData"] = {"工单号": "YWFW-31", "状态": status, **extra}
+                self.queried["data"] = {"工单号": "YWFW-31", "状态": status, **extra}
                 refresh_gateway_statuses()
                 self.t.refresh_from_db()
                 self.assertEqual((self.t.jira_status, self.t.sync_state, self.t.sync_error), (status, "synced", ""))
@@ -617,10 +631,14 @@ class GatewayTests(TestCase):
         self.t.refresh_from_db()
         self.assertEqual((self.t.jira_status, self.t.sync_error, self.t.jira_assignee_name), ("处理中", "", ""))
         self.queried = {"retCode": 200, "retData": {"工单号": "YWFW-31", "状态": "已完成"}}
+        self.assertTrue(refresh_gateway_statuses())
+        self.t.refresh_from_db()
+        self.assertEqual((self.t.jira_status, self.t.status, self.t.sync_error), ("处理中", "open", READBACK_FAILED))
+        self.queried = {"code": "0000", "data": {"工单号": "YWFW-31", "状态": "已完成"}}
         self.assertFalse(refresh_gateway_statuses())
         self.t.refresh_from_db()
-        self.assertEqual((self.t.jira_status, self.t.status), ("已完成", "open"))
-        self.assertEqual([path for path, _, _ in self.requests], ["/jira/create"] + ["/jira/get_issue"] * 4)
+        self.assertEqual((self.t.jira_status, self.t.status, self.t.sync_error), ("已完成", "open", ""))
+        self.assertEqual([path for path, _, _ in self.requests], ["/jira/create"] + ["/jira/get_issue"] * 5)
         for _, body, headers in self.requests[1:]:
             self.assertEqual(body, {"issue_key": "YWFW-31", "format": "yes"})
             self.assertNotIn("X-Request-ID", headers)
@@ -653,11 +671,13 @@ class GatewayTests(TestCase):
         for reply, reason in (
             ([], "query_envelope"),
             ({"code": 0, "data": data}, "query_code_invalid"),
-            ({"retCode": "200", "retData": data}, "query_code_invalid"),
-            ({"retCode": 500, "retData": data}, "business_500"),
+            ({"retCode": "200", "retData": data}, "query_envelope"),
+            ({"retCode": 500, "retData": data}, "query_envelope"),
+            ({"retCode": 200, "retData": data}, "query_envelope"),
             ({"code": "private-marker", "data": data}, "query_business_error"),
             ({"code": "0000", "data": [data]}, "query_data_invalid"),
-            ({"retCode": 200, "retData": None}, "query_data_invalid"),
+            ({"retCode": 200, "retData": None}, "query_envelope"),
+            ({"code": "0000", "data": None}, "query_data_invalid"),
             ({"code": "0000", "retData": data}, "query_mixed_envelope"),
             ({"retCode": 200, "data": data}, "query_mixed_envelope"),
             ({"code": "0000", "data": data, "retCode": 500}, "query_mixed_envelope"),
@@ -680,6 +700,15 @@ class GatewayTests(TestCase):
         self.assertFalse(next_job())
         self.assertEqual([r[0] for r in self.requests], ["/jira/create"])
 
+    def test_conflicting_create_receipt_needs_verification_without_retry(self):
+        self.created.update({"code": "0001", "data": None})
+        self.submit()
+        self.run_job()
+        self.assertEqual(self.t.sync_state, "uncertain")
+        self.assertFalse(self.t.jira_key)
+        self.assertFalse(next_job())
+        self.assertEqual([path for path, _, _ in self.requests], ["/jira/create"])
+
     def test_formatted_query_requires_matching_issue_number_and_rejects_old_fields(self):
         self.submit()
         self.run_job()
@@ -691,7 +720,7 @@ class GatewayTests(TestCase):
             {"工单号": "YWFW-31", "fields": {"status": {"name": "旧格式"}}},
         ):
             with self.subTest(data=data):
-                self.queried["retData"] = data
+                self.queried["data"] = data
                 self.assertTrue(refresh_gateway_statuses())
                 self.t.refresh_from_db()
                 self.assertEqual((self.t.jira_key, self.t.jira_status, self.t.jira_assignee_name),
@@ -703,11 +732,11 @@ class GatewayTests(TestCase):
         self.submit()
         self.run_job()
         for code, status in (
-            (200, {}), (200, "  "), (200, 42), (200, "验" * 101),
-            (200, "状态\x00无效"), ("200", "不可采信"), (503, "不可采信"),
+            ("0000", {}), ("0000", "  "), ("0000", 42), ("0000", "验" * 101),
+            ("0000", "状态\x00无效"), ("200", "不可采信"), (503, "不可采信"),
         ):
             with self.subTest(code=code, status=status):
-                self.queried = {"retCode": code, "retDesc": "内部错误样例", "retData": {
+                self.queried = {"code": code, "message": "内部错误样例", "data": {
                     "工单号": "YWFW-31", "状态": status, "经办人": None,
                 }}
                 refresh_gateway_statuses()
@@ -718,14 +747,14 @@ class GatewayTests(TestCase):
         self.assertEqual(self.submit(action="retry")[0]["state"], "linked")
         self.assertFalse(next_job())
         self.assertEqual(JiraJob.objects.count(), 1)
-        self.queried = {"retCode": 200, "retData": {"工单号": "YWFW-31", "状态": "已恢复"}}
+        self.queried = {"code": "0000", "data": {"工单号": "YWFW-31", "状态": "已恢复"}}
         refresh_gateway_statuses()
         self.t.refresh_from_db()
         self.assertEqual((self.t.jira_status, self.t.sync_state, self.t.sync_error), ("已恢复", "synced", ""))
         self.assertEqual(sum(path == "/jira/create" for path, _, _ in self.requests), 1)
 
     def test_failed_lookup_keeps_key_and_last_verified_fields(self):
-        self.queried = {"retCode": 500}
+        self.queried = {"code": "0500"}
         self.submit()
         self.run_job()
         self.assertEqual(
@@ -733,11 +762,11 @@ class GatewayTests(TestCase):
             ("YWFW-31", "", "synced"),
         )
         self.assertEqual(self.t.sync_error, "Jira 状态查询失败，请稍后刷新查看")
-        self.queried = {"retCode": 200, "retData": {"工单号": "YWFW-31", "状态": "已关闭"}}
+        self.queried = {"code": "0000", "data": {"工单号": "YWFW-31", "状态": "已关闭"}}
         refresh_gateway_statuses()
         self.t.refresh_from_db()
         self.assertEqual((self.t.jira_status, self.t.sync_error), ("已关闭", ""))
-        self.queried["retData"].update({"工单号": "YWFW-99", "状态": "错误工单"})
+        self.queried["data"].update({"工单号": "YWFW-99", "状态": "错误工单"})
         refresh_gateway_statuses()
         self.t.refresh_from_db()
         self.assertEqual(self.t.jira_status, "已关闭")
@@ -762,7 +791,7 @@ class GatewayTests(TestCase):
                 todo = self.todo(category)
                 key = f"MDW-{number}"
                 self.created["retData"]["key"] = key
-                self.queried["retData"]["工单号"] = key
+                self.queried["data"]["工单号"] = key
                 self.submit(
                     [todo.pk],
                     {str(todo.pk): {"category": category, "project_key": " mdw "}},
@@ -788,7 +817,7 @@ class GatewayTests(TestCase):
     def test_custom_description_override_is_sent_to_gateway(self):
         todo = self.todo("自定义描述待办")
         self.created["retData"]["key"] = "YWFW-99"
-        self.queried["retData"]["工单号"] = "YWFW-99"
+        self.queried["data"]["工单号"] = "YWFW-99"
         custom_desc = "AI 生成的工单背景与验收要求"
         self.submit([todo.pk], {str(todo.pk): {"category": "脚本开发", "description": custom_desc}})
         self.run_job()
