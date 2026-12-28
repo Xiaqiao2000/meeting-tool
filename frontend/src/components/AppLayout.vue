@@ -33,6 +33,7 @@ const menuGroups: Array<{ group: string; items: MenuItem[] }> = [
     group: '项目',
     items: [
       { title: '项目管理', to: '/projects', matchPrefix: '/projects' },
+      { title: '项目冲刺', to: '/sprints', matchPrefix: '/sprints' },
       { title: '经验知识库', to: '/knowledge', matchPrefix: '/knowledge' },
       { title: '归档管理', to: '/archives', matchPrefix: '/archives' },
       { title: '待办列表', to: '/todos', matchPrefix: '/todos' }

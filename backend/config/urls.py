@@ -3,7 +3,7 @@ from ops import (
     analytics, assistant, assistant_rules, assistant_settings, audit_retention, conclusion_links, jira_statuses, knowledge, notes,
     personal_drafts, project_export, quarterly, summary_push, system_status, work_items, workbench, writing, writing_reports,
 )
-from ops import accounts, events, incident_collector, incident_report, jira, meetings, people_import_views, projects, remediation, remediation_jira, summaries, system_catalog, todo_excel
+from ops import accounts, events, incident_collector, incident_report, jira, meetings, people_import_views, projects, remediation, remediation_jira, sprints, summaries, system_catalog, todo_excel
 
 urlpatterns = [
     path("api/writing/my-drafts", personal_drafts.drafts),
@@ -18,6 +18,7 @@ urlpatterns = [
     path("api/work-items", work_items.work_items),
     path("api/work-items/project-counts", work_items.project_counts),
     path("api/work-items/export", work_items.work_items, {"export": True}),
+    path("api/sprints/board", sprints.board),
     path("api/quarterly/projects", quarterly.projects),
     path("api/quarterly/access", quarterly.current_access),
     path("api/quarterly/<str:scope>/<int:year>/<int:quarter>", quarterly.quarterly),

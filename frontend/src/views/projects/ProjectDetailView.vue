@@ -15,6 +15,7 @@ import ProjectEventRemediationPanel from './ProjectEventRemediationPanel.vue'
 import ProjectFormDrawer from './ProjectFormDrawer.vue'
 import ProjectNotesPanel from './ProjectNotesPanel.vue'
 import ProjectSingleAnalyticsPanel from './ProjectSingleAnalyticsPanel.vue'
+import ProjectSprintPanel from './ProjectSprintPanel.vue'
 import ProjectSummariesPanel from './ProjectSummariesPanel.vue'
 import ProjectTimelinePanel from './ProjectTimelinePanel.vue'
 import TodoFormDrawer from './TodoFormDrawer.vue'
@@ -130,13 +131,14 @@ const projectError = ref('')
 const project = ref<Project | null>(null)
 let projectRequestSeq = 0
 
-type DetailTab = 'events' | 'milestones' | 'analytics' | 'summaries' | 'board' | 'overview' | 'timeline'
+type DetailTab = 'events' | 'milestones' | 'sprint' | 'analytics' | 'summaries' | 'board' | 'overview' | 'timeline'
 const activeTab = ref<DetailTab>('milestones')
 const initializedTab = ref(false)
 const headerExpanded = ref(false)
 const activeTabLabel = computed(() => {
   if (activeTab.value === 'events') return `事件 (${project.value?.event_count ?? 0})`
   if (activeTab.value === 'milestones') return `里程碑与待办 (${rawAllTodos.value.length})`
+  if (activeTab.value === 'sprint') return '甘特冲刺'
   if (activeTab.value === 'analytics') return '管理分析'
   if (activeTab.value === 'summaries') return '项目总结'
   if (activeTab.value === 'board') return '项目留言板'
@@ -816,6 +818,7 @@ function applyRouteQueryBehavior(applyDefault = false) {
     tabQ === 'overview' ||
     tabQ === 'timeline' ||
     tabQ === 'milestones' ||
+    tabQ === 'sprint' ||
     tabQ === 'analytics' ||
     tabQ === 'summaries' ||
     tabQ === 'board'
@@ -1738,6 +1741,14 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="btn btn-sm"
+            :class="{ 'btn-primary': activeTab === 'sprint' }"
+            @click="selectDetailTab(activeTab === 'sprint' ? (isEventsProject ? 'events' : 'milestones') : 'sprint')"
+          >
+            {{ activeTab === 'sprint' ? (isEventsProject ? '返回事件列表' : '返回待办列表') : (project.sprint_active ? '● 甘特冲刺' : '甘特冲刺') }}
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm"
             :class="{ 'btn-primary': activeTab === 'analytics' }"
             @click="selectDetailTab(activeTab === 'analytics' ? (isEventsProject ? 'events' : 'milestones') : 'analytics')"
           >
@@ -1996,6 +2007,16 @@ onBeforeUnmount(() => {
             @click="selectDetailTab('milestones')"
           >
             里程碑与待办 ({{ rawAllTodos.length }})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="tab"
+            :class="{ active: activeTab === 'sprint' }"
+            :aria-selected="activeTab === 'sprint'"
+            @click="selectDetailTab('sprint')"
+          >
+            {{ project.sprint_active ? '甘特冲刺 ●' : '甘特冲刺' }}
           </button>
           <button
             type="button"
@@ -2476,6 +2497,11 @@ onBeforeUnmount(() => {
           />
         </div>
 
+      </div>
+
+      <!-- ==================== 标签页 1.2：甘特冲刺 ==================== -->
+      <div v-else-if="activeTab === 'sprint' && project">
+        <ProjectSprintPanel :project-id="project.id" :project="project" @updated="loadProject(true)" />
       </div>
 
       <!-- ==================== 标签页 1.5：项目总结 ==================== -->

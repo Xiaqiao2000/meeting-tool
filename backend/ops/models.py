@@ -58,6 +58,9 @@ class Project(Versioned):
     start_date = models.DateField(null=True, blank=True)
     end_date = models.DateField(null=True, blank=True)
     risk = models.TextField(blank=True)
+    sprint_active = models.BooleanField(default=False, db_default=False)
+    sprint_target_date = models.DateField(null=True, blank=True)
+    sprint_scope = models.JSONField(default=dict, blank=True, null=True)
 
     def involves(self, user):
         return self.reporter_id == user.pk or self.followers.filter(pk=user.pk).exists()

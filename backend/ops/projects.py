@@ -6,6 +6,7 @@ from django.utils import timezone
 
 from .http import (
     audit,
+    boolean,
     choice,
     date_field,
     dates,
@@ -124,6 +125,113 @@ def projects(request, data, pk=None):
     return _projects(request, data, pk, linked_ids)
 
 
+def _parse_sprint_scope(raw, project):
+    if raw is None:
+        return {}
+    require(isinstance(raw, dict), "sprint_scope 应为对象")
+    allowed = {"event_ids", "event_plans", "task_ids", "milestone_ids", "todo_ids", "order"}
+    require(set(raw.keys()) <= allowed, "sprint_scope 包含不支持的字段")
+
+    cleaned = {}
+    if "order" in raw and raw["order"] is not None:
+        cleaned["order"] = integer(raw["order"], "order", 0, 10000)
+
+    is_events = bool(project.group_id and project.group.kind == "events")
+    if is_events:
+        ev_raw = raw.get("event_ids") or []
+        require(isinstance(ev_raw, list) and len(ev_raw) <= 200, "event_ids 应为不超过 200 项的列表")
+        event_ids = list(dict.fromkeys(integer(v, "event_ids") for v in ev_raw))
+
+        plans_raw = raw.get("event_plans") or []
+        require(isinstance(plans_raw, list) and len(plans_raw) <= 200, "event_plans 应为不超过 200 项的列表")
+        event_plans = []
+        seen_plans = set()
+        for entry in plans_raw:
+            require(isinstance(entry, dict), "event_plans 项格式错误")
+            eid = integer(entry.get("event_id"), "event_id")
+            plan = entry.get("plan")
+            require(plan in ("short", "long"), "plan 应为 short 或 long")
+            key = (eid, plan)
+            if key not in seen_plans:
+                seen_plans.add(key)
+                event_plans.append({"event_id": eid, "plan": plan})
+
+        tasks_raw = raw.get("task_ids") or []
+        require(isinstance(tasks_raw, list) and len(tasks_raw) <= 500, "task_ids 应为不超过 500 项的列表")
+        task_pairs = []
+        seen_tasks = set()
+        for entry in tasks_raw:
+            require(isinstance(entry, dict), "task_ids 项格式错误")
+            eid = integer(entry.get("event_id"), "event_id")
+            tid = integer(entry.get("task_id"), "task_id")
+            key = (eid, tid)
+            if key not in seen_tasks:
+                seen_tasks.add(key)
+                task_pairs.append({"event_id": eid, "task_id": tid})
+
+        if project.pk:
+            all_eids = set(event_ids) | {p["event_id"] for p in event_plans} | {t["event_id"] for t in task_pairs}
+            if all_eids:
+                ev_rows = list(
+                    ProjectEvent.objects.filter(project=project, pk__in=all_eids).select_related(
+                        "incident__remediation", "private_remediation"
+                    )
+                )
+                require(len(ev_rows) == len(all_eids), "所选子事件不存在或不属于本项目")
+                if task_pairs:
+                    case_by_ev = {}
+                    for ev in ev_rows:
+                        case = getattr(ev.incident, "remediation", None) if ev.incident_id else getattr(ev, "private_remediation", None)
+                        if case:
+                            case_by_ev[ev.pk] = case.pk
+                    req_tids = {t["task_id"] for t in task_pairs}
+                    rem_by_tid = dict(
+                        RemediationTask.objects.filter(pk__in=req_tids).values_list("pk", "remediation_id")
+                    )
+                    for pair in task_pairs:
+                        expected_case = case_by_ev.get(pair["event_id"])
+                        require(
+                            expected_case is not None and rem_by_tid.get(pair["task_id"]) == expected_case,
+                            "所选整改待办不存在或不属于对应子事件",
+                        )
+
+        if event_ids:
+            cleaned["event_ids"] = event_ids
+        if event_plans:
+            cleaned["event_plans"] = event_plans
+        if task_pairs:
+            cleaned["task_ids"] = task_pairs
+    else:
+        ms_raw = raw.get("milestone_ids") or []
+        require(isinstance(ms_raw, list) and len(ms_raw) <= 200, "milestone_ids 应为不超过 200 项的列表")
+        milestone_ids = list(dict.fromkeys(integer(v, "milestone_ids") for v in ms_raw))
+
+        todo_raw = raw.get("todo_ids") or []
+        require(isinstance(todo_raw, list) and len(todo_raw) <= 500, "todo_ids 应为不超过 500 项的列表")
+        todo_ids = list(dict.fromkeys(integer(v, "todo_ids") for v in todo_raw))
+
+        if project.pk:
+            if milestone_ids:
+                valid_ms = set(
+                    Milestone.objects.filter(project=project, deleted=False, pk__in=milestone_ids).values_list("pk", flat=True)
+                )
+                require(len(valid_ms) == len(milestone_ids), "所选里程碑不存在或不属于本项目")
+            if todo_ids:
+                valid_todos = set(
+                    Todo.objects.filter(
+                        milestone__project=project, milestone__deleted=False, deleted=False, pk__in=todo_ids
+                    ).values_list("pk", flat=True)
+                )
+                require(len(valid_todos) == len(todo_ids), "所选待办不存在或不属于本项目")
+
+        if milestone_ids:
+            cleaned["milestone_ids"] = milestone_ids
+        if todo_ids:
+            cleaned["todo_ids"] = todo_ids
+
+    return cleaned
+
+
 def _incident_ids(project_id):
     return list(ProjectEvent.objects.filter(project_id=project_id, incident_id__isnull=False)
                 .order_by("incident_id").values_list("incident_id", flat=True))
@@ -230,6 +338,9 @@ def _projects(request, data, pk, linked_ids):
             )
     if before:
         check_project_type_change(p, before["group_kind"], linked_ids)
+        next_kind = p.group.kind if p.group_id else "standard"
+        if before["group_kind"] != next_kind:
+            p.sprint_scope = {}
     if "event_system_ids" in data:
         systems = data["event_system_ids"]
         require(isinstance(systems, list) and len(systems) <= 100 and all(
@@ -241,6 +352,16 @@ def _projects(request, data, pk, linked_ids):
         p.event_system_ids = []
     previous_dates = p.start_date, p.end_date
     dates(p, data)
+    if "sprint_active" in data:
+        p.sprint_active = boolean(data["sprint_active"], "sprint_active")
+    if "sprint_target_date" in data:
+        p.sprint_target_date = date_field(data["sprint_target_date"])
+    if "sprint_scope" in data:
+        p.sprint_scope = _parse_sprint_scope(data["sprint_scope"], p)
+    require(
+        not (p.start_date and p.sprint_target_date and p.sprint_target_date < p.start_date),
+        "冲刺目标日不能早于项目开始日期",
+    )
     if pk and previous_dates != (p.start_date, p.end_date):
         outside = Q()
         if p.start_date:

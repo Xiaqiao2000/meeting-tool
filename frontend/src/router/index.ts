@@ -63,6 +63,12 @@ const router = createRouter({
           meta: { title: '项目管理' }
         },
         {
+          path: 'sprints',
+          name: 'sprints',
+          component: () => import('@/views/sprints/SprintWarRoomView.vue'),
+          meta: { title: '项目冲刺' }
+        },
+        {
           path: 'projects/:id',
           name: 'project-detail',
           component: () => import('@/views/projects/ProjectDetailView.vue'),

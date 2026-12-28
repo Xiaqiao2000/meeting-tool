@@ -54,6 +54,8 @@ import type {
   QuarterlyScope,
   QuarterlySummaryResponse,
   QuarterlyWritePayload,
+  SprintBoardResponse,
+  SprintScope,
   SystemRole,
   SystemStatusResponse,
   Todo,
@@ -410,6 +412,8 @@ export const api = {
     start_date?: string | null
     end_date?: string | null
     risk?: string
+    sprint_active?: boolean
+    sprint_target_date?: string | null
   }) {
     return apiRequest<Project>('/api/projects', {
       method: 'POST',
@@ -430,6 +434,9 @@ export const api = {
       start_date?: string | null
       end_date?: string | null
       risk?: string
+      sprint_active?: boolean
+      sprint_target_date?: string | null
+      sprint_scope?: SprintScope | null
     }
   ) {
     return apiRequest<Project>(`/api/projects/${Number(id)}`, {
@@ -1662,6 +1669,30 @@ export const api = {
   },
   getSystemStatus(signal?: AbortSignal) {
     return apiRequest<SystemStatusResponse>('/api/system/status', { signal })
+  },
+  getSprintBoard(
+    projectId?: number,
+    options?: { allScope?: boolean; signal?: AbortSignal } | AbortSignal
+  ) {
+    let signal: AbortSignal | undefined
+    let allScope: number | undefined
+    if (options) {
+      if (typeof AbortSignal !== 'undefined' && options instanceof AbortSignal) {
+        signal = options
+      } else if (!('aborted' in options)) {
+        signal = options.signal
+        allScope = options.allScope ? 1 : undefined
+      } else {
+        signal = options
+      }
+    }
+    return apiRequest<SprintBoardResponse>('/api/sprints/board', {
+      query: {
+        project_id: projectId ? Number(projectId) : undefined,
+        all_scope: allScope
+      },
+      signal
+    })
   },
 
   // AI Writing Preview, Work Summary Center & Writing Settings

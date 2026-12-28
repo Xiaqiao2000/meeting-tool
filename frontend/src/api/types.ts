@@ -176,6 +176,9 @@ export interface Project {
   start_date: string | null
   end_date: string | null
   risk: string
+  sprint_active?: boolean
+  sprint_target_date?: string | null
+  sprint_scope?: SprintScope
   version: number
   health?: ProjectHealthLevel
   health_reasons?: string[]
@@ -1318,4 +1321,206 @@ export interface WritingSettingsSavePayload {
     enabled: boolean
     time: string
   }>
+}
+
+export type SprintRiskLevel = 'red' | 'orange' | 'yellow' | 'green' | 'done'
+export type SprintDailyBucket = 'overdue' | 'blocked' | 'today' | 'later' | 'yesterday_done' | 'done'
+
+export interface SprintEventPlanRef {
+  event_id: number
+  plan: EventRemediationPlanType
+}
+
+export interface SprintEventTaskRef {
+  event_id: number
+  task_id: number
+}
+
+export interface SprintScope {
+  event_ids?: number[]
+  event_plans?: SprintEventPlanRef[]
+  task_ids?: SprintEventTaskRef[]
+  milestone_ids?: number[]
+  todo_ids?: number[]
+  order?: number
+}
+
+export interface SprintScopeTaskOption {
+  id: number
+  title: string
+  plan: EventRemediationPlanType | null
+  assignee_name: string
+  end_date: string | null
+  done: boolean
+  overdue: boolean
+  blocked: boolean
+}
+
+export interface SprintScopePlanOption {
+  plan: EventRemediationPlanType
+  label: string
+  open_count: number
+  total_count: number
+  overdue_count: number
+  tasks: SprintScopeTaskOption[]
+}
+
+export interface SprintScopeOption {
+  id: number
+  kind: 'milestone' | 'event'
+  title: string
+  jira_key: string | null
+  level: string
+  meta: string
+  open_count: number
+  total_count: number
+  overdue_count: number
+  plans?: SprintScopePlanOption[]
+  tasks?: SprintScopeTaskOption[]
+}
+
+export interface SprintStats {
+  total: number
+  open: number
+  done: number
+  red: number
+  orange: number
+  yellow: number
+  green: number
+  overdue: number
+  blocked: number
+  unscheduled: number
+  completion_pct: number
+}
+
+export interface SprintTaskItem {
+  id: string
+  raw_id: number
+  dedup_key: string
+  item_kind: 'todo' | 'short_remediation' | 'long_remediation'
+  project_id: number
+  project_name: string
+  group_id: string
+  group_title: string
+  milestone_id: number | null
+  event_id: number | null
+  plan: EventRemediationPlanType | null
+  title: string
+  assignee: string
+  assignee_name: string
+  priority: TodoPriority
+  status: TodoStatus
+  done: boolean
+  start_date: string | null
+  end_date: string | null
+  visual_start_date: string | null
+  visual_end_date: string | null
+  has_schedule: boolean
+  block_reason: string
+  jira_key: string | null
+  jira_status: string
+  completed_at: string | null
+  created_at: string | null
+  version: number
+  can_edit: boolean
+  can_toggle: boolean
+  risk_level: SprintRiskLevel
+  risk_reasons: string[]
+  overdue_days: number
+  daily_bucket: SprintDailyBucket
+  assignee_overloaded: boolean
+  assignee_load_count: number
+}
+
+export interface SprintGroup {
+  id: string
+  kind: 'milestone' | 'event'
+  raw_id: number
+  title: string
+  assignee: string | null
+  assignee_name: string
+  start_date: string | null
+  end_date: string | null
+  occurred_at: string | null
+  level: string
+  system: string
+  jira_key: string | null
+  report_stage: string
+  shared_project_count: number
+  stats: SprintStats
+  items: SprintTaskItem[]
+}
+
+export interface SprintProject {
+  id: number
+  name: string
+  group_id: number | null
+  group_name: string
+  group_kind: GroupKind
+  status: ProjectStatus
+  archived: boolean
+  reporter: string
+  reporter_name: string
+  followers: string[]
+  start_date: string | null
+  end_date: string | null
+  sprint_active: boolean
+  sprint_target_date: string | null
+  sprint_scope: SprintScope
+  scope_options: SprintScopeOption[]
+  scope_selected_count: number
+  scope_total_count: number
+  scope_filtered: boolean
+  target_date: string | null
+  days_to_target: number | null
+  risk: string
+  version: number
+  can_manage: boolean
+  project_risk: SprintRiskLevel
+  stats: SprintStats
+  groups: SprintGroup[]
+}
+
+export interface SprintCandidate {
+  id: number
+  name: string
+  group_id: number | null
+  group_name: string
+  group_kind: GroupKind
+  status: ProjectStatus
+  start_date: string | null
+  end_date: string | null
+  sprint_active: boolean
+  sprint_target_date: string | null
+  sprint_scope: SprintScope
+  scope_options: SprintScopeOption[]
+  reporter: string
+  reporter_name: string
+  can_manage: boolean
+  version: number
+}
+
+export interface SprintPersonLoad {
+  assignee: string
+  assignee_name: string
+  active_3d_count: number
+  overdue_count: number
+  blocked_count: number
+  open_total: number
+  overloaded: boolean
+}
+
+export interface SprintBoardSummary extends SprintStats {
+  sprint_project_count: number
+  at_risk_projects: number
+  overloaded_people: number
+  overload_threshold: number
+}
+
+export interface SprintBoardResponse {
+  today: string
+  summary: SprintBoardSummary
+  person_loads: SprintPersonLoad[]
+  projects: SprintProject[]
+  candidates: SprintCandidate[]
 }

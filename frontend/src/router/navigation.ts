@@ -2,8 +2,8 @@ import { api } from '@/api/client'
 import type { MeetingViewMode } from '@/api/types'
 import { withAppBase } from '@/utils/basePath'
 
-const ALLOWED_POST_LOGIN_RE = /^(\/$|\/(workbench|work-summaries|quarterly|knowledge|projects|archives|todos|meetings|screen|audit|settings|push|models)(\/|$))/
-const ALLOWED_RETURN_RE = /^\/(meetings|screen|projects|archives|todos|workbench|work-summaries|quarterly|knowledge)(\/|$)/
+const ALLOWED_POST_LOGIN_RE = /^(\/$|\/(workbench|work-summaries|quarterly|knowledge|projects|sprints|archives|todos|meetings|screen|audit|settings|push|models)(\/|$))/
+const ALLOWED_RETURN_RE = /^\/(meetings|screen|projects|sprints|archives|todos|workbench|work-summaries|quarterly|knowledge)(\/|$)/
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/
 
 function firstString(raw: unknown): string {
@@ -102,6 +102,7 @@ export function returnLabelForPath(path: string | null | undefined): string {
       return '返回 OPS 投屏'
     }
     if (url.pathname.startsWith('/archives')) return '返回归档管理'
+    if (url.pathname.startsWith('/sprints')) return '返回项目冲刺'
     if (url.pathname.startsWith('/knowledge')) return '返回经验知识库'
     if (url.pathname.startsWith('/todos')) return '返回待办列表'
     if (url.pathname.startsWith('/work-summaries')) return '返回工作总结'
