@@ -56,6 +56,7 @@ BACKEND = {
     "backend/ops/read.py",
     "backend/ops/remediation.py",
     "backend/ops/sprints.py",
+    "backend/ops/system_catalog.py",
     "backend/ops/system_status.py",
     "backend/ops/migrations/0027_project_sprint.py",
     "backend/ops/migrations/0028_project_sprint_scope.py",

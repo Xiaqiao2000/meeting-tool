@@ -47,6 +47,8 @@ class GatewayTests(TestCase):
                     "/jira/get_issue": scenario.queried,
                     "/jira/systems": getattr(scenario, "catalog", []),
                 }[self.path]
+                if callable(reply):
+                    reply = reply(body["page"])
                 if reply is None:  # Upstream received the POST, then lost the response.
                     return
                 self.send_response(200)
@@ -122,8 +124,70 @@ class GatewayTests(TestCase):
             for _ in range(2):
                 self.assertEqual(self.client.get("/api/jira/systems").json(), {"configured": True, "systems": [item]})
             self.assertEqual(len(self.requests), 2)
-            self.assertEqual(self.requests[-1][1], {"configData": "system_list", "page": 1000,
+            self.assertEqual(self.requests[-1][1], {"configData": "system_list", "page": 1, "pageSize": 500,
                              "filter": "system_production_status = 投产", "fields": ["systemId", "systemName"]})
+
+    def test_system_directory_loads_all_pages_before_caching(self):
+        url = json.loads(Path(os.environ[CONFIG_ENV]).read_text())["url"].rsplit("/", 1)[0] + "/systems"
+        first = [{"systemId": f"SYS{i:04}", "systemName": f"系统{i}"} for i in range(500)]
+        last = {"systemId": "Z_LAST", "systemName": "末页系统"}
+        # Count raw rows for pagination, even when a page contains duplicates.
+        self.catalog = lambda page: {"code": "0000", "data": {
+            1: first[:499] + [first[0]],
+            2: [{"systemId": " sys0000 ", "systemName": "重复项"}, first[-1], last],
+        }[page]}
+        with patch.dict(os.environ, {"OPS_CMDB_SYSTEM_URL": url}):
+            for _ in range(2):
+                result = self.client.get("/api/jira/systems")
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.json(), {"configured": True, "systems": first + [last]})
+        self.assertEqual([body for _, body, _ in self.requests], [
+            {"configData": "system_list", "filter": "system_production_status = 投产",
+             "fields": ["systemId", "systemName"], "page": page, "pageSize": 500}
+            for page in (1, 2)
+        ])
+
+    def test_system_directory_full_page_needs_valid_end_before_caching(self):
+        url = json.loads(Path(os.environ[CONFIG_ENV]).read_text())["url"].rsplit("/", 1)[0] + "/systems"
+        rows = [{"systemId": f"SYS{i:04}", "systemName": f"系统{i}"} for i in range(500)]
+        first = {"code": "0000", "data": rows}
+        with patch.dict(os.environ, {"OPS_CMDB_SYSTEM_URL": url}):
+            for label, second in (
+                ("error", {"code": "0001", "data": rows[:1]}),
+                ("non-array", {"code": "0000", "data": None}),
+                ("invalid rows", {"code": "0000", "data": [None]}),
+                ("protocol change", []), ("repeat", first), ("disconnect", None),
+            ):
+                with self.subTest(second=label):
+                    self.catalog = lambda page: first if page == 1 else second
+                    self.assertEqual(self.client.get("/api/jira/systems").status_code, 502)
+                    self.assertEqual([body["page"] for _, body, _ in self.requests[-2:]], [1, 2])
+            self.catalog = lambda page: first if page == 1 else {"code": "0000", "data": []}
+            self.assertEqual(self.client.get("/api/jira/systems").json()["systems"], rows)
+            self.assertEqual([body["page"] for _, body, _ in self.requests[-2:]], [1, 2])
+
+    def test_system_directory_uses_one_timeout_budget_across_pages(self):
+        url = json.loads(Path(os.environ[CONFIG_ENV]).read_text())["url"].rsplit("/", 1)[0] + "/systems"
+        item = {"systemId": "TEST", "systemName": "示例"}
+        self.catalog = {"code": "0000", "data": [item] * 500}
+        with patch.dict(os.environ, {"OPS_CMDB_SYSTEM_URL": url}):
+            with patch("ops.system_catalog.monotonic", side_effect=[0, 0, 7, 9]):
+                self.assertEqual(self.client.get("/api/jira/systems").status_code, 502)
+            self.assertEqual(len(self.requests), 1)
+            self.catalog = {"code": "0000", "data": [item]}
+            self.assertEqual(self.client.get("/api/jira/systems").json()["systems"], [item])
+            self.assertEqual([body["page"] for _, body, _ in self.requests], [1, 1])
+
+    def test_system_directory_requires_success_code_and_array(self):
+        url = json.loads(Path(os.environ[CONFIG_ENV]).read_text())["url"].rsplit("/", 1)[0] + "/systems"
+        rows = [{"systemId": "TEST", "systemName": "示例"}]
+        with patch.dict(os.environ, {"OPS_CMDB_SYSTEM_URL": url}):
+            for reply in ({"code": 0, "data": rows}, {"code": "0001", "data": rows}, {"data": rows},
+                          {"code": "0000"}, {"code": "0000", "data": {}}, {"code": "0000", "data": [None]}):
+                self.catalog = reply
+                self.assertEqual(self.client.get("/api/jira/systems").status_code, 502)
+            self.catalog = {"code": "0000", "data": []}
+            self.assertEqual(self.client.get("/api/jira/systems").json(), {"configured": True, "systems": []})
 
     def test_system_directory_rejects_malformed_urls_before_request(self):
         for url in ("http://@example.invalid/", "https://example.invalid/#part", "http://example.invalid:0/"):
