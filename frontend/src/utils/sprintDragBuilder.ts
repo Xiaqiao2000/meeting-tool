@@ -60,16 +60,50 @@ export function initDraftFromCandidates(candidates: SprintCandidate[]): SprintPa
   return active.map((c) => {
     const isEvents = c.group_kind === 'events'
     const sc = c.sprint_scope || {}
-    const scoped = hasScopeSelection(sc, isEvents)
+    const opts = c.scope_options || []
+    let eventIds: number[] = []
+    let eventPlans: SprintEventPlanRef[] = []
+    let taskPairs: SprintEventTaskRef[] = []
+    let milestoneIds: number[] = []
+    let todoIds: number[] = []
+    if (isEvents) {
+      const validEids = new Set(opts.map((o) => o.id))
+      const validPlanKeys = new Set<string>()
+      const validTaskKeys = new Set<string>()
+      for (const o of opts) {
+        for (const pl of o.plans || []) {
+          validPlanKeys.add(`${o.id}:${pl.plan}`)
+          for (const t of pl.tasks || []) validTaskKeys.add(`${o.id}:${t.id}`)
+        }
+      }
+      eventIds = (sc.event_ids || []).filter((id) => validEids.has(id))
+      eventPlans = (sc.event_plans || [])
+        .filter((p) => validPlanKeys.has(`${p.event_id}:${p.plan}`))
+        .map((p) => ({ event_id: p.event_id, plan: p.plan }))
+      taskPairs = (sc.task_ids || [])
+        .filter((t) => validTaskKeys.has(`${t.event_id}:${t.task_id}`))
+        .map((t) => ({ event_id: t.event_id, task_id: t.task_id }))
+    } else {
+      const validMids = new Set(opts.map((o) => o.id))
+      const validTids = new Set<number>()
+      for (const o of opts) {
+        for (const t of o.tasks || []) validTids.add(t.id)
+      }
+      milestoneIds = (sc.milestone_ids || []).filter((id) => validMids.has(id))
+      todoIds = (sc.todo_ids || []).filter((id) => validTids.has(id))
+    }
+    const scoped = isEvents
+      ? eventIds.length > 0 || eventPlans.length > 0 || taskPairs.length > 0
+      : milestoneIds.length > 0 || todoIds.length > 0
     return {
       projectId: c.id,
       targetDate: c.sprint_target_date || '',
       fullProject: !scoped,
-      eventIds: [...(sc.event_ids || [])],
-      eventPlans: (sc.event_plans || []).map((p) => ({ event_id: p.event_id, plan: p.plan })),
-      taskPairs: (sc.task_ids || []).map((t) => ({ event_id: t.event_id, task_id: t.task_id })),
-      milestoneIds: [...(sc.milestone_ids || [])],
-      todoIds: [...(sc.todo_ids || [])]
+      eventIds,
+      eventPlans,
+      taskPairs,
+      milestoneIds,
+      todoIds
     }
   })
 }
@@ -247,6 +281,9 @@ export function addAllOverdueToDraft(
   let next = cloneDraft(draft)
   for (const c of candidates) {
     if (!c.can_manage) continue
+    // A project already in fullProject mode already covers all its overdue items.
+    const existing = next.find((e) => e.projectId === c.id)
+    if (existing?.fullProject) continue
     if (c.group_kind === 'events') {
       for (const ev of c.scope_options || []) {
         for (const pl of ev.plans || []) {
@@ -278,9 +315,10 @@ export function addAllOverdueToDraft(
 export function serializeEntryScope(
   entry: SprintPanelDraftEntry,
   isEvents: boolean,
-  order: number
+  order: number | null
 ): SprintScope {
-  const scope: SprintScope = { order }
+  const scope: SprintScope = {}
+  if (order !== null && order !== undefined) scope.order = order
   if (entry.fullProject) return scope
   if (isEvents) {
     if (entry.eventIds.length > 0) scope.event_ids = [...entry.eventIds]
@@ -315,7 +353,8 @@ function canonicalScopeJson(scope: SprintScope | undefined): string {
 
 export function diffDraftToPatches(
   draft: SprintPanelDraftEntry[],
-  candidates: SprintCandidate[]
+  candidates: SprintCandidate[],
+  options: { preserveOrder?: boolean } = {}
 ): SprintProjectPatch[] {
   const patches: SprintProjectPatch[] = []
   const draftByPid = new Map<number, { entry: SprintPanelDraftEntry; order: number }>()
@@ -325,7 +364,10 @@ export function diffDraftToPatches(
     if (!c.can_manage) continue
     const found = draftByPid.get(c.id)
     if (found) {
-      const nextScope = serializeEntryScope(found.entry, c.group_kind === 'events', found.order)
+      const nextOrder = options.preserveOrder
+        ? (typeof c.sprint_scope?.order === 'number' ? c.sprint_scope.order : null)
+        : found.order
+      const nextScope = serializeEntryScope(found.entry, c.group_kind === 'events', nextOrder)
       const nextTarget = found.entry.targetDate || null
       const changed =
         !c.sprint_active ||

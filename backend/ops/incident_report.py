@@ -1543,7 +1543,8 @@ def ai_draft(request, data, project_id, pk):
 
     with transaction.atomic():
         event, case = source_and_case(project_id, pk, write=True)
-        permit(can_manage(request.user, event, case))
+        actor = Person.objects.select_for_update().filter(pk=request.user.pk, is_active=True).first()
+        permit(actor and can_manage(actor, event, case))
         actual_version = case.version if case else 0
         require(actual_version == expected_version, "事件资料已被其他人修改，请刷新后再生成", 409)
         case = case or new_case(event)
@@ -1562,10 +1563,10 @@ def ai_draft(request, data, project_id, pk):
         case.version = actual_version + 1
         case.save()
         changed(case)
-        audit(request.user, "report_ai_draft", case, after={
+        audit(actor, "report_ai_draft", case, after={
             "project_id": project_id, "generated_by": draft.get("generated_by"), "model_label": draft.get("model_label")
         })
-        return detail_json(request.user, event, case)
+        return detail_json(actor, event, case)
 
 
 @endpoint("POST")
@@ -1610,7 +1611,8 @@ def sre_approve(request, data, project_id, pk):
 
     with transaction.atomic():
         event, case = source_and_case(project_id, pk, write=True)
-        permit(can_manage(request.user, event, case))
+        actor = Person.objects.select_for_update().filter(pk=request.user.pk, is_active=True).first()
+        permit(actor and can_manage(actor, event, case))
         require(case and case.version == approved_version, "质检期间报告已被修改，请刷新核对", 409)
         case.quality_review = review_result
         # Non-blocking AI quality check: always advance to ai_checked so SRE can manually adjust or enter group review.
@@ -1618,10 +1620,10 @@ def sre_approve(request, data, project_id, pk):
         case.version += 1
         case.save()
         changed(case)
-        audit(request.user, "report_ai_review", case, after={
+        audit(actor, "report_ai_review", case, after={
             "project_id": project_id, "passed": review_result["passed"], "score": review_result["score"]
         })
-        return detail_json(request.user, event, case)
+        return detail_json(actor, event, case)
 
 
 @endpoint("POST")
@@ -1642,7 +1644,8 @@ def ai_review(request, data, project_id, pk):
 
     with transaction.atomic():
         event, case = source_and_case(project_id, pk, write=True)
-        permit(can_manage(request.user, event, case))
+        actor = Person.objects.select_for_update().filter(pk=request.user.pk, is_active=True).first()
+        permit(actor and can_manage(actor, event, case))
         actual_version = case.version if case else 0
         require(case and actual_version == cur_version, "事件报告已被修改，请刷新后再复核", 409)
         case.report_data = report
@@ -1651,10 +1654,10 @@ def ai_review(request, data, project_id, pk):
         case.version = actual_version + 1
         case.save()
         changed(case)
-        audit(request.user, "report_ai_review", case, after={
+        audit(actor, "report_ai_review", case, after={
             "project_id": project_id, "passed": review_result["passed"], "score": review_result["score"]
         })
-        return detail_json(request.user, event, case)
+        return detail_json(actor, event, case)
 
 
 @endpoint("POST")

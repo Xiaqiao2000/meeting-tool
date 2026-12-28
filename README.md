@@ -2,7 +2,7 @@
 
 项目主线（ops-meetings）用于项目跟进和会议协作。按里程碑查看待办与 Jira 状态，在会议中跟进议程、纪要和结论，整理工作总结、季度总结与经验知识库。工具助手可查询授权范围内的记录，写作功能可生成供人工核对的草稿。
 
-[操作手册](frontend/src/content/使用手册.md) · [Jira 网关配置示例](backend/config/jira-gateway.example.json) · [r23 修复清单](docs/2026-12-23-r23.md) · [r22 修复清单](docs/2026-12-21-r22.md) · [2026-12-20 更新清单](docs/2026-12-20-update.md)
+[操作手册](frontend/src/content/使用手册.md) · [Jira 网关配置示例](backend/config/jira-gateway.example.json) · [r24 变更清单](docs/2026-12-28-r24.md) · [r23 修复清单](docs/2026-12-23-r23.md) · [r22 修复清单](docs/2026-12-21-r22.md) · [2026-12-20 更新清单](docs/2026-12-20-update.md)
 
 ## 本机开发
 
@@ -52,6 +52,7 @@ npm run build
 
 ## 增量升级包
 
+- [r23 → r24 应用与数据库增量升级](scripts/r24_increment/README.md) 新增项目冲刺与 4 色风险甘特图（含事件维护项目子事件/阶段里程碑拖拽编排）及全局审计缺陷修复，在 `omt_project` 新增 3 个兼容字段（迁移 `0026 → 0028`），含一键升级、DBA SQL、离线校验与回退。
 - [r22 后端与 r22.1 前端 → r23](scripts/r23_increment/README.md) 更新事件报告权限、质检、建单、会议与分析，含升级、校验和回退，沿用 r22 数据库结构。
 - [r22 → r22.1 前端兼容补丁](scripts/r22_1_increment/README.md) 只替换前端资源，保留后端 r22 和数据库，带版本核对、备份及回退脚本。
 - [r21 → r22 构建与验证](scripts/r22_increment/README.md) 使用提交 `fbb3ebb` 的源码和单独保存的 r21 原包，生成带一键升级、回退脚本及两份数据库 SQL 的 r22 增量包。常规源码开发无需准备历史安装包。

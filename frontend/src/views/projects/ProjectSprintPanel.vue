@@ -10,9 +10,11 @@ import type {
   Project,
   SprintBoardResponse,
   SprintCandidate,
-  SprintTaskItem
+  SprintTaskItem,
+  Todo
 } from '@/api/types'
 import { useAppStore } from '@/stores/app'
+import { confirmLinkedCompletion } from '@/stores/jiraCompletion'
 import { formatTargetDelta, riskMeta } from '@/utils/sprintGantt'
 
 const props = defineProps<{
@@ -232,6 +234,21 @@ function openEditModal(item: SprintTaskItem) {
 
 async function handleQuickToggle(item: SprintTaskItem) {
   if (!item.can_toggle || busyIds.has(item.id)) return
+  if (item.item_kind === 'todo' && !item.done && item.jira_key && !item.jira_gateway) {
+    const todoLike = {
+      id: item.raw_id,
+      project_id: item.project_id,
+      milestone_id: item.milestone_id ?? 0,
+      title: item.title,
+      assignee: item.assignee,
+      status: item.status,
+      jira_key: item.jira_key,
+      jira_gateway: item.jira_gateway,
+      jira_assignee_account: item.jira_assignee_account
+    } as Todo
+    const ok = await confirmLinkedCompletion(todoLike, 'done', sprintProject.value)
+    if (!ok) return
+  }
   busyIds.add(item.id)
   try {
     if (item.item_kind === 'todo') {
@@ -421,7 +438,7 @@ onBeforeUnmount(() => {
             </option>
           </select>
           <button
-            v-if="sprintProject.scope_selected_count > 0"
+            v-if="sprintProject.scope_selected_count > 0 || sprintProject.scope_filtered || sprintProject.scope_stale"
             type="button"
             class="btn btn-sm"
             @click="toggleAllScopeTemp"
@@ -480,6 +497,10 @@ onBeforeUnmount(() => {
         <span>{{ sprintProject.risk }}</span>
       </div>
 
+      <div v-if="sprintProject.scope_stale && !showAllScopeTemp" class="info-risk psp-risk-banner">
+        <span class="t-xs">⚠ 原编排的子事件/里程碑或待办已删除，当前范围为空。可点「临时查看全部范围」或「⇄ 拖拽编排」重新配置。</span>
+      </div>
+
       <!-- Gantt or Daily View -->
       <div v-if="viewMode === 'gantt'" class="panel psp-content-panel">
         <SprintGanttChart
@@ -487,6 +508,7 @@ onBeforeUnmount(() => {
           :today="board.today"
           :single-project="true"
           :only-risk="onlyRisk"
+          :busy-ids="busyIds"
           @edit-item="openEditModal"
           @quick-toggle="handleQuickToggle"
         />
@@ -506,6 +528,7 @@ onBeforeUnmount(() => {
     <SprintTaskEditModal
       :open="editModalOpen"
       :item="editingItem"
+      :project="sprintProject"
       :today="board?.today || ''"
       @close="editModalOpen = false"
       @saved="onTaskOrBuilderSaved"
@@ -516,6 +539,7 @@ onBeforeUnmount(() => {
       :open="builderOpen"
       :candidates="singleCandidateList"
       :focus-project-id="projectId"
+      :single-project-mode="true"
       @close="builderOpen = false"
       @saved="onTaskOrBuilderSaved"
     />

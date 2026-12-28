@@ -1077,8 +1077,7 @@ async function handleSave() {
   border-color: var(--primary-border);
   color: var(--info-text);
 }
-.follower-option.checked,
-.follower-option:has(:checked) {
+.follower-option.checked {
   background: var(--primary-bg);
   border-color: var(--primary);
   color: var(--primary);

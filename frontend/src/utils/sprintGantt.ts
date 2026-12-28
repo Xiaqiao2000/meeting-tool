@@ -285,18 +285,26 @@ export function computeBarGeometry(
 
   const leftPx = clampedStart * dayWidthPx + 2
   const spanDays = Math.max(1, clampedEnd - clampedStart + 1)
-  const widthPx = Math.max(Math.min(dayWidthPx - 4, 18), spanDays * dayWidthPx - 4)
+  const widthPx = high < 0 && isOverdue
+    ? Math.min(24, Math.max(12, dayWidthPx - 6))
+    : Math.max(Math.min(dayWidthPx - 4, 18), spanDays * dayWidthPx - 4)
 
   let overdueLeftPx: number | null = null
   let overdueWidthPx = 0
   if (isOverdue) {
     const todayIdx = diffDaysIso(windowStartIso, todayIso)
     if (todayIdx !== null && todayIdx > high) {
-      const trailStart = Math.max(0, high + 1)
-      const trailEnd = Math.min(totalDays - 1, todayIdx)
-      if (trailEnd >= trailStart) {
-        overdueLeftPx = trailStart * dayWidthPx
-        overdueWidthPx = Math.max(4, (trailEnd - trailStart + 1) * dayWidthPx - 2)
+      if (high < 0) {
+        const rightEdge = Math.min(totalDays, todayIdx + 1) * dayWidthPx - 2
+        overdueLeftPx = leftPx + widthPx
+        overdueWidthPx = Math.max(0, rightEdge - overdueLeftPx)
+      } else {
+        const trailStart = Math.max(0, high + 1)
+        const trailEnd = Math.min(totalDays - 1, todayIdx)
+        if (trailEnd >= trailStart) {
+          overdueLeftPx = trailStart * dayWidthPx
+          overdueWidthPx = Math.max(4, (trailEnd - trailStart + 1) * dayWidthPx - 2)
+        }
       }
     }
   }
@@ -351,16 +359,29 @@ export function groupItemsByPersonDedup(
   for (const p of projects) {
     for (const g of p.groups) {
       for (const item of g.items) {
+        if (item.daily_bucket === 'done') continue
         if (item.done && !options.includeDone) continue
-        if (options.onlyRisk && item.risk_level !== 'red' && item.risk_level !== 'orange' && item.risk_level !== 'yellow') {
+        if (
+          options.onlyRisk &&
+          item.risk_level !== 'red' &&
+          item.risk_level !== 'orange' &&
+          item.risk_level !== 'yellow' &&
+          !(!item.done && !item.has_schedule)
+        ) {
           continue
         }
         if (kw) {
-          const hay = `${item.title} ${item.assignee_name} ${item.assignee} ${item.project_name} ${item.group_title} ${item.jira_key || ''}`.toLowerCase()
+          const hay = `${item.title} ${item.assignee_name} ${item.assignee} ${item.project_name} ${p.group_name} ${item.group_title} ${g.jira_key || ''} ${item.jira_key || ''}`.toLowerCase()
           if (!hay.includes(kw)) continue
         }
         const prev = dedup.get(item.dedup_key)
-        if (!prev || RISK_RANK[item.risk_level] < RISK_RANK[prev.risk_level]) {
+        const better =
+          !prev ||
+          RISK_RANK[item.risk_level] < RISK_RANK[prev.risk_level] ||
+          (RISK_RANK[item.risk_level] === RISK_RANK[prev.risk_level] &&
+            ((item.can_edit && !prev.can_edit) ||
+              (item.can_edit === prev.can_edit && item.can_toggle && !prev.can_toggle)))
+        if (better) {
           dedup.set(item.dedup_key, item)
         }
       }

@@ -51,5 +51,5 @@
 
 ### Task 5: 全量验证、数据库迁移与双环境部署
 - Run frontend `vue-tsc --noEmit && vite build` + `node --test tests/*.test.mjs` (全量含新增 `sprintGantt.test.mjs` 与 `desktopCss.test.mjs`)
-- Deploy latest `r23` + Sprint Phase 1 to VM (`192.168.131.130`), run `manage.py migrate`, restart services, run full Django test suite (`manage.py test ops.test_sprints ops.test_table_names ops.test_incident_report ops.test_event_system ops.test_remediation`)
-- Restart local `http://localhost:8786/` & verify live E2E on both `https://zhangxianbin.top/ops-meetings/` and `http://localhost:8786/`
+- Deploy latest `r23` + Sprint Phase 1 to staging/local environments, run `manage.py migrate`, restart services, run full Django test suite (`manage.py test ops.test_sprints ops.test_table_names ops.test_incident_report ops.test_event_system ops.test_remediation`)
+- Restart local server & verify live E2E across standard and event projects

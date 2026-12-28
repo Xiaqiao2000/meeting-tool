@@ -700,10 +700,11 @@ function handleListAction(payload: {
   padding-inline-start: 0.78em;
 }
 
-.ans-heading:is(.lvl-2, .lvl-3)::before {
+.ans-heading.lvl-2::before,
+.ans-heading.lvl-3::before {
   content: '';
   position: absolute;
-  inset-inline-start: 0;
+  left: 0;
   top: 0.29em;
   width: 3px;
   height: 0.95em;

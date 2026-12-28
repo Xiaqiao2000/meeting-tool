@@ -19,6 +19,7 @@ const props = withDefaults(
     singleProject?: boolean
     onlyRisk?: boolean
     presenting?: boolean
+    busyIds?: Set<string>
   }>(),
   {
     singleProject: false,
@@ -70,10 +71,32 @@ const totalVisibleTasks = computed(() =>
   )
 )
 
+const knownGroupKeys = new Set<string>()
+
 watch(
   () => props.projects,
   (list) => {
-    expandedGroups.value = defaultExpandedGroupIds(list)
+    const currentKeys = new Set<string>()
+    for (const p of list) {
+      for (const g of p.groups) currentKeys.add(groupKey(p.id, g.id))
+    }
+    if (knownGroupKeys.size === 0) {
+      expandedGroups.value = defaultExpandedGroupIds(list)
+      for (const k of currentKeys) knownGroupKeys.add(k)
+      return
+    }
+    const defaults = defaultExpandedGroupIds(list)
+    const next = new Set<string>()
+    for (const k of expandedGroups.value) {
+      if (currentKeys.has(k)) next.add(k)
+    }
+    for (const k of currentKeys) {
+      if (!knownGroupKeys.has(k)) {
+        knownGroupKeys.add(k)
+        if (defaults.has(k)) next.add(k)
+      }
+    }
+    expandedGroups.value = next
   },
   { immediate: true }
 )
@@ -135,6 +158,16 @@ function scheduledItems(group: SprintGroup): SprintTaskItem[] {
 
 function unscheduledItems(group: SprintGroup): SprintTaskItem[] {
   return group.items.filter((i) => !i.has_schedule && !i.done)
+}
+
+function doneUnscheduledCount(group: SprintGroup): number {
+  return group.items.filter((i) => !i.has_schedule && i.done).length
+}
+
+function onCheckboxToggle(item: SprintTaskItem, event: Event) {
+  const input = event.target as HTMLInputElement | null
+  if (input) input.checked = item.done
+  emit('quick-toggle', item)
 }
 
 function projectBarGeom(project: SprintProject) {
@@ -365,7 +398,7 @@ function hideTooltip() {
           </div>
 
           <!-- Group Rows (Milestones or Events) -->
-          <template v-for="group in project.groups" :key="groupKey(project.id, group.id)">
+          <template v-for="(group, gIdx) in project.groups" :key="groupKey(project.id, group.id)">
             <div class="sgc-row sgc-group-row" @click="toggleGroup(project.id, group.id)">
               <div class="sgc-left sgc-group-left">
                 <span class="sgc-chevron">{{ isExpanded(project.id, group.id) ? '▾' : '▸' }}</span>
@@ -401,7 +434,11 @@ function hideTooltip() {
                   v-if="targetLineLeftPx(project) !== null"
                   class="sgc-target-line"
                   :style="{ left: `${targetLineLeftPx(project)}px` }"
-                />
+                >
+                  <span v-if="singleProject && gIdx === 0" class="sgc-target-flag">
+                    目标 {{ project.target_date?.slice(5) }}
+                  </span>
+                </div>
                 <div
                   v-if="groupBarGeom(group)"
                   class="sgc-group-bar"
@@ -428,9 +465,10 @@ function hideTooltip() {
                     type="checkbox"
                     class="sgc-check"
                     :checked="item.done"
+                    :disabled="busyIds?.has(item.id)"
                     :title="item.done ? '取消完成' : '标记完成'"
                     @click.stop
-                    @change="emit('quick-toggle', item)"
+                    @change="onCheckboxToggle(item, $event)"
                   />
                   <span v-else class="sgc-check-placeholder" />
                   <span
@@ -536,6 +574,16 @@ function hideTooltip() {
                     </button>
                   </div>
                 </div>
+              </div>
+              <!-- Completed-only unscheduled notice -->
+              <div
+                v-if="scheduledItems(group).length === 0 && unscheduledItems(group).length === 0 && doneUnscheduledCount(group) > 0"
+                class="sgc-row sgc-done-unsched-row"
+              >
+                <div class="sgc-left sgc-task-left">
+                  <span class="t-xs t-3">该分组含 {{ doneUnscheduledCount(group) }} 条已完成且无排期的历史任务</span>
+                </div>
+                <div class="sgc-right" :style="{ width: `${timeline.totalWidthPx}px` }" />
               </div>
             </template>
           </template>

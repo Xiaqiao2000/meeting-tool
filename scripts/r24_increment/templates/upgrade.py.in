@@ -1,0 +1,368 @@
+"""Offline application and schema upgrade for an intact r23 installation (0026 -> 0028)."""
+from contextlib import ExitStack
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import secrets
+import shutil
+import stat
+import sys
+import tempfile
+from urllib.parse import urlsplit
+
+import mysql.connector
+
+PKG = Path(__file__).resolve().parent
+ROOT = Path(sys.argv[2]).resolve(strict=True)
+ACTION = sys.argv[1]
+STATE = ROOT / ".omt-r24-upgrade"
+MARK = ROOT / ".omt-r12-workflows/maintenance"
+MANIFEST = (PKG / "delta.json").read_bytes()
+DIST = json.loads(MANIFEST)
+OLD, NEW = DIST["old"], DIST["new"]
+PARENTS = {
+    ROOT / name
+    for name in (
+        "site",
+        "site/assets",
+        "backend/config",
+        "backend/ops",
+        "backend/ops/migrations",
+        ".omt-r12-workflows",
+    )
+}
+MIN_FREE_BYTES = 50 * 1024 * 1024
+
+db_module = runpy.run_path(str(PKG / "database.py"))
+database, UpgradeError = db_module["database"], db_module["UpgradeError"]
+
+
+# __FILE_HELPERS__
+def previous_version():
+    r22_path = local(".omt-r22-upgrade/receipt.json")
+    r22_1_path = local(".omt-r22.1-upgrade/receipt.json")
+    r23_path = local(".omt-r23-upgrade/receipt.json")
+    r22_hash, r22_1_hash, r23_hash = digest(r22_path), digest(r22_1_path), digest(r23_path)
+    require(
+        r22_hash and r22_1_hash and r23_hash,
+        "缺少 r22、r22.1 或 r23 安装记录，请先核实现场版本。",
+    )
+    r22 = json.loads(r22_path.read_bytes())
+    r22_1 = json.loads(r22_1_path.read_bytes())
+    r23 = json.loads(r23_path.read_bytes())
+    expected_chain = DIST["bases"].get(r23.get("release"))
+    require(
+        r22.get("phase") == r22_1.get("phase") == r23.get("phase") == "active"
+        and r22_1.get("previous") == r22_hash
+        and r23.get("previous") == r22_1_hash
+        and expected_chain == {"r22": r22.get("release"), "r22_1": r22_1.get("release")},
+        "只适用于已完成原版 r22 -> r22.1 -> r23 升级的环境。",
+    )
+    return r23_hash, r22
+
+
+def prepare(roles, previous, database_id):
+    tmp = Path(tempfile.mkdtemp(dir=ROOT, prefix=".omt-r24-prepare-"))
+    data = dict(
+        previous=previous,
+        release=digest(PKG / "SHA256SUMS"),
+        database=database_id,
+        roles=roles,
+        scratch=".omt-r24-" + secrets.token_hex(16),
+        modes={},
+    )
+    try:
+        for name, old in OLD.items():
+            if old is None:
+                continue
+            src = local(name)
+            mode = stat.S_IMODE(src.stat().st_mode)
+            require(mode <= 0o777, f"权限异常 {name}")
+            data["modes"][name] = mode
+            dst = tmp / "files" / name
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            atomic(dst, src.read_bytes())
+            require(digest(dst) == old, f"备份不一致 {name}")
+        record(data, "prepared", tmp)
+        for folder in sorted((p for p in tmp.rglob("*") if p.is_dir()), key=lambda p: -len(p.parts)):
+            sync(folder)
+        sync(tmp)
+        tmp.rename(STATE)
+        sync(ROOT)
+    finally:
+        if tmp.exists():
+            shutil.rmtree(tmp)
+    return data
+
+
+def check_saved(data, previous, roles):
+    require(
+        isinstance(data, dict)
+        and data.get("previous") == previous
+        and data.get("release") == digest(PKG / "SHA256SUMS"),
+        "请核对原始 r24 包和安装记录。",
+    )
+    require(
+        data.get("phase") in ("prepared", "switching", "active", "restoring")
+        and isinstance(data.get("database"), str)
+        and re.fullmatch(r"[a-f0-9]{64}", data["database"])
+        and data.get("roles") == [r for r in roles if r in data.get("roles", [])]
+        and re.fullmatch(r"\.omt-r24-[a-f0-9]{32}", str(data.get("scratch", ""))),
+        "r24 升级记录异常。",
+    )
+    modes = data.get("modes")
+    require(
+        isinstance(modes, dict)
+        and set(modes) == {p for p, h in OLD.items() if h}
+        and all(type(mode) is int and 0 <= mode <= 0o777 for mode in modes.values()),
+        "备份权限记录异常。",
+    )
+    for name in modes:
+        require(digest(local(f"{STATE.name}/files/{name}")) == OLD[name], f"备份校验失败 {name}")
+    verify(NEW, None if data["phase"] == "active" else OLD)
+
+
+def cleanup_scratch(data):
+    for parent in PARENTS:
+        path = parent / data["scratch"]
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        require(
+            stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1,
+            "临时文件归属异常。",
+        )
+        path.unlink()
+        sync(parent)
+
+
+def processes(control, roles):
+    active = {}
+    for role in roles:
+        if control["running"](role):
+            active[role] = control["role_pid"](role)
+            require(active[role], f"无法核实 {role} 的进程，请按原方式核对。")
+    return active
+
+
+def change(data, control, install, origin, networks, roles, db, rollback):
+    # Persist restart intent before stopping anything. The marker also blocks
+    # direct run.sh calls while the deployment and service locks are held.
+    record(data, "restoring" if rollback else "switching")
+    if MARK.exists():
+        require(MARK.read_bytes() == marker(data), "存在其他维护任务。")
+    else:
+        atomic(MARK, marker(data), scratch=data["scratch"])
+    running = processes(control, roles)
+    if running:
+        control["stop"](list(running))
+    require(not processes(control, roles), "仍有服务在运行。")
+    verify(DIST["unchanged"])
+    verify(OLD, NEW if rollback else None)
+    # Acquire exclusive install lock while changing files and schema/migrations.
+    fcntl.flock(install, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        if not rollback:
+            db.extend()
+            switch(NEW, PKG / "delta", data)
+            db.activate(True)
+        else:
+            if any(digest(local(p)) != h for p, h in OLD.items()):
+                switch(OLD, STATE / "files", data)
+            db.activate(False)
+    finally:
+        fcntl.flock(install, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    verify(DIST["unchanged"])
+    require(MARK.read_bytes() == marker(data), "维护标志发生变化。")
+    MARK.unlink()
+    sync(MARK.parent)
+    if data["roles"]:
+        control["start"](origin, data["roles"], networks)
+    require(list(processes(control, roles)) == data["roles"], "运行服务与切换前不符。")
+    if not rollback:
+        record(data, "active")
+        return
+    archived = Path(tempfile.mkdtemp(dir=ROOT, prefix=".omt-r24-reverted-"))
+    STATE.replace(archived)
+    sync(ROOT)
+    print(f"已恢复前后端 r23 与 0026 迁移，保留新增兼容字段及数据。原备份保留在 {archived.name}。")
+
+
+def run(install):
+    require(hashlib.sha256(MANIFEST).hexdigest() == "__MANIFEST_SHA__", "r24 文件清单不匹配。")
+    for directory in PARENTS:
+        require(local(directory.relative_to(ROOT)).is_dir(), f"缺少目录 {directory.name}")
+    previous, r22_receipt = previous_version()
+    verify(DIST["unchanged"])
+    migrations_dir = local("backend/ops/migrations")
+    known_migrations = {
+        Path(name).name
+        for name in DIST["unchanged"].keys() | NEW.keys()
+        if name.startswith("backend/ops/migrations/")
+    }
+    require(
+        all(file.name in known_migrations for file in migrations_dir.glob("[0-9]*.py")),
+        "存在额外迁移文件，请先核实现场版本。",
+    )
+    state = local(STATE.name)
+    receipt = local(STATE.name + "/receipt.json")
+    before = digest(receipt)
+    if not state.exists():
+        verify(OLD)
+    # The service controller and the configuration it imports are unchanged
+    # managed files. Do not import any view from the changing application.
+    sys.path[:0] = [str(ROOT / "bin"), str(ROOT / "backend")]
+    control = runpy.run_path(str(ROOT / "bin/services"))
+    from config.site_origin import intranet_site_address
+
+    roles = (*control["BASE_ROLES"], control["OFFICE"])
+    data = None
+    if state.exists():
+        require(before, "找不到 r24 备份记录，请保留目录并核对备份。")
+        data = json.loads(receipt.read_bytes())
+        check_saved(data, previous, roles)
+    incomplete = data is not None and data["phase"] != "active"
+    local(".omt-r12-workflows/maintenance")
+    require(
+        not MARK.exists() or (incomplete and MARK.read_bytes() == marker(data)),
+        "存在其他维护任务。",
+    )
+    require(
+        not incomplete or ACTION == "rollback",
+        "上次切换中断，请用同一份 r24 包执行 --rollback 恢复。",
+    )
+    config = (local("config/app.env"), local("config/admin-office.allow"))
+    config_before = [digest(p) for p in config]
+    env = control["read_env"]()
+    origin = urlsplit(intranet_site_address(env)[0])
+    require(
+        Path(env["OPS_FRONTEND_DIST"]).resolve(strict=True) == ROOT / "site",
+        "Web 配置指向其他前端目录，未切换。",
+    )
+    with database(env, r22_receipt, data) as db:
+        missing, applied = db.check_state(data)
+    active = processes(control, roles)
+    restart = data["roles"] if incomplete else list(active)
+    office = control["OFFICE"]
+    networks = control["office_admin_networks"]() if office in active or office in restart else ()
+    require(
+        office not in active or control["office_stamp_matches"](networks),
+        "办公管理名单与运行状态不符，请先核实配置。",
+    )
+    require(office not in restart or networks, "缺少办公管理名单。")
+    if ACTION == "status" or (ACTION == "apply" and data) or (ACTION == "rollback" and not data):
+        version = "前后端 r24" if data else "前后端 r23"
+        mig_label = "0028（43 条）" if applied else "0026（41 条）"
+        col_state = (
+            "三个 r24 字段已就绪"
+            if not missing
+            else ("待扩展 " + "、".join(missing))
+        )
+        print(
+            f"{version}，安装记录与受管文件已核对；数据库迁移 {mig_label}（{col_state}）。"
+            "运行中服务为 " + ("、".join(active) or "无") + "。"
+        )
+        if active:
+            require(control["status"](origin, list(active), networks), "运行中的服务未全部就绪。")
+        return
+    require(
+        shutil.disk_usage(ROOT).free >= MIN_FREE_BYTES,
+        "磁盘可用空间不足（需至少 50 MiB），请先清理空间。",
+    )
+    for directory in PARENTS | {ROOT, local("logs")}:
+        require(os.access(directory, os.W_OK | os.X_OK), "请用原安装账号检查安装和日志目录权限。")
+    if restart:
+        require(os.access(local("bin/run.sh"), os.X_OK), "原启动脚本不可执行。")
+        log = local("logs/startup.log")
+        require(not log.exists() or log.is_file() and os.access(log, os.W_OK), "启动日志不可写。")
+    if not data:
+        for name, value in NEW.items():
+            if value is not None:
+                src = PKG / "delta" / name
+                require(src.resolve() == src and digest(src) == value, f"包文件校验失败 {name}")
+    with database(env, r22_receipt, data) as db:
+        db.preflight(ACTION == "rollback")
+    print(f"安装目录 {ROOT}")
+    print(f"目标数据库 {env.get('OPS_DB_NAME', '')}（表结构：{'已就绪' if not missing else '将扩展 omt_project 3 个兼容字段'}）")
+    print("切换后恢复 " + "、".join(restart) + "。" if restart else "切换后服务保持停止。")
+    require(sys.stdin.isatty(), "请在交互终端执行切换。")
+    if data:
+        print("回退将恢复前后端 r23 与 0026 迁移，保留新增兼容字段及冲刺配置数据；r23 不展示项目冲刺页面。")
+    question = "确认恢复前后端 r23 及 0026 迁移？" if data else "请确认已备份数据库与安装目录。确认升级至 r24 及 0028？"
+    if input(question + " [y/N] ").strip().lower() not in ("y", "yes", "是"):
+        print("已取消，未切换。")
+        return
+    prev_after, r22_after = previous_version()
+    require(
+        prev_after == previous
+        and r22_after == r22_receipt
+        and digest(receipt) == before
+        and [digest(p) for p in config] == config_before
+        and processes(control, roles) == active,
+        "确认期间环境发生变化，请重新核对。",
+    )
+    with database(env, r22_receipt, data) as db:
+        require(db.check_state(data) == (missing, applied), "确认期间数据库状态已变化，请重试。")
+        db.preflight(ACTION == "rollback")
+        verify(DIST["unchanged"])
+        if data:
+            check_saved(data, previous, roles)
+            data["roles"] = restart
+            cleanup_scratch(data)
+            change(data, control, install, origin, networks, roles, db, True)
+        else:
+            verify(OLD)
+            data = prepare(restart, previous, db.identity)
+            try:
+                change(data, control, install, origin, networks, roles, db, False)
+            except (Exception, KeyboardInterrupt):
+                print("升级未完成，正在恢复前后端 r23 及 0026 迁移。", file=sys.stderr, flush=True)
+                check_saved(data, previous, roles)
+                cleanup_scratch(data)
+                change(data, control, install, origin, networks, roles, db, True)
+                raise
+            print("前后端已升级至 r24（迁移 0028）。请强制刷新浏览器并核对运行状态与项目冲刺功能。")
+
+
+def main():
+    require(
+        ACTION in ("apply", "rollback", "status")
+        and sys.version_info[:2] == (3, 11)
+        and Path(sys.prefix).resolve() == ROOT / "venv"
+        and os.getuid() != 0,
+        "请用原部署账号和一键升级.sh 运行。",
+    )
+    os.umask(0o077)
+    with ExitStack() as stack:
+        for name, how in (
+            (".deploy.lock", fcntl.LOCK_EX),
+            (".install.lock", fcntl.LOCK_SH),
+            ("logs/.services.lock", fcntl.LOCK_EX),
+        ):
+            flags = os.O_RDONLY | os.O_NOFOLLOW
+            if name != ".install.lock":
+                flags |= os.O_CREAT
+            fd = os.open(local(name), flags, 0o600)
+            lock = stack.enter_context(os.fdopen(fd, "rb"))
+            fcntl.flock(lock, how | fcntl.LOCK_NB)
+            if name == ".install.lock":
+                install = lock
+        run(install)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (PatchError, UpgradeError) as exc:
+        sys.exit(str(exc))
+    except mysql.connector.Error as exc:
+        sys.exit(f"数据库操作失败（编号 {exc.errno}）。请核对目标库、表授权与 --status。")
+    except BlockingIOError:
+        sys.exit("另一个部署或服务操作正在执行，请稍后核对。")
+    except (Exception, KeyboardInterrupt):
+        sys.exit("操作未完成，请核对目录、权限、安装记录和服务日志。若中断请用原包 --rollback。")

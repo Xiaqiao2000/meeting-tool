@@ -1419,6 +1419,8 @@ export interface SprintTaskItem {
   block_reason: string
   jira_key: string | null
   jira_status: string
+  jira_gateway?: boolean
+  jira_assignee_account?: string
   completed_at: string | null
   created_at: string | null
   version: number
@@ -1471,6 +1473,7 @@ export interface SprintProject {
   scope_selected_count: number
   scope_total_count: number
   scope_filtered: boolean
+  scope_stale?: boolean
   target_date: string | null
   days_to_target: number | null
   risk: string

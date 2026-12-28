@@ -298,6 +298,8 @@ def write_task(request, data, project_id, pk, task_id=None):
                     "待办已提交 Jira，不能删除", 409)
             job.delete()
         audit(request.user, "delete", task, before={**before, "remediation_id": case.pk, "project_id": project_id})
+        from .sprints import prune_sprint_scope
+        prune_sprint_scope(task_id=task_id, incident_id=case.incident_id, event_id=case.manual_event_id)
         task.delete()
         unbound = False
         for field in ("short_plan_items", "long_plan_items"):

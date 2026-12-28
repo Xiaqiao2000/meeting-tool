@@ -1,0 +1,76 @@
+# r24 数据库操作说明
+
+适用已完成 `r23` 升级的生产库（MySQL 8.0、utf8mb4、44 张 `omt_` 表、迁移号 `0026_incident_system` 共 41 条记录、应用维护关联无物理外键）。**操作前请先完成可恢复的数据库备份**。请使用独立连接核对实例及备份，暂停所有应用节点、采集任务和外部写入。SQL 脚本仅处理表结构；`0027`、`0028` 迁移记录由 `一键升级.sh` 通过 `database.py` 在事务中核对并登记/撤销，禁止手工直接修改 `omt_django_migrations`。
+
+## 变更清单（零新表、零物理外键）
+
+| 迁移号 | 目标表 | 新增字段 | 兼容性与锁表评估 |
+| --- | --- | --- | --- |
+| `0027_project_sprint` | `omt_project` | `sprint_active` (`tinyint(1) NOT NULL DEFAULT 0`)、`sprint_target_date` (`date NULL`) | 仅追加字段且带默认值/可空，MySQL 8.0 支持 INSTANT/INPLACE，短暂元数据锁（MDL），不新增索引与外键 |
+| `0028_project_sprint_scope` | `omt_project` | `sprint_scope` (`json NULL`) | 可空 JSON 列，与前两条合并为单条 `ALTER TABLE` 一次性执行；旧版 r23 写入新项目时自动回落默认/NULL，完全向后兼容 |
+
+- 历史数据：现有 `omt_project` 记录保持不变，`sprint_active` 自动为 `0`，`sprint_target_date` 为 `NULL`，应用升级登记事务内将 `sprint_scope IS NULL` 规范为 `{}`。
+- 保护机制：SQL 内置会话锁（`GET_LOCK`）、MySQL 8.0 与 `utf8mb4` 检查、44 表与 0 物理外键检查、迁移基线检查及最终结构复核；遇错返回 `R24_STOP_*` 标记并中止后续语句，请立即断开连接核对，**禁止忽略错误强制继续或手工拆分执行**。
+
+---
+
+## 一、升级流程
+
+### 场景 A：应用数据库账号具备 DDL + DML 权限（推荐直接一键升级）
+无需手工运行 SQL，直接按《现场说明.md》执行 `bash 一键升级.sh` 即可，脚本会在停服后自动扩展 `omt_project` 并登记 `0027_project_sprint`、`0028_project_sprint_scope`。
+
+### 场景 B：应用数据库账号仅有 DML 权限（需 DBA 预先执行 DDL）
+1. 部署账号先运行 `bash 一键升级.sh --status`，确认当前为 `r23`、`0026` 迁移（41 条）并记录当前运行中的服务清单。
+2. 暂停所有应用服务与外部写入。
+3. DBA 使用具备 DDL 权限的账号，在独立会话中选中生产库整份执行 `r24_升级.sql`（勿将密码明文写入命令历史）：
+
+```sh
+mysql --default-character-set=utf8mb4 --database=<生产库名> < r24_升级.sql
+```
+
+4. 成功应返回 `result = R24_SCHEMA_OK` 且 `lock_released = 1`。重复执行会自动跳过已扩展的列。
+5. 部署账号再次执行 `bash 一键升级.sh --status`，应提示 `r23`、`0026`、`三个 r24 字段已就绪`；随后执行 `bash 一键升级.sh` 完成文件切换、迁移登记（41 → 43 条）与服务恢复。
+
+---
+
+## 二、回滚流程
+
+### 1. 默认推荐：兼容应用回退（保留 3 个兼容字段，零数据丢失）
+直接执行 `bash 一键升级.sh --rollback`：
+- 恢复全部 `r23` 应用文件与原服务；
+- 仅从 `omt_django_migrations` 撤销 `0027_project_sprint` 与 `0028_project_sprint_scope`（回到 41 条、`0026`）；
+- **保留** `omt_project` 的 3 个新增列及所有已录入的冲刺配置数据；`r23` 可正常读写项目且不会报错。**一般情况到此结束，无需执行删列 SQL。**
+
+### 2. 可选物理删列回滚（仅限无任何 r24 业务数据时）
+**禁止在以下情形执行物理删列**：
+- 应用仍在运行 `r24`，或尚未完成 `一键升级.sh --rollback`；
+- 存在其他应用节点、后台任务或外部写入未停止；
+- `omt_project` 中已有任意项目的 `sprint_active = 1`、`sprint_target_date IS NOT NULL` 或 `sprint_scope` 非空对象。
+
+确认已完整备份、全部停服且应用已回退到 `r23`/`0026` 后，由 DBA 执行：
+
+```sh
+mysql --default-character-set=utf8mb4 --database=<生产库名> < r24_回滚.sql
+```
+
+- 若检测到任意 r24 业务数据，脚本返回 `R24_STOP_KEEP_R24_DATA` 并拒绝删列（严禁手工清空数据强行删列）。
+- 全部检查通过且删列完成后返回 `result = R23_SCHEMA_OK` 与 `lock_released = 1`。
+
+---
+
+## 三、核对 SQL
+
+```sql
+SELECT DATABASE(), VERSION(), @@character_set_database;
+SELECT COUNT(*) AS migration_total FROM omt_django_migrations;
+SELECT app, name, applied FROM omt_django_migrations WHERE app='ops' ORDER BY name DESC LIMIT 5;
+SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT
+FROM information_schema.COLUMNS
+WHERE TABLE_SCHEMA = DATABASE()
+  AND TABLE_NAME = 'omt_project'
+  AND COLUMN_NAME IN ('sprint_active', 'sprint_target_date', 'sprint_scope')
+ORDER BY ORDINAL_POSITION;
+SELECT COUNT(*) AS physical_fk_count
+FROM information_schema.KEY_COLUMN_USAGE
+WHERE TABLE_SCHEMA = DATABASE() AND LEFT(LOWER(TABLE_NAME), 4) = 'omt_' AND REFERENCED_TABLE_NAME IS NOT NULL;
+```

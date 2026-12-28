@@ -2,14 +2,16 @@
 import { computed, reactive, ref, watch } from 'vue'
 import AppModal from '@/components/AppModal.vue'
 import { api, ApiError } from '@/api/client'
-import type { SprintTaskItem, TodoPriority, TodoStatus } from '@/api/types'
+import type { SprintProject, SprintTaskItem, Todo, TodoPriority, TodoStatus } from '@/api/types'
 import { useAppStore } from '@/stores/app'
+import { confirmLinkedCompletion } from '@/stores/jiraCompletion'
 import { addDaysIso } from '@/utils/workItemStatus'
 import { itemKindLabel, riskMeta } from '@/utils/sprintGantt'
 
 const props = defineProps<{
   open: boolean
   item: SprintTaskItem | null
+  project?: Pick<SprintProject, 'id' | 'reporter' | 'followers'> | null
   today: string
 }>()
 
@@ -90,6 +92,22 @@ async function handleSave() {
     return
   }
 
+  if (isTodo.value && form.status === 'done' && item.status !== 'done' && item.jira_key && !item.jira_gateway) {
+    const todoLike = {
+      id: item.raw_id,
+      project_id: item.project_id,
+      milestone_id: item.milestone_id ?? 0,
+      title: item.title,
+      assignee: item.assignee,
+      status: item.status,
+      jira_key: item.jira_key,
+      jira_gateway: item.jira_gateway,
+      jira_assignee_account: item.jira_assignee_account
+    } as Todo
+    const ok = await confirmLinkedCompletion(todoLike, 'done', props.project)
+    if (!ok) return
+  }
+
   saving.value = true
   try {
     if (isTodo.value) {
@@ -124,7 +142,8 @@ async function handleSave() {
     emit('close')
   } catch (err) {
     if (err instanceof ApiError && err.status === 409) {
-      errorMsg.value = err.message || '该任务已被他人修改，请关闭后刷新再试'
+      errorMsg.value = err.message || '该任务已被他人修改，已为您刷新最新数据，请核对后重试'
+      emit('saved')
     } else {
       errorMsg.value = err instanceof Error && err.message ? err.message : '保存失败，请重试'
     }

@@ -7,10 +7,13 @@ Supports both standard projects (Milestone -> Todo) and event maintenance projec
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 
+from django.db import transaction
 from django.db.models import Count, F, Prefetch, Q
 from django.utils import timezone
 
 from .http import endpoint, positive_query_int, stamp
+from .jira_create_api import gateway_enabled
+from .jira_permissions import linked_assignee
 from .models import Milestone, Project, ProjectEvent, RemediationTask
 from .projects import can_manage_project
 from .read import todos_query
@@ -179,6 +182,83 @@ def _remediation_visual_range(task, jira_start, created_date, occurred_date):
     return start, end, True
 
 
+def prune_sprint_scope(*, project=None, milestone_id=None, todo_id=None, event_id=None, task_id=None, incident_id=None):
+    """Remove deleted milestone/todo/event/task IDs from Project.sprint_scope inside the active transaction."""
+    if project is not None:
+        targets = [project]
+    elif incident_id is not None:
+        pids = list(
+            ProjectEvent.objects.filter(incident_id=incident_id)
+            .values_list("project_id", flat=True)
+            .distinct()
+        )
+        targets = list(Project.all_objects.select_for_update().filter(pk__in=pids).order_by("pk")) if pids else []
+    elif event_id is not None:
+        pid = ProjectEvent.objects.filter(pk=event_id).values_list("project_id", flat=True).first()
+        targets = list(Project.all_objects.select_for_update().filter(pk=pid)) if pid else []
+    else:
+        return
+
+    for p in targets:
+        raw = p.sprint_scope
+        if not isinstance(raw, dict) or not raw:
+            continue
+        updated = dict(raw)
+        changed = False
+        if milestone_id is not None and isinstance(updated.get("milestone_ids"), list):
+            next_ms = [x for x in updated["milestone_ids"] if x != milestone_id]
+            if len(next_ms) != len(updated["milestone_ids"]):
+                changed = True
+                if next_ms:
+                    updated["milestone_ids"] = next_ms
+                else:
+                    updated.pop("milestone_ids", None)
+        if todo_id is not None and isinstance(updated.get("todo_ids"), list):
+            next_td = [x for x in updated["todo_ids"] if x != todo_id]
+            if len(next_td) != len(updated["todo_ids"]):
+                changed = True
+                if next_td:
+                    updated["todo_ids"] = next_td
+                else:
+                    updated.pop("todo_ids", None)
+        if event_id is not None and task_id is None:
+            if isinstance(updated.get("event_ids"), list):
+                next_ev = [x for x in updated["event_ids"] if x != event_id]
+                if len(next_ev) != len(updated["event_ids"]):
+                    changed = True
+                    if next_ev:
+                        updated["event_ids"] = next_ev
+                    else:
+                        updated.pop("event_ids", None)
+            if isinstance(updated.get("event_plans"), list):
+                next_ep = [x for x in updated["event_plans"] if not (isinstance(x, dict) and x.get("event_id") == event_id)]
+                if len(next_ep) != len(updated["event_plans"]):
+                    changed = True
+                    if next_ep:
+                        updated["event_plans"] = next_ep
+                    else:
+                        updated.pop("event_plans", None)
+            if isinstance(updated.get("task_ids"), list):
+                next_tk = [x for x in updated["task_ids"] if not (isinstance(x, dict) and x.get("event_id") == event_id)]
+                if len(next_tk) != len(updated["task_ids"]):
+                    changed = True
+                    if next_tk:
+                        updated["task_ids"] = next_tk
+                    else:
+                        updated.pop("task_ids", None)
+        if task_id is not None and isinstance(updated.get("task_ids"), list):
+            next_tk = [x for x in updated["task_ids"] if not (isinstance(x, dict) and x.get("task_id") == task_id)]
+            if len(next_tk) != len(updated["task_ids"]):
+                changed = True
+                if next_tk:
+                    updated["task_ids"] = next_tk
+                else:
+                    updated.pop("task_ids", None)
+        if changed:
+            p.sprint_scope = updated
+            p.save(update_fields=["sprint_scope"])
+
+
 def _parse_project_scope(project):
     raw = project.sprint_scope if isinstance(project.sprint_scope, dict) else {}
     order = raw.get("order") if type(raw.get("order")) is int and raw.get("order") >= 0 else None
@@ -281,6 +361,8 @@ def _build_standard_groups(project, user, is_proj_mgr, is_following, target_date
                 "block_reason": todo.block_reason,
                 "jira_key": todo.jira_key,
                 "jira_status": todo.jira_status,
+                "jira_gateway": todo.jira_gateway or (todo.sync_state == "unlinked" and gateway_enabled()),
+                "jira_assignee_account": linked_assignee(todo),
                 "completed_at": stamp(todo.completed_at),
                 "created_at": stamp(todo.created_at),
                 "version": todo.version,
@@ -520,6 +602,7 @@ def _compute_overload(project_rows, deduped_items, today):
 
 
 @endpoint("GET")
+@transaction.atomic
 def board(request, data):
     today = timezone.localdate()
     user = request.user
@@ -743,10 +826,14 @@ def board(request, data):
         opts = scope_options_by_project.get(p.pk, [])
         if group_kind == "events":
             valid_eids = {o["id"] for o in opts}
+            valid_plan_pairs = {(o["id"], pl["plan"]) for o in opts for pl in o.get("plans", [])}
+            valid_task_pairs = {
+                (o["id"], t["id"]) for o in opts for pl in o.get("plans", []) for t in pl.get("tasks", [])
+            }
             selected_cnt = (
                 len(parsed_scope["event_ids"] & valid_eids)
-                + sum(1 for eid, _ in parsed_scope["event_plans"] if eid in valid_eids)
-                + sum(1 for eid, _ in parsed_scope["task_pairs"] if eid in valid_eids)
+                + len(parsed_scope["event_plans"] & valid_plan_pairs)
+                + len(parsed_scope["task_pairs"] & valid_task_pairs)
             )
             groups, items = _build_event_groups(
                 p,
@@ -797,6 +884,7 @@ def board(request, data):
             "scope_selected_count": selected_cnt,
             "scope_total_count": len(opts),
             "scope_filtered": apply_scope,
+            "scope_stale": bool(parsed_scope["has_filter"] and selected_cnt == 0),
             "target_date": stamp(target_date),
             "days_to_target": (target_date - today).days if target_date else None,
             "risk": p.risk,

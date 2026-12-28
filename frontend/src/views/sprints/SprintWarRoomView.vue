@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import ProgressBar from '@/components/ProgressBar.vue'
 import SprintDailyTaskList from '@/components/SprintDailyTaskList.vue'
@@ -10,9 +10,11 @@ import { api } from '@/api/client'
 import type {
   SprintBoardResponse,
   SprintProject,
-  SprintTaskItem
+  SprintTaskItem,
+  Todo
 } from '@/api/types'
 import { useAppStore } from '@/stores/app'
+import { confirmLinkedCompletion } from '@/stores/jiraCompletion'
 import { formatTargetDelta, groupItemsByPersonDedup, riskMeta } from '@/utils/sprintGantt'
 
 const store = useAppStore()
@@ -155,6 +157,18 @@ const overloadedPeople = computed(() =>
   (board.value?.person_loads || []).filter((p) => p.overloaded)
 )
 
+const editingProject = computed(() => {
+  const item = editingItem.value
+  if (!item) return null
+  return allProjects.value.find((p) => p.id === item.project_id) || null
+})
+
+watch(focusOptions, (opts) => {
+  if (quickFocusGroup.value && !opts.some((o) => o.value === quickFocusGroup.value)) {
+    quickFocusGroup.value = ''
+  }
+})
+
 function openBuilder(focusProjectId: number | null = null) {
   builderFocusProjectId.value = focusProjectId
   builderOpen.value = true
@@ -175,6 +189,22 @@ function openEditModal(item: SprintTaskItem) {
 
 async function handleQuickToggle(item: SprintTaskItem) {
   if (!item.can_toggle || busyIds.has(item.id)) return
+  if (item.item_kind === 'todo' && !item.done && item.jira_key && !item.jira_gateway) {
+    const proj = allProjects.value.find((p) => p.id === item.project_id) || null
+    const todoLike = {
+      id: item.raw_id,
+      project_id: item.project_id,
+      milestone_id: item.milestone_id ?? 0,
+      title: item.title,
+      assignee: item.assignee,
+      status: item.status,
+      jira_key: item.jira_key,
+      jira_gateway: item.jira_gateway,
+      jira_assignee_account: item.jira_assignee_account
+    } as Todo
+    const ok = await confirmLinkedCompletion(todoLike, 'done', proj)
+    if (!ok) return
+  }
   busyIds.add(item.id)
   try {
     if (item.item_kind === 'todo') {
@@ -559,6 +589,10 @@ onBeforeUnmount(() => {
                 <span>{{ project.risk }}</span>
               </div>
 
+              <div v-if="project.scope_stale" class="info-risk swr-risk-banner">
+                <span class="t-xs">⚠ 原编排的子事件/里程碑或待办已删除，当前范围为空。请点右上角「⇄ 编排范围」重新勾选。</span>
+              </div>
+
               <SprintDailyTaskList
                 :items="projectAllItems(project)"
                 :only-risk="onlyRisk"
@@ -618,6 +652,7 @@ onBeforeUnmount(() => {
             :today="board.today"
             :only-risk="onlyRisk"
             :presenting="presenting"
+            :busy-ids="busyIds"
             @edit-item="openEditModal"
             @quick-toggle="handleQuickToggle"
           />
@@ -629,6 +664,7 @@ onBeforeUnmount(() => {
     <SprintTaskEditModal
       :open="editModalOpen"
       :item="editingItem"
+      :project="editingProject"
       :today="board?.today || ''"
       @close="editModalOpen = false"
       @saved="loadBoard(true)"

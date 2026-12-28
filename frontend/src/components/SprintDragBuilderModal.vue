@@ -25,9 +25,11 @@ const props = withDefaults(
     open: boolean
     candidates: SprintCandidate[]
     focusProjectId?: number | null
+    singleProjectMode?: boolean
   }>(),
   {
-    focusProjectId: null
+    focusProjectId: null,
+    singleProjectMode: false
   }
 )
 
@@ -81,7 +83,9 @@ watch(
   { immediate: true }
 )
 
-const pendingPatches = computed(() => diffDraftToPatches(draft.value, props.candidates))
+const pendingPatches = computed(() =>
+  diffDraftToPatches(draft.value, props.candidates, { preserveOrder: props.singleProjectMode })
+)
 
 function optionMatchesQuery(opt: SprintScopeOption, kw: string): boolean {
   if (!kw) return true
@@ -243,11 +247,17 @@ function addPayload(payload: SprintDragPayload) {
 }
 
 function removePayload(payload: SprintDragPayload) {
+  const cand = candidateById.value.get(payload.projectId)
+  if (!cand?.can_manage) return
   draft.value = removeChipFromDraft(draft.value, payload)
 }
 
 // HTML5 Drag & Drop Reordering inside Right Panel
 function onCardDragStart(pid: number, e: DragEvent) {
+  if (props.singleProjectMode || !candidateById.value.get(pid)?.can_manage) {
+    e.preventDefault()
+    return
+  }
   draggingCardPid.value = pid
   draggingSource.value = null
   if (e.dataTransfer) {
@@ -326,6 +336,15 @@ function planBadge(pl: SprintScopePlanOption): string {
   return pl.plan === 'short' ? '短期里程碑' : '长期里程碑'
 }
 
+const savedVersions = reactive<Record<number, number>>({})
+
+watch(
+  () => props.candidates,
+  () => {
+    for (const k of Object.keys(savedVersions)) delete savedVersions[Number(k)]
+  }
+)
+
 async function handleApply() {
   if (saving.value) return
   const patches = pendingPatches.value
@@ -334,22 +353,26 @@ async function handleApply() {
     return
   }
   saving.value = true
+  let succeeded = 0
   try {
     for (const p of patches) {
-      await api.updateProject(p.projectId, {
-        version: p.version,
+      const updated = await api.updateProject(p.projectId, {
+        version: savedVersions[p.projectId] ?? p.version,
         sprint_active: p.sprint_active,
         sprint_target_date: p.sprint_target_date,
         sprint_scope: p.sprint_scope
       })
+      savedVersions[p.projectId] = updated.version
+      succeeded += 1
       store.emitLiveSync('project', { projectId: p.projectId })
     }
     store.toast(`冲刺面板已更新（保存 ${patches.length} 个项目配置）`, 'success')
     emit('saved')
     emit('close')
   } catch (err) {
-    store.notifyError(err, '保存冲刺面板失败，请刷新重试')
-    emit('saved')
+    const suffix = succeeded > 0 ? `（此前已成功保存 ${succeeded} 个项目）` : ''
+    store.notifyError(err, `保存冲刺面板失败${suffix}，请核对后重试`)
+    if (succeeded > 0) emit('saved')
   } finally {
     saving.value = false
   }
@@ -497,7 +520,8 @@ async function handleApply() {
                     <button
                       type="button"
                       class="sdb-add-btn"
-                      :disabled="!c.can_manage"
+                      :disabled="!c.can_manage || isEventSelected(c.id, ev.id)"
+                      :title="isEventSelected(c.id, ev.id) ? '已包含在当前冲刺范围内' : '加入该子事件'"
                       @click.stop="addPayload({ kind: 'event', projectId: c.id, eventId: ev.id })"
                     >
                       {{ isEventSelected(c.id, ev.id) ? '✓' : '+' }}
@@ -545,8 +569,8 @@ async function handleApply() {
                         <button
                           type="button"
                           class="sdb-add-btn"
-                          :disabled="!c.can_manage"
-                          title="拖入该子事件的短期/长期阶段里程碑"
+                          :disabled="!c.can_manage || isPlanSelected(c.id, ev.id, pl.plan)"
+                          :title="isPlanSelected(c.id, ev.id, pl.plan) ? '已包含在当前冲刺范围内' : '拖入该子事件的短期/长期阶段里程碑'"
                           @click.stop="
                             addPayload({
                               kind: 'event_plan',
@@ -596,7 +620,8 @@ async function handleApply() {
                           <button
                             type="button"
                             class="sdb-add-btn"
-                            :disabled="!c.can_manage"
+                            :disabled="!c.can_manage || isRemTaskSelected(c.id, ev.id, pl.plan, t.id)"
+                            :title="isRemTaskSelected(c.id, ev.id, pl.plan, t.id) ? '已包含在当前冲刺范围内' : '加入单条整改待办'"
                             @click.stop="
                               addPayload({
                                 kind: 'remediation_task',
@@ -648,7 +673,8 @@ async function handleApply() {
                     <button
                       type="button"
                       class="sdb-add-btn"
-                      :disabled="!c.can_manage"
+                      :disabled="!c.can_manage || isMilestoneSelected(c.id, ms.id)"
+                      :title="isMilestoneSelected(c.id, ms.id) ? '已包含在当前冲刺范围内' : '加入该里程碑'"
                       @click.stop="addPayload({ kind: 'milestone', projectId: c.id, milestoneId: ms.id })"
                     >
                       {{ isMilestoneSelected(c.id, ms.id) ? '✓' : '+' }}
@@ -681,7 +707,8 @@ async function handleApply() {
                       <button
                         type="button"
                         class="sdb-add-btn"
-                        :disabled="!c.can_manage"
+                        :disabled="!c.can_manage || isTodoSelected(c.id, ms.id, t.id)"
+                        :title="isTodoSelected(c.id, ms.id, t.id) ? '已包含在当前冲刺范围内' : '加入单条待办'"
                         @click.stop="addPayload({ kind: 'todo', projectId: c.id, todoId: t.id })"
                       >
                         {{ isTodoSelected(c.id, ms.id, t.id) ? '✓' : '+' }}
@@ -746,7 +773,7 @@ async function handleApply() {
             :key="entry.projectId"
             class="sdb-panel-card"
             :class="{ 'is-drop-target': dropOverCardPid === entry.projectId }"
-            draggable="true"
+            :draggable="!singleProjectMode && Boolean(candidateById.get(entry.projectId)?.can_manage)"
             @dragstart="onCardDragStart(entry.projectId, $event)"
             @dragover="onCardDragOver(entry.projectId, $event)"
             @drop="onCardDrop(entry.projectId, $event)"
@@ -800,6 +827,7 @@ async function handleApply() {
                 >
                   <span>⚡ 子事件：{{ eventLabel(entry.projectId, eid) }}</span>
                   <button
+                    v-if="candidateById.get(entry.projectId)?.can_manage"
                     type="button"
                     class="sdb-chip-x"
                     aria-label="移除"
@@ -821,6 +849,7 @@ async function handleApply() {
                     {{ ep.plan === 'short' ? '短期里程碑' : '长期里程碑' }}
                   </span>
                   <button
+                    v-if="candidateById.get(entry.projectId)?.can_manage"
                     type="button"
                     class="sdb-chip-x"
                     aria-label="移除"
@@ -845,6 +874,7 @@ async function handleApply() {
                 >
                   <span>• {{ remTaskLabel(entry.projectId, tp.event_id, tp.task_id) }}</span>
                   <button
+                    v-if="candidateById.get(entry.projectId)?.can_manage"
                     type="button"
                     class="sdb-chip-x"
                     aria-label="移除"
@@ -869,6 +899,7 @@ async function handleApply() {
                 >
                   <span>◆ 里程碑：{{ milestoneLabel(entry.projectId, mid) }}</span>
                   <button
+                    v-if="candidateById.get(entry.projectId)?.can_manage"
                     type="button"
                     class="sdb-chip-x"
                     aria-label="移除"
@@ -886,6 +917,7 @@ async function handleApply() {
                 >
                   <span>• {{ todoLabel(entry.projectId, tid) }}</span>
                   <button
+                    v-if="candidateById.get(entry.projectId)?.can_manage"
                     type="button"
                     class="sdb-chip-x"
                     aria-label="移除"
@@ -928,7 +960,7 @@ async function handleApply() {
 <style scoped>
 .sdb-grid {
   display: grid;
-  grid-template-columns: 48% 52%;
+  grid-template-columns: minmax(0, 48fr) minmax(0, 52fr);
   gap: 14px;
   height: 560px;
   height: min(68vh, 580px);

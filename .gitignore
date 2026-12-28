@@ -11,7 +11,10 @@ logs/
 
 # Local release inputs and generated archives
 /发布包/
+/outputs/
 ops-meetings-r*.tar.gz
 ops-meetings-r*/
 *_r22_升级.sql
 *_r22_回滚.sql
+r24_升级.sql
+r24_回滚.sql

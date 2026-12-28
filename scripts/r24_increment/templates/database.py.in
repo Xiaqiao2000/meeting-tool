@@ -1,0 +1,206 @@
+"""The r24 overlay database verifier and migration registrar for MySQL 8.0."""
+from contextlib import contextmanager
+import hashlib
+import json
+from pathlib import Path
+import re
+
+import mysql.connector
+
+
+class UpgradeError(ValueError):
+    pass
+
+
+def require(ok, message):
+    if not ok:
+        raise UpgradeError(message)
+
+
+class Schema:
+    def __init__(self, connection, cursor, identity, db_name):
+        self.connection = connection
+        self.cur = cursor
+        self.identity = identity
+        self.db_name = db_name
+        pkg = Path(__file__).resolve().parent
+        self.expected = json.loads((pkg / "schema.json").read_bytes())
+        self.migrations = [("ops", name) for name in self.expected["migrations"]]
+        self.table = self.expected["table"]
+        self.col_specs = self.expected["columns"]
+
+    def inspect(self):
+        c = self.cur
+        c.execute(
+            "SELECT COUNT(*) FROM information_schema.TABLES "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' "
+            "AND LEFT(LOWER(TABLE_NAME), 4) = 'omt_'"
+        )
+        table_count = c.fetchone()[0]
+        require(
+            table_count == self.expected["expected_table_count"],
+            f"omt_ 表数量异常（当前 {table_count}，期望 {self.expected['expected_table_count']}），请核对库结构",
+        )
+        c.execute(
+            "SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE "
+            "WHERE TABLE_SCHEMA = DATABASE() AND LEFT(LOWER(TABLE_NAME), 4) = 'omt_' "
+            "AND REFERENCED_TABLE_NAME IS NOT NULL"
+        )
+        require(c.fetchone()[0] == 0, "检测到 omt_ 表存在物理外键，违反应用维护关联约束")
+
+        c.execute(
+            "SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT "
+            "FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s "
+            "AND COLUMN_NAME IN ('sprint_active', 'sprint_target_date', 'sprint_scope')",
+            (self.table,),
+        )
+        found_cols = {row[0]: row[1:] for row in c.fetchall()}
+        if not found_cols:
+            missing = [self.table]
+        else:
+            require(
+                set(found_cols) == set(self.col_specs),
+                "omt_project 冲刺字段不完整，请按 DBA执行步骤.md 核对表结构",
+            )
+            for col_name, spec in self.col_specs.items():
+                dtype, nullable, default_val = found_cols[col_name]
+                require(
+                    dtype == spec["data_type"]
+                    and nullable == spec["is_nullable"]
+                    and (default_val is not None if spec["has_default"] else True),
+                    f"omt_project.{col_name} 列定义与 r24 期望不符",
+                )
+            missing = []
+
+        c.execute("SELECT app, name FROM omt_django_migrations")
+        history = set(c.fetchall())
+        has_0026 = ("ops", self.expected["base_migration"]) in history
+        has_new = all(m in history for m in self.migrations)
+        has_any_new = any(m in history for m in self.migrations)
+        if has_new:
+            require(
+                len(history) == self.expected["target_migration_count"] and has_0026,
+                f"迁移记录数量异常（当前 {len(history)}，期望 {self.expected['target_migration_count']}）",
+            )
+            applied = True
+        else:
+            require(
+                not has_any_new and has_0026 and len(history) == self.expected["base_migration_count"],
+                "迁移记录不匹配，要求完整的 0026（共 41 条）或 0028（共 43 条）基线",
+            )
+            applied = False
+        require(not (missing and applied), "已登记 0027/0028 迁移但 omt_project 缺少新增字段")
+        return missing, applied
+
+    def check_state(self, data):
+        missing, applied = self.inspect()
+        if data is None:
+            require(not applied, "缺少 r24 安装收据，但数据库已登记 0027/0028，请核对恢复记录")
+        elif data["phase"] == "active":
+            require(applied, "r24 安装收据与 0027/0028 迁移状态不一致")
+        return missing, applied
+
+    def preflight(self, rollback):
+        c = self.cur
+        self.connection.start_transaction()
+        try:
+            if not rollback:
+                c.execute(
+                    "INSERT INTO omt_django_migrations (app, name, applied) "
+                    "SELECT app, name, applied FROM omt_django_migrations WHERE 1=0"
+                )
+                c.execute("UPDATE omt_project SET version=version WHERE 1=0")
+            c.execute("DELETE FROM omt_django_migrations WHERE 1=0")
+        except mysql.connector.Error as exc:
+            raise UpgradeError(
+                f"迁移登记或 omt_project 写入预检失败（数据库错误 {exc.errno}），请核对账号授权"
+            ) from exc
+        finally:
+            self.connection.rollback()
+
+    def extend(self):
+        missing, applied = self.inspect()
+        require(not applied, "数据库已存在 r24 迁移，请核对安装收据")
+        for table in self.expected["add"]:
+            if table not in missing:
+                continue
+            try:
+                self.cur.execute(self.expected["add"][table])
+            except mysql.connector.Error as exc:
+                raise UpgradeError(
+                    f"{table} 扩展未完成（数据库错误 {exc.errno}），如账号仅有 DML 权限请按 DBA执行步骤.md 先执行 r24_升级.sql"
+                ) from exc
+            print(f"已扩展 {table}（新增 sprint_active、sprint_target_date、sprint_scope）", flush=True)
+        require(self.inspect() == ([], False), "三个新增字段核验失败")
+
+    def activate(self, enable):
+        missing, applied = self.inspect()
+        require(not (enable and missing), "新增表结构尚未就绪，禁止启用 r24")
+        if applied == enable:
+            return
+        c = self.cur
+        self.connection.start_transaction()
+        try:
+            if enable:
+                # Normalize NULL sprint_scope on existing rows to empty JSON object while remaining nullable for r23 rollback.
+                c.execute("UPDATE omt_project SET sprint_scope = JSON_OBJECT() WHERE sprint_scope IS NULL")
+                c.executemany(
+                    "INSERT INTO omt_django_migrations (app, name, applied) VALUES (%s, %s, UTC_TIMESTAMP(6))",
+                    self.migrations,
+                )
+            else:
+                # Remove only r24 migration entries. Keep compatible columns and any sprint data intact.
+                for entry in reversed(self.migrations):
+                    c.execute("DELETE FROM omt_django_migrations WHERE app=%s AND name=%s", entry)
+                    require(c.rowcount == 1, "迁移撤销数量异常")
+            require(self.inspect() == (missing, enable), "迁移登记复核失败")
+            self.connection.commit()
+        except BaseException:
+            self.connection.rollback()
+            raise
+
+
+@contextmanager
+def database(cfg, r22_receipt, data):
+    db_name = cfg.get("OPS_DB_NAME", "")
+    require(
+        bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,63}", db_name))
+        and cfg.get("OPS_DB_APPLICATION_RELATIONS") == "true",
+        "配置缺少有效的 OPS_DB_NAME 或未启用应用维护关联（OPS_DB_APPLICATION_RELATIONS=true）",
+    )
+    identity = hashlib.sha256(
+        json.dumps([cfg["OPS_DB_HOST"], cfg["OPS_DB_PORT"], db_name]).encode()
+    ).hexdigest()
+    require(
+        isinstance(r22_receipt, dict) and r22_receipt.get("database") == identity,
+        "目标数据库与 r22 安装收据记录不一致",
+    )
+    if data and data.get("database"):
+        require(data["database"] == identity, "目标数据库与 r24 安装收据记录不一致")
+    lock_name = "omt.schema." + hashlib.sha256(db_name.encode("ascii")).hexdigest()[:48]
+    with mysql.connector.connect(
+        host=cfg["OPS_DB_HOST"],
+        port=int(cfg["OPS_DB_PORT"]),
+        database=db_name,
+        user=cfg["OPS_DB_USER"],
+        password=cfg["OPS_DB_PASSWORD"],
+        autocommit=True,
+        use_pure=True,
+        connection_timeout=8,
+        charset="utf8mb4",
+    ) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT GET_LOCK(%s, 5), DATABASE(), @@character_set_database, LEFT(VERSION(), 4) = '8.0.'",
+                (lock_name,),
+            )
+            require(
+                cur.fetchone() == (1, db_name, "utf8mb4", 1),
+                "维护锁、库名、utf8mb4 字符集或 MySQL 8.0 版本核对失败",
+            )
+            cur.execute(
+                "SET SESSION group_concat_max_len=1048576, lock_wait_timeout=15, "
+                "innodb_lock_wait_timeout=15, sql_mode='STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'"
+            )
+            yield Schema(conn, cur, identity, db_name)

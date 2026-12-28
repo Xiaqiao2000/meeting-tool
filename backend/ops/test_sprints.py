@@ -460,4 +460,75 @@ class SprintBoardTests(TestCase):
         std_item_ids = {i["raw_id"] for g in p_std["groups"] for i in g["items"]}
         self.assertEqual(std_item_ids, {td1.pk})
 
+    def test_audit_pruning_create_validation_and_inactive_target_date(self):
+        from .models import Audit
+
+        # 1. Create with non-empty sprint_scope IDs rejected
+        bad_create = self.client.post(
+            "/api/projects",
+            {
+                "name": "非法预设冲刺",
+                "group_id": self.std_group.pk,
+                "followers": [self.sre.username],
+                "sprint_scope": {"milestone_ids": [12345]},
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(bad_create.status_code, 400)
+
+        # 2. Sprint field mutations record Audit log entries
+        proj = Project.objects.create(
+            name="审计与删项清理",
+            group=self.std_group,
+            reporter=self.sre,
+            start_date=self.today - timedelta(days=5),
+            end_date=self.today + timedelta(days=20),
+        )
+        proj.followers.add(self.sre, self.member)
+        m1 = Milestone.objects.create(project=proj, title="里程碑1")
+        td1 = Todo.objects.create(milestone=m1, title="待办1", assignee=self.member, end_date=self.today)
+
+        before_audits = Audit.objects.filter(object_type="Project", object_id=str(proj.pk)).count()
+        upd = self.client.patch(
+            f"/api/projects/{proj.pk}",
+            {
+                "version": proj.version,
+                "sprint_active": True,
+                "sprint_target_date": (self.today + timedelta(days=2)).isoformat(),
+                "sprint_scope": {"todo_ids": [td1.pk]},
+            },
+            content_type="application/json",
+        )
+        self.assertEqual(upd.status_code, 200)
+        self.assertEqual(
+            Audit.objects.filter(object_type="Project", object_id=str(proj.pk)).count(),
+            before_audits + 1,
+        )
+
+        # 3. Deleting pinned todo prunes Project.sprint_scope automatically
+        del_res = self.client.delete(
+            f"/api/todos/{td1.pk}",
+            {"version": td1.version},
+            content_type="application/json",
+        )
+        self.assertEqual(del_res.status_code, 204)
+        proj.refresh_from_db()
+        self.assertEqual(proj.sprint_scope, {})
+
+        # 4. Deactivating sprint and moving start_date past old sprint_target_date auto-clears stale target
+        off = self.client.patch(
+            f"/api/projects/{proj.pk}",
+            {"version": proj.version, "sprint_active": False},
+            content_type="application/json",
+        )
+        self.assertEqual(off.status_code, 200)
+        moved = self.client.patch(
+            f"/api/projects/{proj.pk}",
+            {"version": off.json()["version"], "start_date": (self.today + timedelta(days=5)).isoformat()},
+            content_type="application/json",
+        )
+        self.assertEqual(moved.status_code, 200, moved.content)
+        self.assertIsNone(moved.json()["sprint_target_date"])
+
+
 

@@ -1920,6 +1920,12 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
+@supports not (aspect-ratio: 16 / 10) {
+  .kb-thumb-btn {
+    height: 140px;
+  }
+}
+
 .kb-thumb-img {
   width: 100%;
   height: 100%;

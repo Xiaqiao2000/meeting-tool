@@ -83,7 +83,7 @@ dialog::backdrop {
 
 .table thead {
   position: sticky;
-  inset-block-start: 0;
+  top: 0;
   z-index: 1;
 }
 

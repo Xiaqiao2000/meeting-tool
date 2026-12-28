@@ -230,7 +230,8 @@ def dedicated_admin(request, *, lock=False):
 # Fields whose changes belong in business audit history.
 AUDIT_UPDATE_FIELDS = {
     "Person": ("name", "role", "active", "dept", "email", "mobile"),
-    "Project": ("name", "reporter", "followers", "group_id", "status", "start_date", "end_date", "risk", "event_system_ids"),
+    "Project": ("name", "reporter", "followers", "group_id", "status", "start_date", "end_date", "risk",
+                "event_system_ids", "sprint_active", "sprint_target_date", "sprint_scope"),
     "Todo": ("title", "milestone_id", "assignee", "status", "priority", "start_date", "end_date", "block_reason",
              "progress", "outcome", "impact", "next_steps"),
     "Milestone": ("assignee", "start_date", "end_date", "title"),

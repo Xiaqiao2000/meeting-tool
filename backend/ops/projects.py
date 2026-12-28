@@ -169,6 +169,11 @@ def _parse_sprint_scope(raw, project):
                 seen_tasks.add(key)
                 task_pairs.append({"event_id": eid, "task_id": tid})
 
+        if not project.pk:
+            require(
+                not (event_ids or event_plans or task_pairs),
+                "新建项目尚无子事件，不能预设冲刺明细范围",
+            )
         if project.pk:
             all_eids = set(event_ids) | {p["event_id"] for p in event_plans} | {t["event_id"] for t in task_pairs}
             if all_eids:
@@ -210,6 +215,11 @@ def _parse_sprint_scope(raw, project):
         require(isinstance(todo_raw, list) and len(todo_raw) <= 500, "todo_ids 应为不超过 500 项的列表")
         todo_ids = list(dict.fromkeys(integer(v, "todo_ids") for v in todo_raw))
 
+        if not project.pk:
+            require(
+                not (milestone_ids or todo_ids),
+                "新建项目尚无里程碑或待办，不能预设冲刺明细范围",
+            )
         if project.pk:
             if milestone_ids:
                 valid_ms = set(
@@ -358,6 +368,14 @@ def _projects(request, data, pk, linked_ids):
         p.sprint_target_date = date_field(data["sprint_target_date"])
     if "sprint_scope" in data:
         p.sprint_scope = _parse_sprint_scope(data["sprint_scope"], p)
+    if (
+        p.start_date
+        and p.sprint_target_date
+        and p.sprint_target_date < p.start_date
+        and not p.sprint_active
+        and "sprint_target_date" not in data
+    ):
+        p.sprint_target_date = None
     require(
         not (p.start_date and p.sprint_target_date and p.sprint_target_date < p.start_date),
         "冲刺目标日不能早于项目开始日期",
@@ -459,6 +477,8 @@ def write_milestone(request, data, pk, pid):
         audit(request.user, "delete", m, before=before)
         m.deleted = True
         save_change(m)
+        from .sprints import prune_sprint_scope
+        prune_sprint_scope(project=p, milestone_id=m.pk)
         return None, 204
     m.title = text_field(data, "title", m.title, 30, True)
     m.description = text_field(data, "description", m.description)
@@ -617,6 +637,9 @@ def write_todo(request, data, pk, m, *, validate_only=False):
         else:
             t.deleted = True
         save_change(t)
+        if not linked:
+            from .sprints import prune_sprint_scope
+            prune_sprint_scope(project=p, todo_id=t.pk)
         audit(
             request.user,
             "delete_requested" if linked else "delete",

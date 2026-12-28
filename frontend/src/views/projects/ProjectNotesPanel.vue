@@ -4139,6 +4139,12 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
+@supports not (aspect-ratio: 16 / 10) {
+  .att-image-thumb-btn {
+    height: 140px;
+  }
+}
+
 .att-image-thumb-btn:focus-visible {
   outline: 2px solid var(--primary);
   outline-offset: -2px;

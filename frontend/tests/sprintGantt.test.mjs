@@ -276,4 +276,62 @@ test('拖拉拽编排支持拖入子事件短期里程碑、单条待办、排�
   draft = addAllOverdueToDraft(draft, candidates)
   assert.equal(draft.length, 2)
   assert.deepEqual(draft.find((d) => d.projectId === 2).milestoneIds, [20])
+
+  // Full-project selection is preserved by addAllOverdueToDraft
+  draft = dropPayloadIntoDraft(draft, candidates, { kind: 'project', projectId: 2 })
+  assert.equal(draft.find((d) => d.projectId === 2).fullProject, true)
+  draft = addAllOverdueToDraft(draft, candidates)
+  assert.equal(draft.find((d) => d.projectId === 2).fullProject, true)
+
+  // Stale deleted IDs are scrubbed during initDraftFromCandidates & preserveOrder keeps existing order
+  const staleCand = {
+    ...candidates[1],
+    sprint_active: true,
+    sprint_scope: { milestone_ids: [20, 99999], todo_ids: [88888], order: 4 }
+  }
+  const cleanDraft = initDraftFromCandidates([staleCand])
+  assert.deepEqual(cleanDraft[0].milestoneIds, [20])
+  assert.deepEqual(cleanDraft[0].todoIds, [])
+  const preservedPatches = diffDraftToPatches(cleanDraft, [staleCand], { preserveOrder: true })
+  assert.equal(preservedPatches.length, 1)
+  assert.deepEqual(preservedPatches[0].sprint_scope, { order: 4, milestone_ids: [20] })
+})
+
+test('按人去重保留更高编辑权限、仅看风险保留未排期项、过滤过期已完成项', () => {
+  const sharedReadOnly = makeItem({
+    id: 'fix-1-10-50', raw_id: 50, dedup_key: 'fix:50', item_kind: 'short_remediation',
+    project_id: 1, risk_level: 'red', can_edit: false, can_toggle: true, assignee: 'alice'
+  })
+  const sharedEditable = makeItem({
+    id: 'fix-2-11-50', raw_id: 50, dedup_key: 'fix:50', item_kind: 'short_remediation',
+    project_id: 2, risk_level: 'red', can_edit: true, can_toggle: true, assignee: 'alice'
+  })
+  const unscheduledOpen = makeItem({
+    id: 'todo-60', raw_id: 60, dedup_key: 'todo:60', risk_level: 'green',
+    has_schedule: false, end_date: null, visual_end_date: null, assignee: 'alice'
+  })
+  const oldDone = makeItem({
+    id: 'todo-61', raw_id: 61, dedup_key: 'todo:61', risk_level: 'done',
+    done: true, status: 'done', daily_bucket: 'done', assignee: 'alice'
+  })
+  const p1 = makeProject(1, [{
+    id: 'e-10', kind: 'event', raw_id: 10, title: '事件1', assignee: null, assignee_name: '',
+    start_date: null, end_date: null, occurred_at: null, level: 'P1', system: '', jira_key: 'INC-1',
+    report_stage: 'published', shared_project_count: 2,
+    stats: { total: 3, open: 2, done: 1, red: 1, orange: 0, yellow: 0, green: 1, overdue: 0, blocked: 0, unscheduled: 1, completion_pct: 33 },
+    items: [sharedReadOnly, unscheduledOpen, oldDone]
+  }])
+  const p2 = makeProject(2, [{
+    id: 'e-11', kind: 'event', raw_id: 11, title: '事件2', assignee: null, assignee_name: '',
+    start_date: null, end_date: null, occurred_at: null, level: 'P1', system: '', jira_key: 'INC-1',
+    report_stage: 'published', shared_project_count: 2,
+    stats: { total: 1, open: 1, done: 0, red: 1, orange: 0, yellow: 0, green: 0, overdue: 0, blocked: 0, unscheduled: 0, completion_pct: 0 },
+    items: [sharedEditable]
+  }])
+  const people = groupItemsByPersonDedup([p1, p2], { onlyRisk: true, includeDone: true })
+  assert.equal(people.length, 1)
+  assert.equal(people[0].items.length, 2)
+  assert.equal(people[0].items.find((i) => i.dedup_key === 'fix:50').can_edit, true)
+  assert.ok(people[0].items.some((i) => i.dedup_key === 'todo:60'))
+  assert.ok(!people[0].items.some((i) => i.dedup_key === 'todo:61'))
 })
