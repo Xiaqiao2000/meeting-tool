@@ -16,6 +16,7 @@ from django.utils.http import content_disposition_header
 from . import model_selection, model_transport
 from .assistant_failures import GatewayFailure
 from .http import Problem, audit, boolean, choice, date_field, endpoint, manager, permit, require, stamp, text_field
+from .jira import gateway_todo_uses_key
 from .jira_create_api import create_url_configured, direct_configured, gateway_enabled
 from .models import EventRemediation, Incident, Person, Project, ProjectEvent, RemediationJira, RemediationTask
 from .remediation import assignee, can_manage, changed, detail_json, new_case, owner_of, source_and_case, task_json
@@ -1940,6 +1941,7 @@ def create_plan_item_task(request, data, project_id, pk):
     else:
         require(len(items) < 30, "改进计划最多 30 项，请先核对")
     if manual_jira_key:
+        require(not gateway_todo_uses_key(manual_jira_key), "工单已关联普通待办，不能重复关联", 409)
         require(
             not RemediationJira.objects.filter(jira_key=manual_jira_key).exists(),
             f"Jira 任务 {manual_jira_key} 已绑定到其他整改待办，请核对",

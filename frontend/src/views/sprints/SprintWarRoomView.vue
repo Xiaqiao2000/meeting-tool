@@ -417,7 +417,7 @@ onBeforeUnmount(() => {
       <div v-if="allProjects.length === 0" class="panel swr-empty-card">
         <div class="swr-empty-title">通过拖拉拽快速组建今日冲刺面板</div>
         <p class="t-sm t-2">
-          打开双栏拖拽工作台，可自由拖入整项目、单个子事件、子事件的「短期/长期整改里程碑」、普通项目里程碑或单条重点待办，立即生成每日速过清单与 4 色风险甘特图。
+          打开双栏拖拽工作台，可自由拖入整项目、单个子事件、子事件的「短期/长期整改里程碑」、普通项目里程碑或单条重点待办，立即生成每日任务清单与 4 色风险甘特图。
         </p>
         <button type="button" class="btn btn-primary" @click="openBuilder(null)">
           ⇄ 打开拖拽编排工作台
@@ -436,7 +436,7 @@ onBeforeUnmount(() => {
               :aria-selected="activeTab === 'daily'"
               @click="activeTab = 'daily'"
             >
-              每日速过清单
+              每日任务清单
             </button>
             <button
               type="button"

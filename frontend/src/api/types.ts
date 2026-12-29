@@ -105,6 +105,7 @@ export interface Todo {
   jira_key: string | null
   jira_status: string
   jira_gateway?: boolean
+  jira_request_id?: string
   jira_assignee_account?: string
   jira_assignee_name?: string
   sync_state: JiraSyncState
@@ -120,6 +121,7 @@ export type JiraTodo = Pick<Todo,
 export type JiraStatusRecord = Pick<Todo, 'id' | 'jira_key' | 'jira_status' | 'sync_state' | 'sync_error'>
 
 export interface TodoListQuery {
+  include_verification?: boolean
   date_by?: DateFilterBy
   date_from?: string
   date_to?: string
@@ -189,6 +191,8 @@ export interface Project {
 }
 
 export interface ProjectListItem extends Project {
+  jira_pending_count?: number
+  jira_pending_todo_id?: number
   milestone_titles: string[]
   stats: StatsSummary
 }
@@ -659,6 +663,34 @@ export interface AuditEntry {
   result?: 'success' | 'failed' | 'pending' | string
   before?: Record<string, unknown> | string | null
   after?: Record<string, unknown> | string | null
+}
+
+export interface JiraVerificationRequest {
+  token: string
+  version: number
+  request_id: string
+  system_id: string
+  original_title: string
+  original_assignee: string
+  reported_key: string
+}
+
+export interface JiraVerifiedIssue {
+  token: string
+  jira_key: string
+  title: string
+  request_matched: boolean
+  jira_status: string
+  jira_assignee_name: string
+}
+
+export type JiraVerificationDecision =
+  | { action: 'resubmit'; token: string; confirmed: true }
+  | { action: 'link'; token: string; jira_key: string; confirmed: true }
+
+export interface JiraVerificationResult {
+  state: 'queued' | 'synced'
+  jira_key: string | null
 }
 
 export interface JiraCreateOptions {

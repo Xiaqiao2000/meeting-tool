@@ -890,3 +890,315 @@ class GatewayTests(TestCase):
         self.assertEqual(self.requests[-2][1]["description"], custom_desc)
         todo.refresh_from_db()
         self.assertEqual(todo.jira_key, "YWFW-99")
+
+    def uncertain_create(self):
+        self.created = None
+        self.submit()
+        self.run_job()
+        self.assertEqual(self.t.sync_state, "uncertain")
+        self.verify_url = f"/api/jira/verification/{self.t.pk}"
+        response = self.client.get(self.verify_url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["request_id"], self.t.link_label.hex)
+        self.assertEqual(len(self.requests), 1, "opening verification must not contact Jira")
+        self.token = response.json()["token"]
+
+    def verify(self, action, expected=200, **extra):
+        data = {"action": action, "token": self.token}
+        if action != "lookup":
+            data["confirmed"] = True
+        response = self.client.post(self.verify_url, {**data, **extra}, content_type="application/json")
+        self.assertEqual(response.status_code, expected, response.content[:180])
+        return response.json()
+
+    def test_verified_resubmit_reuses_original_job_request_id_and_payload_once(self):
+        self.uncertain_create()
+        job = JiraJob.objects.get(todo=self.t)
+        self.verify("resubmit", 400, confirmed=False)
+        self.verify("resubmit", 400, confirmed=1)
+        self.verify("resubmit", 400, options={"project_key": "OTHER"})
+        self.assertFalse(next_job())
+        self.assertEqual(self.verify("resubmit", 202)["state"], "queued")
+        self.verify("resubmit", 409)
+        self.assertEqual(JiraJob.objects.get(todo=self.t).pk, job.pk)
+        self.assertEqual(Audit.objects.get(action="jira_verify").after["resolution"], "resubmit")
+        self.created = {"code": "0000", "data": {"key": "YWFW-31"}}
+        self.run_job()
+        self.assertEqual(self.t.jira_key, "YWFW-31")
+        self.assertFalse(next_job())
+        self.assertEqual([r[0] for r in self.requests], ["/jira/create", "/jira/create", "/jira/get_issue"])
+        self.assertEqual(self.requests[0][1], self.requests[1][1])
+        self.assertEqual(self.requests[1][2]["X-Request-ID"], self.t.link_label.hex)
+        self.assertEqual(self.t.sync_state, "synced")
+
+    def test_link_requires_checked_key_and_final_confirmation_without_create(self):
+        self.uncertain_create()
+        self.verify("link", 409, jira_key="YWFW-31")
+        self.verify("lookup", 400, jira_key="OTHER-31")
+        self.assertEqual(len(self.requests), 1)
+        self.verify("lookup", 409, jira_key="YWFW-31")  # unrelated title
+        self.queried["data"]["标题"] = self.t.title
+        checked = self.verify("lookup", jira_key="YWFW-31")
+        self.assertEqual(checked["jira_status"], "已关闭")
+        self.assertEqual(checked["title"], self.t.title)
+        token = checked["token"]
+        self.verify("link", 400, jira_key="YWFW-31", token=token, confirmed=False)
+        self.verify("link", 409, jira_key="YWFW-32", token=token)
+        self.verify("resubmit", 409, token=token)
+        self.assertEqual(self.verify("link", jira_key="YWFW-31", token=token)["state"], "synced")
+        self.t.refresh_from_db()
+        self.assertEqual((self.t.jira_key, self.t.jira_status, self.t.sync_error), ("YWFW-31", "已关闭", ""))
+        self.assertEqual((self.t.jira_assignee_account, self.t.jira_assignee_name), ("", "示例经办人"))
+        self.assertEqual(self.t.status, "open")
+        self.assertEqual(JiraJob.objects.get(todo=self.t).state, "done")
+        self.assertFalse(next_job())
+        self.assertEqual([r[0] for r in self.requests].count("/jira/create"), 1)
+        log = Audit.objects.get(action="jira_verify")
+        self.assertEqual((log.actor, log.before["sync_state"], log.after["jira_key"]),
+                         (self.lead.username, "uncertain", "YWFW-31"))
+        self.verify("resubmit", 409)
+
+    def test_verification_is_scoped_to_involved_managers_and_current_membership(self):
+        self.uncertain_create()
+        project_row = self.client.get("/api/projects").json()[0]
+        self.assertEqual((project_row["jira_pending_count"], project_row["jira_pending_todo_id"]), (1, self.t.pk))
+        self.assertNotIn("jira_request_id", self.client.get("/api/todos").json()[0])
+        rows = self.client.get("/api/todos?include_verification=1").json()
+        self.assertEqual(rows[0]["jira_request_id"], self.t.link_label.hex)
+        spectator = Person.objects.create_user("spectator", role="sre")
+        admin = Person.objects.create_user("admin", role="admin")
+        for actor in (self.owner, spectator, admin):
+            self.client.force_login(actor)
+            self.assertEqual(self.client.get(self.verify_url).status_code, 403)
+            self.verify("resubmit", 403)
+            self.assertNotIn("jira_pending_count", self.client.get("/api/projects").json()[0])
+            self.assertNotIn("jira_request_id", self.client.get("/api/todos?include_verification=1").json()[0])
+        self.project.followers.add(admin)
+        self.assertEqual(self.client.get(self.verify_url).status_code, 200)
+        self.verify("resubmit", 409)  # cannot reuse the original operator's token
+        token = self.client.get(self.verify_url).json()["token"]
+        self.project.followers.remove(admin)
+        self.verify("resubmit", 403, token=token)
+        self.client.logout()
+        self.assertEqual(self.client.get(self.verify_url).status_code, 401)
+        self.assertEqual(len(self.requests), 1)
+        self.assertFalse(Audit.objects.filter(action="jira_verify").exists())
+
+    def test_verification_rechecks_owner_version_and_unsent_result(self):
+        self.uncertain_create()
+        self.project.followers.remove(self.owner)
+        self.verify("resubmit", 400)
+        self.project.followers.add(self.owner)
+        self.t.title = "本地标题已修改"
+        self.t.version += 1
+        self.t.save()
+        self.verify("resubmit", 409)
+        ctx = self.client.get(self.verify_url).json()
+        self.assertEqual(ctx["original_title"], "待办甲")
+        self.assertEqual(self.verify("resubmit", 202, token=ctx["token"])["state"], "queued")
+        self.run_job()  # another lost response must not authorize repeating the same decision
+        self.assertEqual(self.t.sync_state, "uncertain")
+        self.verify("resubmit", 409, token=ctx["token"])
+        self.submit(action="retry")
+        self.assertFalse(next_job())
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(self.requests[1][1]["summary"], "待办甲")
+        self.assertEqual(self.t.title, "本地标题已修改")
+
+    def test_verification_lookup_rejects_wrong_request_and_untrusted_receipts(self):
+        self.uncertain_create()
+        self.queried["data"].update({"标题": self.t.title, "建单请求编号": "another"})
+        self.verify("lookup", 409, jira_key="YWFW-31")
+        self.queried = {"retCode": 200, "retData": {"工单号": "YWFW-51", "状态": "已分派"}}
+        self.verify("lookup", 409, jira_key="YWFW-31")
+        checked = self.verify("lookup", jira_key="YWFW-51")
+        self.assertFalse(checked["request_matched"])
+        self.assertEqual(checked["title"], "")
+        self.queried = {"code": "0001", "data": {"msg": "private-marker"}}
+        message = self.verify("lookup", 502, jira_key="YWFW-31")["error"]
+        self.assertNotIn("private-marker", message)
+        self.assertEqual(JiraJob.objects.get(todo=self.t).state, "uncertain")
+        self.assertFalse(Audit.objects.filter(action="jira_verify").exists())
+
+    def test_verification_rechecks_key_occupied_by_todo_or_remediation(self):
+        self.uncertain_create()
+        self.queried["data"]["标题"] = self.t.title
+        checked = self.verify("lookup", jira_key="YWFW-31")
+        duplicate = self.todo("已有工单")
+        duplicate.jira_key = "YWFW-31"
+        duplicate.save()
+        self.verify("link", 409, token=checked["token"], jira_key="YWFW-31")
+        event = ProjectEvent.objects.create(project=self.project, title="事件")
+        case = EventRemediation.objects.create(manual_event=event, owner=self.owner)
+        task = RemediationTask.objects.create(remediation=case, plan="short", title="整改", assignee=self.owner)
+        RemediationJira.objects.create(task=task, jira_gateway=True, state="synced", jira_key="YWFW-32", payload={})
+        self.verify("lookup", 409, jira_key="YWFW-32")
+        self.assertEqual(len(self.requests), 2)
+        self.assertFalse(Audit.objects.filter(action="jira_verify").exists())
+
+    def test_verification_refuses_unrelated_or_closed_jobs(self):
+        self.uncertain_create()
+        for field, bad, original in [
+            ("jira_gateway", False, True), ("sync_state", "failed", "uncertain"),
+            ("jira_key", "YWFW-1", None),
+        ]:
+            Todo.objects.filter(pk=self.t.pk).update(**{field: bad})
+            self.verify("resubmit", 409)
+            Todo.objects.filter(pk=self.t.pk).update(**{field: original})
+        for field, bad, original in [("action", "update", "create"), ("state", "running", "uncertain")]:
+            JiraJob.objects.filter(todo=self.t).update(**{field: bad})
+            self.verify("resubmit", 409)
+            JiraJob.objects.filter(todo=self.t).update(**{field: original})
+        Project.objects.filter(pk=self.project.pk).update(status="paused")
+        self.verify("resubmit", 409)
+        Project.objects.filter(pk=self.project.pk).update(status="active")
+        Milestone.objects.filter(pk=self.ms.pk).update(deleted=True)
+        self.verify("resubmit", 404)
+        self.assertEqual(len(self.requests), 1)
+
+    def test_key_conflict_after_create_cannot_authorize_duplicate_creation(self):
+        occupied = self.todo("已关联")
+        occupied.jira_key = "YWFW-31"
+        occupied.save()
+        self.submit()
+        self.run_job()
+        self.verify_url = f"/api/jira/verification/{self.t.pk}"
+        ctx = self.client.get(self.verify_url).json()
+        self.assertEqual(ctx["reported_key"], "YWFW-31")
+        self.token = ctx["token"]
+        self.verify("resubmit", 409)
+        self.verify("lookup", 409, jira_key="YWFW-32")
+        self.assertFalse(next_job())
+        self.assertEqual(len(self.requests), 1)
+
+    def test_verified_original_request_blocks_old_and_fresh_resubmits(self):
+        self.uncertain_create()
+        self.queried["data"]["标题"] = self.t.title
+        self.queried["data"]["建单请求编号"] = self.t.link_label.hex
+        checked = self.verify("lookup", jira_key="YWFW-31")
+        self.assertTrue(checked["request_matched"])
+        self.verify("link", 409, jira_key="YWFW-31", token=checked["token"] + "x")
+        self.verify("resubmit", 409)
+        current = self.client.get(self.verify_url).json()
+        self.assertEqual(current["reported_key"], "YWFW-31")
+        self.verify("resubmit", 409, token=current["token"])
+        self.verify("lookup", 409, token=current["token"], jira_key="YWFW-51")
+        self.assertFalse(next_job())
+        self.verify("link", token=checked["token"], jira_key="YWFW-31")
+        log = Audit.objects.get(action="jira_verify")
+        self.assertTrue(log.after["request_matched"])
+        self.assertTrue(log.after["title_matched"])
+        self.assertEqual(len(self.requests), 2)
+
+    def test_matching_request_with_changed_title_blocks_both_link_and_resubmit(self):
+        self.uncertain_create()
+        self.queried["data"]["建单请求编号"] = self.t.link_label.hex
+        self.verify("lookup", 409, jira_key="YWFW-31")
+        self.verify("resubmit", 409)
+        self.assertEqual(self.client.get(self.verify_url).json()["reported_key"], "YWFW-31")
+        self.assertFalse(next_job())
+
+    def test_verification_expired_cross_todo_and_invalid_tokens_fail_closed(self):
+        self.uncertain_create()
+        import time
+        with patch("django.core.signing.time.time", return_value=time.time() + 605):
+            self.verify("resubmit", 409)
+        for token in ("", "*invalid*", "a" * 8193, None, 12):
+            self.verify("resubmit", 409, token=token)
+        other = self.todo("同项目另一条")
+        job = JiraJob.objects.get(todo=self.t)
+        other.sync_state, other.jira_gateway = "uncertain", True
+        other.save()
+        JiraJob.objects.create(todo=other, action=job.action, state=job.state, payload=job.payload)
+        self.verify_url = f"/api/jira/verification/{other.pk}"
+        self.verify("resubmit", 409)
+        self.assertEqual(len(self.requests), 1)
+
+    def test_verification_refuses_legacy_admin_disabled_owner_and_incomplete_payload(self):
+        self.uncertain_create()
+        old_admin = Person.objects.create_user("former", role="admin")
+        self.project.followers.add(old_admin)
+        self.client.force_login(old_admin)
+        self.assertEqual(self.client.get(self.verify_url).status_code, 403)
+        self.client.force_login(self.lead)
+        Person.objects.filter(pk=self.owner.pk).update(is_active=False)
+        self.verify("resubmit", 400)
+        Person.objects.filter(pk=self.owner.pk).update(is_active=True)
+        job = JiraJob.objects.get(todo=self.t)
+        del job.payload["reporter"]
+        job.save()
+        self.assertEqual(self.client.get(self.verify_url).status_code, 409)
+        self.assertFalse(next_job())
+
+    def test_remediation_worker_cannot_take_manually_verified_ordinary_key(self):
+        self.uncertain_create()
+        self.queried["data"]["标题"] = self.t.title
+        checked = self.verify("lookup", jira_key="YWFW-31")
+        self.verify("link", token=checked["token"], jira_key="YWFW-31")
+        event = ProjectEvent.objects.create(project=self.project, title="事件")
+        case = EventRemediation.objects.create(manual_event=event, owner=self.owner)
+        task = RemediationTask.objects.create(remediation=case, plan="short", title="整改", assignee=self.owner)
+        job = RemediationJira.objects.create(task=task, jira_gateway=True,
+                                             payload=JiraJob.objects.get(todo=self.t).payload)
+        self.created = {"code": "0000", "data": {"key": "YWFW-31"}}
+        self.assertTrue(next_remediation_job())
+        job.refresh_from_db()
+        self.assertEqual((job.state, job.jira_key), ("uncertain", None))
+        self.assertFalse(next_remediation_job())
+        self.assertEqual(Todo.objects.get(pk=self.t.pk).jira_key, "YWFW-31")
+
+    def test_resubmit_receipt_cannot_take_key_bound_to_remediation(self):
+        self.uncertain_create()
+        event = ProjectEvent.objects.create(project=self.project, title="事件")
+        case = EventRemediation.objects.create(manual_event=event, owner=self.owner)
+        task = RemediationTask.objects.create(remediation=case, plan="short", title="整改", assignee=self.owner)
+        RemediationJira.objects.create(task=task, jira_gateway=False, payload={}, state="synced", jira_key="YWFW-31")
+        self.verify("resubmit", 202)
+        self.created = {"code": "0000", "data": {"key": "YWFW-31"}}
+        self.run_job()
+        self.assertEqual((self.t.sync_state, self.t.jira_key), ("uncertain", None))
+        ctx = self.client.get(self.verify_url).json()
+        self.assertEqual(ctx["reported_key"], "YWFW-31")
+        self.verify("resubmit", 409, token=ctx["token"])
+        self.assertFalse(next_job())
+
+    def test_original_number_is_retained_when_issue_status_is_missing(self):
+        self.uncertain_create()
+        self.queried["data"]["标题"] = self.t.title
+        del self.queried["data"]["状态"]
+        unavailable = self.verify("lookup", 502, jira_key="YWFW-31")
+        self.assertIn("reference", unavailable)
+        self.queried["data"]["建单请求编号"] = self.t.link_label.hex
+        response = self.verify("lookup", 409, jira_key="YWFW-31")
+        self.assertIn("原请求已建单", response["error"])
+        self.assertEqual(response["reported_key"], "YWFW-31")
+        current = self.client.get(self.verify_url).json()
+        self.assertEqual(current["reported_key"], "YWFW-31")
+        for token in (self.token, current["token"]):
+            self.verify("resubmit", 409, token=token)
+        self.assertFalse(next_job())
+        self.queried["data"]["状态"] = "进行中"
+        result = self.verify("lookup", jira_key="YWFW-31")
+        self.verify("link", token=result["token"], jira_key="YWFW-31")
+
+    def test_newer_lookup_invalidates_old_receipt_even_when_new_check_fails(self):
+        self.uncertain_create()
+        self.queried["data"]["标题"] = self.t.title
+        first = self.verify("lookup", jira_key="YWFW-31")
+        self.queried["data"]["建单请求编号"] = "another-create"
+        self.verify("lookup", 409, jira_key="YWFW-31")
+        self.verify("link", 409, token=first["token"], jira_key="YWFW-31")
+        self.queried["data"].pop("建单请求编号")
+        second = self.verify("lookup", jira_key="YWFW-31")
+        self.queried["data"]["systemId"] = "OTHER"
+        self.verify("lookup", 409, jira_key="YWFW-31")
+        self.verify("link", 409, token=second["token"], jira_key="YWFW-31")
+        self.assertFalse(Audit.objects.filter(action="jira_verify").exists())
+
+    def test_lookup_lease_survives_mysql_json_timestamp_roundtrip(self):
+        self.uncertain_create()
+        self.queried["data"]["标题"] = self.t.title
+        with patch("ops.jira_verification.time") as clock:
+            clock.time.return_value = 1798511195.0000021
+            checked = self.verify("lookup", jira_key="YWFW-31")
+        self.verify("link", token=checked["token"], jira_key="YWFW-31")

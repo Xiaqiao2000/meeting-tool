@@ -4,6 +4,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { api, ApiError, apiRequest } from '@/api/client'
 import type {
+  AuditEntry,
   BusinessRole,
   Group,
   Person,
@@ -17,6 +18,7 @@ import type {
 } from '@/api/types'
 import AppModal from '@/components/AppModal.vue'
 import JiraStatus from '@/components/JiraStatus.vue'
+import JiraVerificationAction from '@/components/JiraVerificationAction.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import PeopleExcelImport from './PeopleExcelImport.vue'
 import AssistantSettingsPanel from './AssistantSettingsPanel.vue'
@@ -34,7 +36,7 @@ import {
   shortDate,
   syncStateMeta
 } from '@/utils/format'
-import { isTodoJiraRetryable } from '@/utils/jiraActions'
+import { isTodoJiraRetryable, needsVerification } from '@/utils/jiraActions'
 
 const store = useAppStore()
 const route = useRoute()
@@ -1024,6 +1026,32 @@ async function toggleGroupActive(g: Group) {
 }
 
 // ==================== 3. Jira 同步状态 ====================
+const verificationLog = ref<AuditEntry[]>([])
+const verificationRows = computed(() => verificationLog.value.map((entry) => {
+  const data = entry.after && typeof entry.after === 'object' ? entry.after : {}
+  const title = typeof data.title === 'string' ? data.title : '待办 #' + entry.object_id
+  const result = data.resolution === 'link' && typeof data.jira_key === 'string'
+    ? '已关联 ' + data.jira_key
+    : data.resolution === 'resubmit' ? '确认未建单，已重新提交' : '请查看审计日志'
+  return { id: entry.id, actor: entry.actor, at: entry.at, title, result }
+}))
+const verificationLogError = ref(false)
+const verificationTodos = computed(() => allTodos.value.filter(needsVerification))
+const verificationPages = useClientPagination(verificationTodos, 10)
+let verificationTimer: ReturnType<typeof setTimeout> | undefined
+
+async function onJiraVerified(projectId: number, queued: boolean) {
+  store.emitLiveSync('todo', { projectId })
+  if (queued) {
+    if (verificationTimer !== undefined) clearTimeout(verificationTimer)
+    verificationTimer = setTimeout(() => {
+      verificationTimer = undefined
+      if (activeTab.value === 'jira') void refreshOverviewStats(true)
+    }, 3000)
+  }
+  await refreshOverviewStats(true)
+}
+
 const jiraStats = computed(() => {
   let synced = 0
   let readFailed = 0
@@ -1033,6 +1061,7 @@ const jiraStats = computed(() => {
   for (const t of allTodos.value) {
     if (jiraReadFailed(t)) readFailed++
     const st = t.sync_state || 'unlinked'
+    if (needsVerification(t)) continue
     if (st === 'failed' || st === 'uncertain') failed += 1
     else if (st === 'queued' || st === 'running' || st === 'pending') pending += 1
     else if (t.jira_key || st === 'synced') synced += 1
@@ -1042,7 +1071,8 @@ const jiraStats = computed(() => {
 })
 
 const failedJiraTodos = computed(() =>
-  allTodos.value.filter((t) => t.sync_state === 'failed' || t.sync_state === 'uncertain' || jiraReadFailed(t))
+  allTodos.value.filter((t) => !needsVerification(t) &&
+    (t.sync_state === 'failed' || t.sync_state === 'uncertain' || jiraReadFailed(t)))
 )
 
 const failedJiraPagination = useClientPagination(failedJiraTodos, 15)
@@ -1272,19 +1302,22 @@ async function loadSystemStatus(manualRefresh = false) {
   }
 }
 
-async function refreshOverviewStats() {
+async function refreshOverviewStats(silent = false) {
   const seq = ++overviewSequence
-  overviewReady.value = false
+  if (!silent) overviewReady.value = false
   const tab = activeTab.value
   if (tab !== 'groups' && tab !== 'jira') return
   try {
-    const [projList, todoList] = await Promise.all([
+    const [projList, todoList, log] = await Promise.all([
       api.listProjects('navigation'),
-      tab === 'jira' ? api.listTodos(undefined, 'fresh') : Promise.resolve(null)
+      tab === 'jira' ? api.listTodos({ include_verification: true }, 'fresh') : Promise.resolve(null),
+      tab === 'jira' ? api.listAudit({ action: 'jira_verify', limit: 10 }).catch(() => null) : Promise.resolve([])
     ])
     if (seq !== overviewSequence || activeTab.value !== tab) return
     projects.value = Array.isArray(projList) ? projList : []
     if (todoList) allTodos.value = todoList
+    verificationLog.value = log ?? []
+    verificationLogError.value = log === null
     overviewReady.value = true
   } catch (error) {
     if (seq === overviewSequence) store.notifyError(error, '加载统计失败')
@@ -1312,7 +1345,7 @@ onMounted(() => {
       void store.refreshCatalog()
     } else if (ev.kind === 'project' || ev.kind === 'todo') {
       if (activeTab.value === 'groups' || activeTab.value === 'jira') {
-        void refreshOverviewStats()
+        void refreshOverviewStats(true)
       } else if (activeTab.value === 'status') {
         void loadSystemStatus(false)
       }
@@ -1320,6 +1353,8 @@ onMounted(() => {
   })
 })
 onBeforeUnmount(() => {
+  ++overviewSequence
+  if (verificationTimer !== undefined) clearTimeout(verificationTimer)
   statusAbort?.abort()
   statusAbort = null
   if (offLiveSync) offLiveSync()
@@ -1751,6 +1786,12 @@ onBeforeUnmount(() => {
     <div v-else-if="activeTab === 'jira'">
       <div class="jira-kpi-row mb-4">
         <div class="jira-stat-card">
+          <div class="num" :class="{ 't-warning': verificationTodos.length }">
+            {{ overviewReady ? verificationTodos.length : '—' }}
+          </div>
+          <div class="lbl">同步待确认</div>
+        </div>
+        <div class="jira-stat-card">
           <div class="num">{{ overviewReady ? jiraStats.synced : '—' }}</div>
           <div class="lbl">已关联 Jira</div>
           <div v-if="overviewReady && jiraStats.readFailed" class="t-xs t-error">
@@ -1765,13 +1806,63 @@ onBeforeUnmount(() => {
           <div class="num" :class="{ 't-error': jiraStats.failed > 0 }">
             {{ overviewReady ? jiraStats.failed : '—' }}
           </div>
-          <div class="lbl">失败/状态待确认</div>
+          <div class="lbl">其他同步异常</div>
         </div>
         <div class="jira-stat-card">
           <div class="num t-2">{{ overviewReady ? jiraStats.unlinked : '—' }}</div>
           <div class="lbl">本地未转 Jira</div>
         </div>
       </div>
+
+      <section v-if="overviewReady" class="panel mb-4" aria-label="待核实的建单请求">
+        <div class="flex items-center justify-between gap-2">
+          <h3 class="t-h3">待核实的建单请求</h3>
+          <button type="button" class="btn btn-sm" :disabled="busy" @click="refreshOverviewStats(true)">刷新状态</button>
+        </div>
+        <p class="t-sm t-2 mt-2 mb-3">建单结果不明确时，自动重试已暂停。请先核对原请求，避免重复建单。</p>
+        <div v-if="verificationTodos.length" class="table-wrap">
+          <table class="table settings-table verification-table">
+            <thead>
+              <tr><th>待办 / 所属项目</th><th>跟进人</th><th>原建单请求编号</th><th>同步状态</th><th>操作</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="t in verificationPages.items.value" :key="t.id">
+                <td><b>{{ t.title }}</b><div class="t-xs t-3">{{ projectMap.get(t.project_id)?.name }}</div></td>
+                <td>{{ store.personName(t.assignee) }}</td>
+                <td class="t-num t-xs">{{ t.jira_request_id || '—' }}</td>
+                <td><span class="tag tag-warning">同步待确认</span><div class="t-xs t-2 mt-1">{{ t.sync_error }}</div></td>
+                <td>
+                  <JiraVerificationAction :todo="t" :project="projectMap.get(t.project_id)" :busy="busy"
+                    @resolved="onJiraVerified(t.project_id, $event.state === 'queued')" @refresh="refreshOverviewStats(true)" />
+                </td>
+              </tr>
+            </tbody>
+          </table>
+          <CompactPagination
+            v-model:page="verificationPages.page.value" v-model:page-size="verificationPages.pageSize.value"
+            :total="verificationPages.total.value" :page-sizes="[10, 20, 50]" unit="条"
+          />
+        </div>
+        <p v-else class="t-sm t-3" role="status">暂无待核实的建单请求</p>
+      </section>
+
+      <section v-if="overviewReady && (verificationLog.length || verificationLogError)" class="panel mb-4">
+        <h3 class="t-h3 mb-3">最近核实记录</h3>
+        <p v-if="verificationLogError" role="alert" class="t-sm t-error">记录加载失败，请刷新状态重试。</p>
+        <div v-else class="table-wrap">
+          <table class="table settings-table verification-table">
+            <thead><tr><th>原建单标题</th><th>处理结果</th><th>操作人</th><th>核实时间</th></tr></thead>
+            <tbody>
+              <tr v-for="entry in verificationRows" :key="entry.id">
+                <td>{{ entry.title }}</td>
+                <td>{{ entry.result }}</td>
+                <td>{{ store.personName(entry.actor) }}</td>
+                <td class="t-num">{{ formatDateTime(entry.at) }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
 
       <div class="panel mb-4">
         <h3 class="t-h3 mb-3">Jira 同步规则</h3>
@@ -1782,7 +1873,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="doc-desc">
             <span class="tag tag-warning">同步待确认</span>
-            先按请求编号核对 Jira，确认未建单后再处理，避免重复建单。
+            由参与项目的系统 SRE 或专用管理员核实。已建单则关联，确认未建单且原请求已停止处理后才可重提。
           </div>
           <div class="doc-desc">
             <span class="tag tag-error">建单失败</span>
@@ -1797,7 +1888,7 @@ onBeforeUnmount(() => {
           style="padding: var(--sp-4) var(--sp-5); border-bottom: 1px solid var(--border-2); gap: 12px"
         >
           <div>
-            <h3 class="t-h3">当前同步异常/待确认待办 ({{ failedJiraTodos.length }})</h3>
+            <h3 class="t-h3">其他同步异常待办 ({{ failedJiraTodos.length }})</h3>
             <div class="t-xs t-3 mt-1">
               仅可重试本人参与项目的 Jira 异常任务{{
                 retryableFailedJiraTodos.length < failedJiraTodos.length
@@ -2891,9 +2982,12 @@ onBeforeUnmount(() => {
   max-width: 100%;
 }
 
+.verification-table td { overflow-wrap: anywhere; }
+.verification-table td:last-child { white-space: nowrap; }
+
 .jira-kpi-row {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: var(--sp-4);
 }
 

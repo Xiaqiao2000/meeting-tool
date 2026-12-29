@@ -59,6 +59,7 @@ const canGroupReview = computed(() =>
 )
 
 const viewMode = ref<'edit' | 'preview'>('edit')
+const showEditor = computed(() => !props.compactChrome && viewMode.value === 'edit' && canEdit.value)
 const aiTasksOpen = ref(false)
 const qualityModalOpen = ref(false)
 const flowHostRef = ref<HTMLElement | null>(null)
@@ -1420,7 +1421,7 @@ defineExpose({ hasUnsavedDraft })
           <span class="t-xs t-3">对应拉取的故障现象描述与通报信息</span>
         </div>
         <textarea
-          v-if="viewMode === 'edit' && canEdit"
+          v-if="showEditor"
           v-model="form.scenario"
           class="textarea ir-textarea"
           rows="3"
@@ -1439,7 +1440,7 @@ defineExpose({ hasUnsavedDraft })
           <span class="t-xs t-3">描述告警 / 事件的根本原因</span>
         </div>
         <textarea
-          v-if="viewMode === 'edit' && canEdit"
+          v-if="showEditor"
           v-model="form.conclusion"
           class="textarea ir-textarea"
           rows="3"
@@ -1458,7 +1459,7 @@ defineExpose({ hasUnsavedDraft })
           <span class="t-xs t-3">对应拉取的现场应急处置步骤（建议按序编号）</span>
         </div>
         <textarea
-          v-if="viewMode === 'edit' && canEdit"
+          v-if="showEditor"
           v-model="form.handling"
           class="textarea ir-textarea"
           rows="4"
@@ -1512,7 +1513,7 @@ defineExpose({ hasUnsavedDraft })
               <b>{{ planGroup.label }}</b>
               <span class="tag tag-default t-num">{{ planGroup.items.length }} 项</span>
               <button
-                v-if="viewMode === 'edit' && canEdit"
+                v-if="showEditor"
                 type="button"
                 class="btn btn-sm ir-plan-add-btn"
                 @click="addPlanItem(planGroup.kind)"
@@ -1522,7 +1523,7 @@ defineExpose({ hasUnsavedDraft })
             </div>
 
             <!-- 编辑态：结构化行（事 / 跟进人 / 开始时间 / 结束时间 / 优先级 / Jira 任务（选填） / 逐条确定生成） -->
-            <div v-if="viewMode === 'edit' && canEdit" class="ir-plan-items-edit">
+            <div v-if="showEditor" class="ir-plan-items-edit">
               <div v-if="planGroup.items.length === 0" class="t-xs t-3 ir-tl-empty">
                 暂无事项，点击右上角「+ 新增事项」可先记录整改事项想法，评审后再补填跟进人与起止时间并逐条生成。
               </div>
@@ -1686,7 +1687,7 @@ defineExpose({ hasUnsavedDraft })
           <span class="t-xs t-3">明确是否影响业务、批次/交易延迟与持续时长</span>
         </div>
         <textarea
-          v-if="viewMode === 'edit' && canEdit"
+          v-if="showEditor"
           v-model="form.impact_scope"
           class="textarea ir-textarea"
           rows="2"
@@ -1702,12 +1703,12 @@ defineExpose({ hasUnsavedDraft })
         <div class="ir-sec-hd">
           <span class="ir-sec-idx">六</span>
           <h4>事件发生过程（只记录时间、人物、动作）</h4>
-          <div v-if="viewMode === 'edit' && canEdit" class="ir-sec-ops">
+          <div v-if="showEditor" class="ir-sec-ops">
             <button type="button" class="btn btn-sm" @click="addTimelineRow">+ 添加时间线</button>
           </div>
         </div>
 
-        <div v-if="viewMode === 'edit' && canEdit" class="ir-timeline-edit">
+        <div v-if="showEditor" class="ir-timeline-edit">
           <div v-if="form.timeline.length === 0" class="t-xs t-3 ir-tl-empty">
             暂无记录，可点击「+ 添加时间线」按时间顺序记录关键时间、人物与动作。
           </div>
@@ -1776,7 +1777,7 @@ defineExpose({ hasUnsavedDraft })
           <span class="t-xs t-3">从开始到发现有用线索花了多少时间，及排查定位链路</span>
         </div>
         <textarea
-          v-if="viewMode === 'edit' && canEdit"
+          v-if="showEditor"
           v-model="form.analysis_path"
           class="textarea ir-textarea"
           rows="3"
@@ -1788,7 +1789,7 @@ defineExpose({ hasUnsavedDraft })
       </div>
 
       <!-- 底部便捷保存与提交栏 -->
-      <div v-if="viewMode === 'edit' && canEdit" class="ir-doc-footer">
+      <div v-if="showEditor" class="ir-doc-footer">
         <span class="t-xs t-3">
           四、改进计划中的短期/长期方案保存后会自动同步至「整改待办跟进」板块。
         </span>

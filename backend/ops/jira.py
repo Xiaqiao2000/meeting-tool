@@ -330,6 +330,21 @@ def execute(job, client, *, target=None):
     return key, business_fields(remote), local_status(remote)
 
 
+def gateway_todo_uses_key(key):
+    # Both writers acquire the ordinary Todo key before the RemediationJira key.
+    # On MySQL these locking reads see current rows even under repeatable read.
+    return Todo.objects.select_for_update().filter(jira_key=key, jira_gateway=True).exists()
+
+
+def save_todo_jira_fields(todo, fields):
+    """Persist under the caller's transaction. A cross-table conflict rolls back the link."""
+    todo.save(update_fields=fields)
+    if todo.jira_gateway and todo.jira_key and RemediationJira.objects.select_for_update().filter(
+        jira_key=todo.jira_key
+    ).exists():
+        raise IntegrityError("工单已关联整改待办")
+
+
 def next_job(client_factory=Client, *, readbacks=None):
     previous = JiraJob.objects.filter(
         todo_id=OuterRef("todo_id"), pk__lt=OuterRef("pk")
@@ -393,7 +408,7 @@ def next_job(client_factory=Client, *, readbacks=None):
                 fields.append("deleted")
             try:
                 with transaction.atomic():
-                    t.save(update_fields=fields)
+                    save_todo_jira_fields(t, fields)
             except IntegrityError:
                 if job.action != "create":
                     raise
@@ -402,6 +417,8 @@ def next_job(client_factory=Client, *, readbacks=None):
                     f"Jira 返回的工单号 {result[0]} 无法关联，请人工核对",
                 )
                 t.refresh_from_db()
+                if t.jira_gateway:
+                    job.payload["_reported_key"] = result[0]
                 reason = "key_conflict"
             if job.action == "delete":
                 from .sprints import prune_sprint_scope

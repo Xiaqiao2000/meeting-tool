@@ -1,6 +1,6 @@
 from django.urls import path
 from ops import (
-    analytics, assistant, assistant_rules, assistant_settings, audit_retention, conclusion_links, jira_statuses, knowledge, notes,
+    analytics, assistant, assistant_rules, assistant_settings, audit_retention, conclusion_links, jira_statuses, jira_verification, knowledge, notes,
     personal_drafts, project_export, quarterly, summary_push, system_status, work_items, workbench, writing, writing_reports,
 )
 from ops import accounts, events, incident_collector, incident_report, jira, meetings, people_import_views, projects, remediation, remediation_jira, sprints, summaries, system_catalog, todo_excel
@@ -101,6 +101,7 @@ urlpatterns = [
     path("api/jira/create-options", jira.create_options),
     path("api/jira/submit", jira.submit),
     path("api/jira/retry", jira.retry),
+    path("api/jira/verification/<int:pk>", jira_verification.verification),
     path("api/assistant/config", assistant.config),
     path("api/assistant/settings", assistant_settings.manage),
     path("api/assistant/settings/challenge", assistant_settings.challenge),

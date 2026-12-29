@@ -592,10 +592,21 @@ def todos(request, data, pk=None):
             ],
             output_field=IntegerField(),
         )
-        return [
-            todo_json(t)
-            for t in qs.order_by(order, F("end_date").asc(nulls_last=True), "id")
-        ]
+        rows = qs.order_by(order, F("end_date").asc(nulls_last=True), "id")
+        items = [todo_json(t) for t in rows]
+        if request.GET.get("include_verification") == "1" and manager(request.user):
+            pending = {t.pk: t.link_label.hex for t in rows if t.jira_gateway and not t.jira_key
+                       and t.sync_state == "uncertain" and not t.milestone.deleted}
+            if pending:
+                projects = set(Project.objects.filter(
+                    Q(reporter=request.user) | Q(followers=request.user), archived_at__isnull=True,
+                    pk__in={t.milestone.project_id for t in rows if t.pk in pending},
+                ).exclude(status__in=("completed", "paused")).exclude(group__kind="events")
+                  .values_list("pk", flat=True))
+                for row in items:
+                    if row["id"] in pending and row["project_id"] in projects:
+                        row["jira_request_id"] = pending[row["id"]]
+        return items
     require((request.method == "POST") == (pk is None), "无效路径", 405)
     mid = (
         Todo.objects.values_list("milestone_id", flat=True).get(pk=pk, deleted=False)

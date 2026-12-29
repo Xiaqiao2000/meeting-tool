@@ -64,7 +64,7 @@ async function loadPanel(silent = false) {
     }
   } catch (err) {
     if (seq !== reqSeq) return
-    errorMsg.value = err instanceof Error && err.message ? err.message : '加载项目甘特冲刺数据失败'
+    errorMsg.value = err instanceof Error && err.message ? err.message : '加载项目冲刺看板数据失败'
   } finally {
     if (seq === reqSeq) loading.value = false
   }
@@ -445,7 +445,7 @@ onBeforeUnmount(() => {
             :class="{ 'btn-primary': viewMode === 'daily' }"
             @click="viewMode = 'daily'"
           >
-            每日速过清单
+            每日任务清单
           </button>
           <select
             v-if="focusOptions.length > 0"

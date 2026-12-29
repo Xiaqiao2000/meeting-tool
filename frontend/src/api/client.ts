@@ -20,6 +20,10 @@ import type {
   JiraCreateOptions,
   JiraStatusRecord,
   JiraSubmitResultItem,
+  JiraVerificationRequest,
+  JiraVerificationDecision,
+  JiraVerificationResult,
+  JiraVerifiedIssue,
   KnowledgePageQuery,
   KnowledgePageResponse,
   Meeting,
@@ -769,6 +773,7 @@ export const api = {
       listRead: mode,
       query: query
         ? {
+            include_verification: query.include_verification ? 1 : undefined,
             project_id: query.project_id ? Number(query.project_id) : undefined,
             scope: query.scope || undefined,
             others_only: query.others_only ? 1 : undefined,
@@ -1119,6 +1124,19 @@ export const api = {
     return apiRequest<JiraSubmitResultItem[]>('/api/jira/submit', {
       method: 'POST',
       body: { todo_ids: todoIds.map((x) => Number(x)), options, meeting_id: meetingId, open_only: openOnly || undefined }
+    })
+  },
+  getJiraVerification(todoId: number, signal?: AbortSignal) {
+    return apiRequest<JiraVerificationRequest>(`/api/jira/verification/${todoId}`, { signal })
+  },
+  lookupJiraVerification(todoId: number, token: string, jiraKey: string, signal?: AbortSignal) {
+    return apiRequest<JiraVerifiedIssue>(`/api/jira/verification/${todoId}`, {
+      method: 'POST', body: { action: 'lookup', token, jira_key: jiraKey }, signal
+    })
+  },
+  resolveJiraVerification(todoId: number, decision: JiraVerificationDecision) {
+    return apiRequest<JiraVerificationResult>(`/api/jira/verification/${todoId}`, {
+      method: 'POST', body: decision
     })
   },
   retryJira(todoIds: number[]) {

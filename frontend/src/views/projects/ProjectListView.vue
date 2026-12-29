@@ -636,6 +636,18 @@ function projectDestination(projectId: number, returnPath: string) {
   return detailLoc
 }
 
+function pendingJira(p: ProjectListItem): number {
+  if (!store.isManager.value || store.isArchivedProject(p) || !store.involvesProject(p) || isEventsProject(p)) return 0
+  return p.jira_pending_todo_id ? p.jira_pending_count ?? 0 : 0
+}
+
+function showPendingJira(p: ProjectListItem) {
+  if (!pendingJira(p)) return
+  const destination = buildProjectDetailLocation(p.id, { from: route.fullPath, tab: 'milestones' })
+  destination.query.todo_id = String(p.jira_pending_todo_id)
+  void router.push(destination)
+}
+
 function detailHref(projectId: number): string {
   return router.resolve(projectDestination(projectId, router.resolve(currentListLocation()).fullPath)).href
 }
@@ -1470,25 +1482,31 @@ onBeforeUnmount(() => {
                 </div>
               </div>
 
-              <div class="proj-card-badges">
-                <button
-                  v-if="healthOf(p)"
-                  type="button"
-                  class="health-trigger"
-                  :class="[`ht-${healthOf(p)!.level}`, { active: isHealthPopoverOpen(p.id) }]"
-                  aria-haspopup="dialog"
-                  :aria-expanded="isHealthPopoverOpen(p.id)"
-                  :aria-controls="isHealthPopoverOpen(p.id) ? healthPopoverId : undefined"
-                  :aria-label="`查看${p.name}的健康度判断依据：${healthOf(p)!.label}`"
-                  @click.stop="toggleHealthPopover(p, $event)"
-                  @keydown.stop
-                >
-                  <span class="health-dot" :class="`hd-${healthOf(p)!.level}`" aria-hidden="true" />
-                  <span>{{ healthOf(p)!.label }}</span>
+              <div class="project-indicators">
+                <div class="proj-card-badges">
+                  <button
+                    v-if="healthOf(p)"
+                    type="button"
+                    class="health-trigger"
+                    :class="[`ht-${healthOf(p)!.level}`, { active: isHealthPopoverOpen(p.id) }]"
+                    aria-haspopup="dialog"
+                    :aria-expanded="isHealthPopoverOpen(p.id)"
+                    :aria-controls="isHealthPopoverOpen(p.id) ? healthPopoverId : undefined"
+                    :aria-label="`查看${p.name}的健康度判断依据：${healthOf(p)!.label}`"
+                    @click.stop="toggleHealthPopover(p, $event)"
+                    @keydown.stop
+                  >
+                    <span class="health-dot" :class="`hd-${healthOf(p)!.level}`" aria-hidden="true" />
+                    <span>{{ healthOf(p)!.label }}</span>
+                  </button>
+                  <span class="tag" :class="projectStatusTagClass(p.status)">
+                    {{ projectStatusLabel(p.status) }}
+                  </span>
+                </div>
+                <button v-if="pendingJira(p)" type="button" class="tag tag-warning verify-shortcut"
+                        title="定位到项目内第一条待核实的待办" @click.stop="showPendingJira(p)" @keydown.stop>
+                  Jira 待核实 {{ pendingJira(p) }} <span aria-hidden="true">›</span>
                 </button>
-                <span class="tag" :class="projectStatusTagClass(p.status)">
-                  {{ projectStatusLabel(p.status) }}
-                </span>
               </div>
             </header>
 
@@ -1658,6 +1676,10 @@ onBeforeUnmount(() => {
               <td class="col-name">
                 <div class="pname-row">
                   <span class="pname">{{ p.name }}</span>
+                  <button v-if="pendingJira(p)" type="button" class="tag tag-warning verify-shortcut"
+                          title="定位到项目内第一条待核实的待办" @click.stop="showPendingJira(p)" @keydown.stop>
+                    Jira 待核实 {{ pendingJira(p) }} <span aria-hidden="true">›</span>
+                  </button>
                   <span v-if="isEventsProject(p)" class="tag tag-processing">事件维护</span>
                   <span
                     v-if="isTaskDateActive && (taskHitMap?.get(p.id) ?? 0) > 0"
@@ -2100,6 +2122,10 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.project-indicators {display:flex;flex:0 0 auto;flex-direction:column;align-items:flex-end;gap:4px;}
+.verify-shortcut {cursor:pointer;white-space:nowrap;border:1px solid #f3d296;font-family:inherit;color:#945208;background:#fff7e7;gap:4px;}
+.verify-shortcut span {font-size:1.16em;line-height:1;}
+.verify-shortcut:hover,.verify-shortcut:focus-visible {border-color:currentColor;}
 .page-hd {
   flex-wrap: wrap;
   gap: var(--sp-2);

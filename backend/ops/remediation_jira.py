@@ -12,6 +12,7 @@ from .jira import (
     check_create_meeting,
     create_fields,
     execute,
+    gateway_todo_uses_key,
     optional_description,
     project_assignee,
     refresh_gateway_issue,
@@ -162,6 +163,8 @@ def next_remediation_job(client_factory=Client):
         if state == "synced":
             try:
                 with transaction.atomic():
+                    if job.jira_gateway and gateway_todo_uses_key(key):
+                        raise IntegrityError("工单已关联普通待办")
                     RemediationJira.objects.filter(pk=job.pk).update(jira_key=key, **fields)
                     job.jira_key = key
             except IntegrityError:

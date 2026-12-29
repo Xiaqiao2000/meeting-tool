@@ -147,7 +147,7 @@ function toggleSharedPopoverPin() {
 const listLoading = ref(true)
 const listError = ref('')
 const listItems = ref<EventRemediationListItem[]>([])
-const initialMessage = useInitialEventCollection(() => props.project.id, () =>
+const initialMessage = useInitialEventCollection(() => props.embedded ? 0 : props.project.id, () =>
   Promise.all([loadList(true), props.refreshProject?.()]))
 const filterMode = ref<FilterMode>('all')
 const searchKeyword = ref('')
@@ -413,6 +413,7 @@ watch([filterMode, searchKeyword, sourceFilter, startDateFilter, endDateFilter, 
 })
 
 async function loadList(silent = false) {
+  if (props.embedded) return
   const seq = ++listReqSeq
   const targetProjectId = props.project.id
   if (!silent) {
@@ -1948,12 +1949,12 @@ defineExpose({
 
         <!-- 详情工作区主导航：事件报告与评审 / 改进待办与 Jira 跟进（会中精简模式由顶部折叠条统一托管） -->
         <div
-          v-show="!compactChrome"
+          v-show="!compactChrome && (!embedded || (detailWorkspaceTab === 'tasks' && detail.can_manage))"
           class="rem-workspace-tabs"
-          role="tablist"
-          aria-label="事件维护工作区切换"
+          :role="embedded ? 'group' : 'tablist'"
+          :aria-label="embedded ? '整改待办工具' : '事件维护工作区切换'"
         >
-          <div class="rem-bubble-host">
+          <div v-if="!embedded" class="rem-bubble-host">
             <button
               type="button"
               role="tab"
@@ -1974,7 +1975,7 @@ defineExpose({
               </span>
             </div>
           </div>
-          <button
+          <button v-if="!embedded"
             type="button"
             role="tab"
             class="rem-ws-tab"

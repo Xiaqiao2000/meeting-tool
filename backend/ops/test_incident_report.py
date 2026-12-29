@@ -59,6 +59,21 @@ class IncidentReportLifecycleTests(TestCase):
         self.assertEqual(data["report_stage"], "ai_checked")
         return data
 
+    def test_plan_item_cannot_reuse_gateway_key_owned_by_ordinary_todo(self):
+        self.client.force_login(self.sre)
+        project = Project.objects.create(name="普通项目", reporter=self.sre)
+        ms = Milestone.objects.create(project=project, title="计划")
+        Todo.objects.create(milestone=ms, title="已核实", assignee=self.sre, jira_gateway=True,
+                            jira_key="YWFW-39", sync_state="synced")
+        today = timezone.localdate().isoformat()
+        result = self.post_json(f"{self.base}/report/plan-item-task", {
+            "plan": "short", "item": {"title": "加固", "assignee": self.member.username,
+                                       "start_date": today, "end_date": today, "jira_key": "YWFW-39"},
+        }, code=409)
+        self.assertIn("普通待办", result["error"])
+        self.assertFalse(RemediationJira.objects.filter(jira_key="YWFW-39").exists())
+        self.assertFalse(RemediationTask.objects.filter(title="加固").exists())
+
     def test_member_owner_can_prepare_report_and_tasks_but_cannot_review_or_publish(self):
         from .incident_report import QUALITY_CRITERIA
 

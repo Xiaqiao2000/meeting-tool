@@ -151,6 +151,7 @@ const ACTION_META: Record<string, ActionMeta> = {
     result: '排队中',
     resultCls: 'tag-processing'
   },
+  jira_verify: { label: '人工核实 Jira', cls: 'tag-success', result: '已核实', resultCls: 'tag-success' },
   jira_retry: {
     label: '重试 Jira 同步',
     cls: 'tag-warning',
@@ -282,6 +283,11 @@ const GENERIC_FIELD_LABELS: Record<string, string> = {
   agenda: '会议议程',
   jira_key: 'Jira 工单',
   jira_status: 'Jira 状态',
+  resolution: '核实结果',
+  request_id: '原建单请求编号',
+  job_id: '建单任务编号',
+  request_matched: '原请求编号核对',
+  title_matched: '原建单标题核对',
   sync_state: '同步状态',
   sync_error: '同步错误',
   action: '同步动作',
@@ -1010,6 +1016,9 @@ function formatFieldValue(objectType: string, key: string, val: unknown): string
     const a = String(val)
     return JIRA_ACTION_LABELS[a] || a
   }
+  if (key === 'request_matched' || key === 'title_matched') return val ? '匹配' : '网关未提供'
+  if (key === 'resolution' && val === 'resubmit') return '确认未建单，已重新提交'
+  if (key === 'resolution' && val === 'link') return '关联已有工单'
   if (key === 'sync_state') {
     const s = String(val)
     return SYNC_STATE_LABELS[s] || s
@@ -1150,6 +1159,22 @@ function buildStructuredDiff(entry: AuditEntry): StructuredDiff {
       if (shouldSkipKey(entry.object_type, key)) continue
       const bVal = beforeObj[key]
       const aVal = afterObj[key]
+
+      // A verification records the evidence for a decision, not edits to the
+      // original title, project, request ID or job ID.
+      if (entry.action === 'jira_verify' && key !== 'sync_state' && key !== 'jira_key') {
+        const value = aVal ?? bVal
+        if (!isEmptyValue(value)) {
+          const field: DiffFieldItem = {
+            key, mode: 'context', beforeText: '',
+            label: fieldLabelOf(entry.object_type, key),
+            afterText: formatFieldValue(entry.object_type, key, value)
+          }
+          if (key === 'resolution') context.unshift(field)
+          else context.push(field)
+        }
+        continue
+      }
 
       // Preserve meeting_id context attached during live meeting todo updates
       if (

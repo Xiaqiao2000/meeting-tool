@@ -53,7 +53,8 @@ async function setup(t, code) {
     '@/stores/jiraCompletion': { confirmLinkedCompletion: async () => true }
   }
   const exports = {}
-  runInNewContext(code, { exports, require: id => modules[id] ?? {}, setTimeout, clearTimeout })
+  const window = { confirm() { throw new Error('unexpected discard prompt') } }
+  runInNewContext(code, { exports, require: id => modules[id] ?? {}, setTimeout, clearTimeout, window })
   const scope = vue.effectScope()
   t.after(() => scope.stop())
   const vm = scope.run(() => exports.default.setup(props, { expose() {}, emit() {} }))
@@ -68,7 +69,7 @@ async function setup(t, code) {
     vm.showCompletedInReport.value = true
     await refresh(props.meeting)
   }
-  return { vm, props, api, liveUpdate, refresh, writes, row: () => props.meeting.projects[0].todos[0] }
+  return { vm, props, api, liveUpdate, refresh, writes, window, row: () => props.meeting.projects[0].todos[0] }
 }
 
 for (const [name, code] of [['汇报', reporter], ['大屏', screen]]) {
@@ -268,4 +269,120 @@ test('大屏统一待办状态判定：复用北京时间口径，日期已过�
     vm.isWorkItemDueSoon({ status: 'open', overdue: false, end_date: inTwoDays }),
     true
   )
+})
+
+const eventSwitch = compile('meetings/MeetingEventSwitch')
+
+function eventRows(count) {
+  return Array.from({ length: count }, (_, i) => ({
+    id: i + 1, title: '事件' + (i + 1), total: 2, done: i % 2, overdue: i === 0 ? 2 : 0
+  }))
+}
+
+test('事件切换区常显 4 起，展开后收起保留第 8 起，逾期按事件计数，切换范围后恢复紧凑视图', async t => {
+  const props = vue.reactive({ events: eventRows(4), inProject: false, selected: 4 })
+  const exports = {}
+  runInNewContext(eventSwitch, { exports, require: () => vue })
+  const scope = vue.effectScope()
+  t.after(() => scope.stop())
+  const vm = scope.run(() => exports.default.setup(props, { expose() {}, emit() {} }))
+  const visible = () => Array.from(vm.displayed.value, row => row.id)
+  assert.deepEqual(visible(), [1, 2, 3, 4])
+  assert.equal(vm.overdue.value, 1)
+  props.events = eventRows(8)
+  await vm.toggleList()
+  assert.deepEqual(visible(), [1, 2, 3, 4, 5, 6, 7, 8])
+  props.selected = 8
+  await vm.toggleList()
+  assert.deepEqual(visible(), [1, 2, 3, 8])
+  assert.deepEqual(props.events.map(row => row.id), [1, 2, 3, 4, 5, 6, 7, 8])
+  await vm.toggleList()
+  props.inProject = true
+  await vue.nextTick()
+  assert.equal(vm.expanded.value, false)
+  assert.deepEqual(visible(), [1, 2, 3, 8])
+  props.events = []
+  assert.deepEqual(visible(), [])
+})
+
+async function withEvents(t, count = 4) {
+  const app = await setup(t, reporter)
+  const meeting = snapshot()
+  Object.assign(meeting.projects[0], { group_kind: 'events', meeting_events: eventRows(count) })
+  await app.refresh(meeting)
+  return app
+}
+
+test('切换范围与摘要不丢草稿，拒绝放弃时留在原事件，确认后重置报告标签', async t => {
+  const { vm, api, window } = await withEvents(t)
+  let prompts = 0
+  window.confirm = () => { prompts++; return false }
+  let requested = 0
+  api.listProjectRemediations = async () => { requested++; return eventRows(8) }
+  assert.equal(vm.activeMeetingEventId.value, 1)
+  assert.equal(vm.meetingProgress.value.done, 2)
+  assert.equal(vm.meetingProgress.value.total, 8)
+  vm.selectMeetingEvent(3)
+  await vue.nextTick()
+  vm.embeddedPanelRef.value = { hasUnsavedDraft: () => true }
+  vm.selectMeetingEvent(4)
+  assert.equal(vm.activeMeetingEventId.value, 3)
+  assert.equal(requested, 0)
+  await vm.toggleShowAllProjectEvents()
+  assert.equal(vm.activeMeetingEventId.value, 3)
+  assert.equal(vm.showAllProjectEvents.value, true)
+  assert.equal(requested, 1)
+  assert.equal(vm.meetingProgress.value.total, 8)
+  vm.summaryOpen.value = true
+  vm.openEmbeddedEvent(1)
+  assert.equal(vm.summaryOpen.value, true)
+  assert.equal(vm.activeMeetingEventId.value, 3)
+  assert.equal(prompts, 2)
+  window.confirm = () => true
+  vm.selectMeetingEvent(8)
+  await vue.nextTick()
+  vm.embeddedWorkspaceTab.value = 'tasks'
+  window.confirm = () => false
+  await vm.toggleShowAllProjectEvents()
+  assert.equal(vm.showAllProjectEvents.value, true)
+  assert.equal(vm.activeMeetingEventId.value, 8)
+  window.confirm = () => true
+  vm.openEmbeddedEvent(2)
+  await vue.nextTick()
+  assert.equal(vm.activeMeetingEventId.value, 2)
+  assert.equal(vm.showAllProjectEvents.value, false)
+  assert.equal(vm.summaryOpen.value, false)
+  assert.equal(vm.embeddedWorkspaceTab.value, 'report')
+})
+
+test('本场无事件可查看项目全部事件，返回后清空详情，旧请求不能覆盖结会快照', async t => {
+  const { vm, api, props, refresh } = await withEvents(t, 0)
+  assert.equal(vm.activeMeetingEventId.value, null)
+  api.listProjectRemediations = async () => eventRows(2)
+  await vm.toggleShowAllProjectEvents()
+  assert.equal(vm.activeMeetingEventId.value, 1)
+  await vm.toggleShowAllProjectEvents()
+  assert.equal(vm.activeMeetingEventId.value, null)
+  const pending = Promise.withResolvers()
+  api.listProjectRemediations = () => pending.promise
+  const loading = vm.toggleShowAllProjectEvents()
+  await refresh({ ...props.meeting, status: 'ended' })
+  pending.resolve(eventRows(8))
+  await loading
+  assert.equal(vm.showAllProjectEvents.value, false)
+  assert.equal(vm.activeMeetingEventId.value, null)
+  assert.equal(vm.eventWorkspaceMode.value, 'summary')
+})
+
+test('项目全部事件缺少当前事件时先检查未保存草稿，取消切换后不卸载原报告', async t => {
+  const { vm, api, window } = await withEvents(t)
+  vm.selectMeetingEvent(4)
+  await vue.nextTick()
+  vm.embeddedPanelRef.value = { hasUnsavedDraft: () => true }
+  window.confirm = () => false
+  api.listProjectRemediations = async () => eventRows(2)
+  await vm.toggleShowAllProjectEvents()
+  assert.equal(vm.showAllProjectEvents.value, false)
+  assert.equal(vm.activeMeetingEventId.value, 4)
+  assert.equal(vm.loadingAllProjectEvents.value, false)
 })

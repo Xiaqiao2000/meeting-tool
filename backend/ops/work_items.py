@@ -126,15 +126,17 @@ def ordinary_items(user, projects, following, mine, today, stats_only, window, k
     tasks = dated_todos(tasks, window)
     if stats_only:
         # The dashboard needs counts and dates, never task text, Jira payloads or person objects.
-        for pk, pid, mid, status, due, block, sync, login, name, read_failed in tasks.values_list(
+        for pk, pid, mid, status, due, block, sync, login, name, read_failed, needs_verification in tasks.values_list(
             "pk", "milestone__project_id", "milestone_id", "status", "end_date", "block_reason", "sync_state",
             "assignee__username", "assignee__first_name",
             Q(sync_state="synced", jira_key__isnull=False) & ~Q(jira_key="") & ~Q(sync_error=""),
+            Q(sync_state="uncertain", jira_gateway=True) & (Q(jira_key__isnull=True) | Q(jira_key="")),
         ).iterator(chunk_size=1000):
             yield {
                 "id": pk, "project_ids": [pid], "item_kind": "todo", "milestone_id": mid, "status": status,
                 "end_date": stamp(due), "overdue": bool(due and due < today and status != "done"),
                 "block_reason": block, "sync_state": sync, "jira_read_failed": read_failed, "assignee": login, "assignee_name": name,
+                "needs_jira_verification": needs_verification,
             }
         return
     for task in tasks:

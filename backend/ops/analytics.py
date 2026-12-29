@@ -7,7 +7,7 @@ from django.db import transaction
 from django.db.models import Count, Max, Q
 from django.utils import timezone
 
-from .http import date_field, endpoint, local_date_bounds, require
+from .http import date_field, endpoint, local_date_bounds, manager, require
 from .models import Audit, Milestone, Project, ProjectEvent, WorkHistory
 from .work_items import ARCHIVED, due_soon, items_for, matches
 
@@ -156,9 +156,20 @@ def add_health(rows, user):
     items = items_for(user, scope="all", project_ids=[p["id"] for p in projects], stats_only=True)
     stats, _ = health_rows(projects, items, timezone.localdate())
     by_project = {entry["id"]: entry for entry in stats}
+    # Use the same bulk read as project health. Do not load every Jira job or payload.
+    pending = defaultdict(list)
+    if manager(user):
+        for item in items:
+            if item.get("needs_jira_verification"):
+                pending[item["project_ids"][0]].append(item["id"])
     for row in rows:
         if row["id"] in by_project:
             values = by_project[row["id"]]
+            ids = pending.get(row["id"])
+            if ids and row.get("group_kind") != "events" and (
+                row.get("reporter") == user.username or user.username in row.get("followers", ())
+            ):
+                row.update(jira_pending_count=len(ids), jira_pending_todo_id=min(ids))
             row.update({key: values[key] for key in ("health", "health_reasons", "days_since_update")})
     return rows
 

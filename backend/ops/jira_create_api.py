@@ -216,17 +216,43 @@ def _issue_text(value, limit):
     return value
 
 
-def issue_status(key):
+def _read_issue(key):
     data = _post(_config().get("query_url"), {"issue_key": key, "format": "yes"}, query=True)
     if data.get("工单号") != key:
         raise JiraError("生产 Jira 查询返回的工单号不符", reason="key_mismatch")
-    status = _issue_text(data.get("状态"), 100)
-    if not status:
-        raise JiraError("生产 Jira 查询缺少有效状态", reason="query_status_invalid")
     # Formatted issues expose a display name only. Never grant access by name
     # or retain an account from a previous assignment.
-    return {
-        "jira_status": status,
+    return data, {
+        "jira_status": _issue_text(data.get("状态"), 100),
         "jira_assignee_account": "",
         "jira_assignee_name": _issue_text(data.get("经办人"), 255),
+    }
+
+
+def issue_status(key):
+    fields = _read_issue(key)[1]
+    if not fields["jira_status"]:
+        raise JiraError("生产 Jira 查询缺少有效状态", reason="query_status_invalid")
+    return fields
+
+
+def verification_issue(key, request_id, title):
+    """Look up an existing issue without creating it or exposing the full gateway reply."""
+    data, fields = _read_issue(key)
+    # Formatted replies do not guarantee a title or original creation request ID.
+    # A query trace ID must never be mistaken for the ID of the creation request.
+    subject = _issue_text(data.get("标题"), 255)
+    if "建单请求编号" in data and data["建单请求编号"] != request_id:
+        raise JiraError("工单的建单请求编号不匹配，请核对工单号", reason="request_mismatch")
+    # Preserve a confirmed creation receipt even if the title was edited later.
+    mismatch = ""
+    if "标题" in data and (not subject or subject.strip() != title.strip()):
+        mismatch = "工单标题与原建单标题不一致，请核对工单号"
+    project = key.rsplit("-", 1)[0]
+    if any(data[field] != project for field in ("systemId", "系统ID", "project_key") if field in data):
+        mismatch = "工单所属系统不匹配，请核对工单号"
+    return {
+        "jira_key": key, "title": subject, "request_matched": "建单请求编号" in data,
+        "mismatch": mismatch,
+        "jira_status": fields["jira_status"], "jira_assignee_name": fields["jira_assignee_name"],
     }

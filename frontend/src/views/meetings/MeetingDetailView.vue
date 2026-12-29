@@ -833,8 +833,8 @@ onBeforeUnmount(() => {
 
     <template v-else>
       <!-- 顶部会议信息条 -->
-      <div class="mbar">
-        <div style="min-width: 0">
+      <div class="mbar" :class="{ 'reporter-mbar': activeView === 'reporter' }">
+        <div class="mbar-summary" style="min-width: 0">
           <div class="flex items-center gap-2" style="flex-wrap: wrap">
             <h1 class="t-h2" style="margin: 0">{{ meeting.title }}</h1>
             <span class="tag tag-default">{{ meetingKindLabel(meeting.kind) }}</span>
@@ -1307,6 +1307,19 @@ onBeforeUnmount(() => {
   padding: var(--sp-4) var(--sp-5);
   margin-bottom: var(--sp-3);
   box-shadow: var(--shadow-1);
+}
+
+/* Keep meeting controls visible without a separate row above the report. */
+@media (min-width: 1100px) {
+  .reporter-mbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px var(--sp-3);
+    padding: var(--sp-3) var(--sp-4);
+  }
+  .reporter-mbar .mbar-summary { display: contents; }
+  .reporter-mbar .mbar-meta { grid-column: 1 / -1; grid-row: 2; margin-top: 0; }
+  .reporter-mbar .mbar-ops { grid-column: 2; grid-row: 1; }
 }
 
 .mbar h1 {

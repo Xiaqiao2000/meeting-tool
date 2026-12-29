@@ -329,6 +329,12 @@ export function isTodoJiraUnlinked(todo: Pick<Todo, 'jira_key' | 'sync_state'>):
   return !todo.jira_key && (!todo.sync_state || todo.sync_state === 'unlinked')
 }
 
+/** Only ordinary gateway creates with an unknown outcome can be reconciled here. */
+export function needsVerification(todo: Partial<Todo> & { item_kind?: string }): boolean {
+  return Boolean(todo.milestone_id && (!todo.item_kind || todo.item_kind === 'todo') &&
+    todo.jira_gateway && todo.sync_state === 'uncertain' && !todo.jira_key)
+}
+
 /**
  * 判断待办是否处于 Jira 同步失败或状态待确认、需要展示重试入口的状态。
  */

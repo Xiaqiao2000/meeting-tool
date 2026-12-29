@@ -9,6 +9,7 @@ export function useInitialEventCollection(projectId: () => number, refresh: () =
     let timer: number | undefined
     let sawPending = false
     initialMessage.value = ''
+    if (!id) return
     onCleanup(() => { active = false; window.clearTimeout(timer) })
     async function check() {
       try {

@@ -6,6 +6,7 @@ import AiSummaryTrigger from '@/components/AiSummaryTrigger.vue'
 import AppModal from '@/components/AppModal.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import JiraStatus from '@/components/JiraStatus.vue'
+import JiraVerificationAction from '@/components/JiraVerificationAction.vue'
 import JiraSyncModal from '@/components/JiraSyncModal.vue'
 import UnifiedDateFilterBar from '@/components/UnifiedDateFilterBar.vue'
 import { useClientPagination } from '@/composables/useClientPagination'
@@ -52,6 +53,7 @@ import {
 import {
   canInlineCreateJiraTodo,
   canRetryJiraTodo,
+  needsVerification,
   filterJiraSubmittableTodos,
   formatJiraActionLabel,
   normalizeEventSystemText
@@ -1796,6 +1798,19 @@ async function handleToggleRemediation(item: EnrichedWorkItem) {
   }
 }
 
+function onJiraVerified(projectId: number, queued: boolean) {
+  store.emitLiveSync('todo', { projectId })
+  void refreshJiraRows(queued)
+}
+
+async function refreshJiraRows(queued: boolean) {
+  await loadData(true)
+  if (queued) {
+    scheduleTimer(() => loadData(true), 1500)
+    scheduleTimer(() => loadData(true), 3000)
+  }
+}
+
 async function handleRetryJira(item: EnrichedWorkItem) {
   if (!canRetryItemJira(item) || isItemBusy(item)) return
   markItemBusy(item, true)
@@ -1824,9 +1839,7 @@ async function handleRetryJira(item: EnrichedWorkItem) {
       }
       store.emitLiveSync('event', { projectId: item.project_id })
     }
-    await loadData(true)
-    scheduleTimer(() => loadData(true), 1500)
-    scheduleTimer(() => loadData(true), 3000)
+    await refreshJiraRows(true)
   } catch (err) {
     store.notifyError(err, '重试 Jira 失败')
   } finally {
@@ -2526,6 +2539,7 @@ onBeforeUnmount(() => {
         <p v-else-if="activeScope === 'team' && !hasAnyFilter">
           团队暂无未完成事项
         </p>
+        <p v-else-if="quickFilter==='jira_error'" role="status">当前筛选范围内没有异常的 Jira 待办</p>
         <p v-else>没有符合筛选条件的事项</p>
         <button v-if="hasAnyFilter" type="button" class="btn btn-sm" @click="resetFilters">
           重置全部筛选
@@ -2756,7 +2770,12 @@ onBeforeUnmount(() => {
                   </button>
                 </template>
                 <template v-else>
-                  <div class="jira-cell-row">
+                  <JiraVerificationAction
+                    v-if="isOrdinaryTodo(t) && !archivedOnly && needsVerification(t)" inline
+                    :todo="t" :project="projectMap.get(t.project_id)"
+                    :busy="isItemBusy(t) || jiraModalOpen" @resolved="onJiraVerified(t.project_id, $event.state === 'queued')" @refresh="loadData(true)"
+                  />
+                  <div v-else class="jira-cell-row">
                     <JiraStatus :item="t" />
                     <button
                       v-if="canRetryItemJira(t)"

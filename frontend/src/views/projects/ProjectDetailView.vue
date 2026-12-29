@@ -8,6 +8,7 @@ import AppModal from '@/components/AppModal.vue'
 import AiMark from '@/components/AiMark.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import JiraStatus from '@/components/JiraStatus.vue'
+import JiraVerificationAction from '@/components/JiraVerificationAction.vue'
 import JiraSyncModal from '@/components/JiraSyncModal.vue'
 import ProgressBar from '@/components/ProgressBar.vue'
 import UnifiedDateFilterBar from '@/components/UnifiedDateFilterBar.vue'
@@ -65,6 +66,7 @@ import {
 import {
   canDeleteJiraTodo,
   canRetryJiraTodo,
+  needsVerification,
   formatJiraActionLabel
 } from '@/utils/jiraActions'
 
@@ -138,7 +140,7 @@ const headerExpanded = ref(false)
 const activeTabLabel = computed(() => {
   if (activeTab.value === 'events') return `事件 (${project.value?.event_count ?? 0})`
   if (activeTab.value === 'milestones') return `里程碑与待办 (${rawAllTodos.value.length})`
-  if (activeTab.value === 'sprint') return '甘特冲刺'
+  if (activeTab.value === 'sprint') return '冲刺看板'
   if (activeTab.value === 'analytics') return '管理分析'
   if (activeTab.value === 'summaries') return '项目总结'
   if (activeTab.value === 'board') return '项目留言板'
@@ -1533,6 +1535,19 @@ function onJiraUpdated() {
   }
 }
 
+async function refreshJiraResult(targetProjectId: number, queued: boolean) {
+  store.emitLiveSync('todo', { projectId: targetProjectId })
+  if (unmounted || projectId.value !== targetProjectId) return
+  await loadProject(true)
+  if (queued && projectId.value === targetProjectId) {
+    for (const delay of [1500, 3000]) {
+      scheduleTimer(() => {
+        if (projectId.value === targetProjectId) void loadProject(true)
+      }, delay)
+    }
+  }
+}
+
 async function handleRetryJira(todo: Todo) {
   if (!canRetryJira(todo) || busyTodoIds.value.has(todo.id)) return
   const targetProjectId = projectId.value
@@ -1545,16 +1560,7 @@ async function handleRetryJira(todo: Todo) {
     } else {
       store.toast('已提交 Jira 同步重试', 'info')
     }
-    store.emitLiveSync('todo', { projectId: targetProjectId })
-    await loadProject(true)
-    if (projectId.value === targetProjectId) {
-      scheduleTimer(() => {
-        if (projectId.value === targetProjectId) loadProject(true)
-      }, 1500)
-      scheduleTimer(() => {
-        if (projectId.value === targetProjectId) loadProject(true)
-      }, 3000)
-    }
+    await refreshJiraResult(targetProjectId, true)
   } catch (err) {
     store.notifyError(err, '重试 Jira 同步失败')
   } finally {
@@ -1744,7 +1750,8 @@ onBeforeUnmount(() => {
             :class="{ 'btn-primary': activeTab === 'sprint' }"
             @click="selectDetailTab(activeTab === 'sprint' ? (isEventsProject ? 'events' : 'milestones') : 'sprint')"
           >
-            {{ activeTab === 'sprint' ? (isEventsProject ? '返回事件列表' : '返回待办列表') : (project.sprint_active ? '● 甘特冲刺' : '甘特冲刺') }}
+            <span v-if="activeTab !== 'sprint' && project.sprint_active" class="sprint-indicator" title="冲刺中" aria-hidden="true" />
+            {{ activeTab === 'sprint' ? (isEventsProject ? '返回事件列表' : '返回待办列表') : '冲刺看板' }}
           </button>
           <button
             type="button"
@@ -2016,7 +2023,8 @@ onBeforeUnmount(() => {
             :aria-selected="activeTab === 'sprint'"
             @click="selectDetailTab('sprint')"
           >
-            {{ project.sprint_active ? '甘特冲刺 ●' : '甘特冲刺' }}
+            冲刺看板
+            <span v-if="project.sprint_active" class="sprint-indicator" title="冲刺中" aria-hidden="true" />
           </button>
           <button
             type="button"
@@ -2416,7 +2424,12 @@ onBeforeUnmount(() => {
                           </button>
                         </template>
                         <template v-else>
-                          <div class="jira-cell-row">
+                          <JiraVerificationAction
+                            v-if="needsVerification(t)" inline
+                            :todo="t" :project="project" :busy="busyTodoIds.has(t.id) || jiraModalOpen"
+                            @resolved="refreshJiraResult(t.project_id, $event.state === 'queued')" @refresh="loadProject(true)"
+                          />
+                          <div v-else class="jira-cell-row">
                             <JiraStatus :item="t" />
                             <button
                               v-if="canRetryJira(t)"
@@ -2499,7 +2512,7 @@ onBeforeUnmount(() => {
 
       </div>
 
-      <!-- ==================== 标签页 1.2：甘特冲刺 ==================== -->
+      <!-- ==================== 标签页 1.2：冲刺看板 ==================== -->
       <div v-else-if="activeTab === 'sprint' && project">
         <ProjectSprintPanel :project-id="project.id" :project="project" @updated="loadProject(true)" />
       </div>
@@ -3046,6 +3059,15 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.sprint-indicator {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--primary);
+  vertical-align: middle;
+}
+
 .page-hd {
   flex-wrap: wrap;
   gap: var(--sp-2);
