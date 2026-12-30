@@ -305,6 +305,57 @@ test('事件切换区常显 4 起，展开后收起保留第 8 起，逾期按�
   assert.deepEqual(visible(), [])
 })
 
+test('超过 4 起可直接滚动，选中不重排，展开和收起定位当前事件，刷新相同列表不抢滚动位置', async t => {
+  const props = vue.reactive({ events: eventRows(17), inProject: false, selected: 1 })
+  const exports = {}
+  runInNewContext(eventSwitch, { exports, require: () => vue })
+  const scope = vue.effectScope()
+  t.after(() => scope.stop())
+  const vm = scope.run(() => exports.default.setup(props, { expose() {}, emit() {} }))
+  const ids = () => Array.from(vm.listEntries.value, row => row.id)
+  const original = props.events.map(row => row.id)
+  assert.deepEqual(ids(), original)
+  assert.equal(vm.expanded.value, false)
+  const viewport = {
+    clientHeight: 90, scrollTop: 0,
+    querySelector: () => {
+      const index = ids().indexOf(props.selected)
+      return index < 0 ? null : { offsetTop: 2 + 46 * Math.floor(index / 2), offsetHeight: 40 }
+    }
+  }
+  vm.list.value = vue.markRaw(viewport)
+  const selectedVisible = () => {
+    const row = viewport.querySelector()
+    return row.offsetTop >= viewport.scrollTop &&
+      row.offsetTop + row.offsetHeight <= viewport.scrollTop + viewport.clientHeight
+  }
+  viewport.scrollTop = 92
+  props.selected = 7
+  await vue.nextTick()
+  assert.equal(viewport.scrollTop, 92)
+  assert.deepEqual(ids(), original)
+  props.selected = 17
+  await vue.nextTick()
+  assert.ok(selectedVisible())
+  viewport.clientHeight = 182
+  await vm.toggleList()
+  assert.ok(selectedVisible())
+  viewport.clientHeight = 90
+  await vm.toggleList()
+  assert.ok(selectedVisible())
+  assert.deepEqual(ids().slice(0, 4), [1, 2, 3, 17])
+  assert.deepEqual(ids().sort((a, b) => a - b), original)
+  viewport.scrollTop = 138
+  props.events = eventRows(17)
+  await vue.nextTick()
+  assert.equal(viewport.scrollTop, 138)
+  props.events = eventRows(4)
+  props.selected = 2
+  await vue.nextTick()
+  assert.equal(viewport.scrollTop, 0)
+  assert.deepEqual(ids(), [1, 2, 3, 4])
+})
+
 async function withEvents(t, count = 4) {
   const app = await setup(t, reporter)
   const meeting = snapshot()

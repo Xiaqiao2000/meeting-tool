@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch, nextTick } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 type EventRow = {
   id: number
@@ -26,23 +26,46 @@ const emit = defineEmits<{
 const expanded = ref(false)
 const list = ref<HTMLElement | null>(null)
 const limit = 4
+// Pin only when returning to the compact layout. Selecting a scrolled row
+// must not move it out from under the pointer.
+const compactPin = ref(props.selected)
 const displayed = computed(() => {
   if (expanded.value || props.events.length <= limit) return props.events
   const first = props.events.slice(0, limit)
-  const active = props.events.find(ev => ev.id === props.selected)
+  const active = props.events.find(ev => ev.id === compactPin.value)
   if (active && !first.includes(active)) first[limit - 1] = active
   return first
 })
+const listEntries = computed(() => {
+  const first = displayed.value
+  if (first === props.events || first[limit - 1] === props.events[limit - 1]) return props.events
+  return first.concat(props.events.filter(row => !first.includes(row)))
+})
 const overdue = computed(() => props.events.filter(row => row.overdue > 0).length)
-watch(() => props.inProject, () => { expanded.value = false })
+watch(() => props.inProject, () => {
+  compactPin.value = props.selected
+  expanded.value = false
+})
 watch(() => props.events.length, n => { if (n <= limit) expanded.value = false })
-async function toggleList() {
-  expanded.value = !expanded.value
-  await nextTick()
-  const current = list.value?.querySelector<HTMLElement>('[aria-pressed="true"]')
-  if (current && list.value && expanded.value) {
-    list.value.scrollTop = current.offsetTop - list.value.clientHeight / 2 + current.offsetHeight / 2
+function revealCurrent() {
+  const box = list.value
+  if (!box) return
+  const current = box.querySelector<HTMLElement>('[aria-pressed="true"]')
+  if (!current || props.events.length <= limit) {
+    box.scrollTop = 0
+  } else if (current.offsetTop < box.scrollTop ||
+             current.offsetTop + current.offsetHeight > box.scrollTop + box.clientHeight) {
+    box.scrollTop = Math.max(0, current.offsetTop - 2)
   }
+}
+watch([() => props.selected, () => props.events.map(row => row.id).join(',')], revealCurrent, { flush: 'post' })
+watch([expanded, () => props.inProject], () => {
+  if (list.value) list.value.scrollTop = 0
+  revealCurrent()
+}, { flush: 'post' })
+function toggleList() {
+  if (expanded.value) compactPin.value = props.selected
+  expanded.value = !expanded.value
 }
 </script>
 <template>
@@ -56,7 +79,7 @@ async function toggleList() {
       </div>
       <div class="switch-links">
         <button v-if="events.length > limit" type="button" :aria-expanded="expanded" @click="toggleList">
-          {{ expanded ? '收起至 4 起' : '查看全部 ' + events.length + ' 起' }}
+          {{ expanded ? '收起至 4 起' : '展开列表' }}
           <span aria-hidden="true">{{ expanded ? '▴' : '▾' }}</span>
         </button>
         <button type="button" @click="emit('summary')">本场摘要</button>
@@ -65,8 +88,9 @@ async function toggleList() {
         </button>
       </div>
     </div>
-    <div v-if="events.length" ref="list" class="switch-list" :class="{ long:expanded }" role="group" aria-label="切换事件">
-      <button v-for="ev in displayed" :key="ev.id" type="button" class="event-entry"
+    <div v-if="events.length" ref="list" class="switch-list" :class="{ scrollable: events.length > limit, long: expanded }"
+         role="group" aria-label="切换事件">
+      <button v-for="ev in listEntries" :key="ev.id" type="button" class="event-entry"
               :aria-pressed="ev.id === selected" :title="ev.title" @click="emit('select',ev.id)">
         <span v-if="ev.level" class="level" :class="{ severe: ['P1','P2'].includes(ev.level) }">{{ ev.level }}</span>
         <span class="event-no">{{ ev.jira_key || 'INC-' + ev.id }}</span>
@@ -93,7 +117,16 @@ async function toggleList() {
 .switch-links button + button::before { content:'';position:absolute;height:12px;left:0;top:50%;transform:translateY(-50%);border-left:1px solid var(--border); }
 .switch-links button:disabled { opacity:.65;cursor:wait; }
 .switch-list { display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px 10px;position:relative; }
-.switch-list.long { max-height:276px;overflow-y:auto;padding:2px; }
+.switch-list.scrollable {
+  /* Two rows of 40px, a 6px gap and room for the keyboard focus ring. */
+  max-height:90px; overflow-y:auto; overflow-x:hidden; padding:2px 8px 2px 2px;
+  overscroll-behavior-y:contain; scroll-padding-block:2px;
+}
+.switch-list.long { max-height:182px; }
+.switch-list::-webkit-scrollbar { width:10px; }
+.switch-list::-webkit-scrollbar-track { background:var(--bg-page);border-radius:8px; }
+.switch-list::-webkit-scrollbar-thumb { background:var(--text-3);border:1px solid var(--bg-page);border-radius:8px; }
+.switch-list::-webkit-scrollbar-thumb:hover,.switch-list::-webkit-scrollbar-thumb:active { background:var(--primary); }
 .event-entry { min-width:0;min-height:40px;padding:6px 10px;gap:8px;cursor:pointer;border:1px solid var(--border-2);border-radius:7px;background:var(--bg-card);color:var(--text-1);font:inherit;font-size:var(--fs-sm);text-align:left;line-height:1.5; }
 .event-entry:only-child {grid-column:1/-1;}
 .event-entry:hover { background:var(--bg-page);border-color:#a9c9f5; }
