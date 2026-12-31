@@ -62,10 +62,13 @@ def is_recovered(event, case):
 
 def state(event, case):
     username, name = identity(owner_of(event, case))
+    archived_at = stamp(case.archived_at) if (case and case.archived_at) else None
     return {
         "version": case.version if case else 0, "owner": username, "owner_name": name,
         "short_plan": case.short_plan if case else "", "long_plan": case.long_plan if case else "",
         "recovered": is_recovered(event, case), "recovered_at": stamp(case.recovered_at) if case else None,
+        "archived_at": archived_at,
+        "event_status": "archived" if archived_at else "active",
     }
 
 
@@ -169,6 +172,8 @@ def remediation_list(request, data, project_id):
             "quality_status": qr.get("status", "pending"),
             "quality_passed": bool(qr.get("passed", False)),
             "report_published_at": stamp(case.report_published_at) if (case and case.report_published_at) else None,
+            "archived_at": stamp(case.archived_at) if (case and case.archived_at) else None,
+            "event_status": "archived" if (case and case.archived_at) else "active",
         })
     return result
 
@@ -217,7 +222,7 @@ def detail(request, data, project_id, pk):
     event, case = source_and_case(project_id, pk, write=write)
     if write:
         permit(can_manage(request.user, event, case))
-        require(data.keys() <= {"version", "owner", "recovered", "short_plan", "long_plan"}, "存在不支持的整改字段")
+        require(data.keys() <= {"version", "owner", "recovered", "archived", "short_plan", "long_plan"}, "存在不支持的整改字段")
         before = state(event, case)
         require(type(data.get("version")) is int and data["version"] == before["version"], "整改信息已更新，请刷新核对后再提交", 409)
         case = case or new_case(event)
@@ -229,6 +234,10 @@ def detail(request, data, project_id, pk):
                 require(recovered, "采集事件的业务已恢复，无需修改")
             elif recovered != bool(case.recovered_at):
                 case.recovered_at = timezone.now() if recovered else None
+        if "archived" in data:
+            archived = boolean(data["archived"], "archived")
+            if archived != bool(case.archived_at):
+                case.archived_at = timezone.now() if archived else None
         incoming = {key: text_field(data, key, before[key], 4000) for key in ("short_plan", "long_plan")}
         edits = {key: value for key, value in incoming.items() if value != before[key]}
         if edits and case.report_data:
@@ -243,7 +252,8 @@ def detail(request, data, project_id, pk):
         for key, value in edits.items():
             setattr(case, key, value)
         after = state(event, case)
-        if any(after[k] != before[k] for k in ("owner", "recovered_at", "short_plan", "long_plan")):
+        changed_fields = [k for k in ("owner", "recovered_at", "archived_at", "short_plan", "long_plan") if after[k] != before[k]]
+        if changed_fields:
             case.version = before["version"] + 1
             case.save()
             changed(case)
@@ -253,7 +263,10 @@ def detail(request, data, project_id, pk):
                 for record in (before, after):
                     record.pop("recovered", None)
                     record.pop("recovered_at", None)
-            audit(request.user, "update", case, before={**before, "project_id": project_id},
+            action_name = "update"
+            if changed_fields == ["archived_at"]:
+                action_name = "archive" if case.archived_at else "unarchive"
+            audit(request.user, action_name, case, before={**before, "project_id": project_id},
                   after={**after, "project_id": project_id})
         elif not case.pk:
             case = None
@@ -382,6 +395,9 @@ def meeting_event_query(project_ids, start, end):
         match |= Q(incident__remediation__in=cases) | Q(private_remediation__in=cases)
     return events_query().filter(project_id__in=project_ids).filter(match).filter(
         Q(occurred_at__lt=until) | Q(occurred_at__isnull=True)
+    ).filter(
+        (Q(incident__isnull=True) | Q(incident__remediation__isnull=True) | Q(incident__remediation__archived_at__isnull=True))
+        & (Q(private_remediation__isnull=True) | Q(private_remediation__archived_at__isnull=True))
     )
 
 

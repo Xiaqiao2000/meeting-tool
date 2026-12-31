@@ -9,6 +9,7 @@ import {
   useRouter
 } from 'vue-router'
 import DeleteMeetingModal from './DeleteMeetingModal.vue'
+import ActionDropdown, { type DropdownMenuItem } from '@/components/ActionDropdown.vue'
 import AppModal from '@/components/AppModal.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import { api, ApiError } from '@/api/client'
@@ -48,7 +49,6 @@ const overviewTabRef = ref<InstanceType<typeof MeetingLeaderTab> | null>(null)
 const savingAgenda = ref(false)
 const lifecycleBusy = ref(false)
 const broadcastingProjectId = ref<number | null>(null)
-const lockModalOpen = ref(false)
 const endModalOpen = ref(false)
 const deleteModalOpen = ref(false)
 const voidModalOpen = ref(false)
@@ -315,6 +315,11 @@ async function confirmVoidMeeting() {
 
 const meetingId = computed(() => Number(route.params.id) || 0)
 const isEnded = computed(() => meeting.value?.status === 'ended')
+const meetingTotalTodos = computed(() => {
+  const projs = meeting.value?.projects || []
+  if (!projs.length) return meeting.value?.stats?.total ?? 0
+  return projs.reduce((sum, p) => sum + ((p.all_stats ?? p.stats)?.total ?? 0), 0)
+})
 const isLockedOrLive = computed(
   () => meeting.value?.status === 'locked' || meeting.value?.status === 'live'
 )
@@ -340,12 +345,6 @@ const endedBannerText = computed(() =>
     : '会议记录已冻结。可查看或导出纪要。'
 )
 
-const lockModalHintText = computed(() =>
-  store.isDedicatedAdmin.value
-    ? '锁定后仍可提交汇报及编辑里程碑与待办。'
-    : '锁定后按项目权限更新。开始会议后，主持人可更新汇报、为普通项目新增里程碑和维护待办，并为议程内项目代建 Jira。'
-)
-
 const currentPresentingName = computed(() => {
   const m = meeting.value
   if (!m?.current_project_id) return ''
@@ -365,6 +364,36 @@ const screenLink = computed(() => {
   sp.set('back', route.fullPath)
   return `/screen?${sp.toString()}`
 })
+
+const meetingMoreMenuItems = computed<DropdownMenuItem[]>(() => {
+  const m = meeting.value
+  if (!m) return []
+  const items: DropdownMenuItem[] = []
+  if (m.status === 'draft' && store.canControlMeeting(m)) {
+    items.push({ key: 'edit', label: '编辑会议资料', disabled: lifecycleBusy.value })
+  }
+  if (!isEnded.value) {
+    items.push({ key: 'minutes', label: '纪要预览' })
+  }
+  if (store.canDeleteMeeting(m)) {
+    items.push({
+      key: 'delete',
+      label: '删除会议',
+      danger: true,
+      disabled: lifecycleBusy.value,
+      dividerBefore: items.length > 0
+    })
+  }
+  return items
+})
+
+function onMeetingMoreSelect(key: string) {
+  const m = meeting.value
+  if (!m) return
+  if (key === 'edit') openEditModal()
+  else if (key === 'minutes') void router.push(`/meetings/${m.id}/minutes`)
+  else if (key === 'delete') deleteModalOpen.value = true
+}
 
 function isLegacyViewParam(raw: unknown): boolean {
   const val = Array.isArray(raw) ? raw[0] : raw
@@ -559,43 +588,20 @@ async function handleUpdateAgenda(payload: MeetingAgenda) {
   }
 }
 
-// Lifecycle actions: Lock / Start / End
-function promptLockMeeting() {
-  if (!meeting.value) return
-  if (!(meeting.value.projects || []).length) {
-    store.toast('议程为空，请先加入至少一个项目再锁定议程', 'error')
-    return
-  }
-  lockModalOpen.value = true
-}
-
-async function confirmLockMeeting() {
-  const m = meeting.value
-  if (!m || lifecycleBusy.value) return
-  lifecycleBusy.value = true
-  try {
-    const updated = await api.lockMeeting(m.id, m.version)
-    applyMeeting(updated)
-    lockModalOpen.value = false
-    store.emitLiveSync('meeting', { meetingId: m.id })
-    store.toast('议程已锁定，可点击「开始会议」进入正式讲解', 'success')
-  } catch (err) {
-    store.notifyError(err, '锁定议程失败')
-    loadMeeting(true)
-  } finally {
-    lifecycleBusy.value = false
-  }
-}
-
+// Lifecycle actions: Start / End（拉好会议即可直接开会）
 async function handleStartMeeting() {
   const m = meeting.value
   if (!m || lifecycleBusy.value) return
+  if (!(m.projects || []).length) {
+    store.toast('议程为空，请先加入至少一个项目再开始会议', 'error')
+    return
+  }
   lifecycleBusy.value = true
   try {
     const updated = await api.startMeeting(m.id, m.version)
     applyMeeting(updated)
     store.emitLiveSync('meeting', { meetingId: m.id })
-    store.toast('会议已开始，可打开 OPS 投屏或在「项目汇报」中显式投屏项目', 'success')
+    store.toast('会议已开始，可直接进入「项目汇报」逐项过会', 'success')
   } catch (err) {
     store.notifyError(err, '开始会议失败')
     loadMeeting(true)
@@ -771,7 +777,6 @@ watch(
   (status) => {
     if (!status) {
       editModalOpen.value = false
-      lockModalOpen.value = false
       endModalOpen.value = false
       voidModalOpen.value = false
       deleteModalOpen.value = false
@@ -779,7 +784,6 @@ watch(
     }
     if (status !== 'draft') {
       editModalOpen.value = false
-      lockModalOpen.value = false
     }
     if (status !== 'live') {
       endModalOpen.value = false
@@ -841,6 +845,22 @@ onBeforeUnmount(() => {
             <span class="tag" :class="meetingStatusTagClass(meeting.status)">
               {{ meetingStatusLabel(meeting.status) }}
             </span>
+            <span
+              v-if="isLockedOrLive || isEnded"
+              class="md-bubble-host"
+              tabindex="0"
+              aria-label="查看当前会议阶段说明"
+            >
+              <span class="md-hint-icon" aria-hidden="true">ⓘ</span>
+              <span class="md-hover-bubble" role="tooltip">
+                <template v-if="isLockedOrLive">
+                  <b>{{ meeting.status === 'live' ? '会议进行中' : '议程已锁定' }}：</b>{{ lockedOrLiveBannerText }}
+                </template>
+                <template v-else>
+                  <b>已结束（只读快照）：</b>{{ endedBannerText }}
+                </template>
+              </span>
+            </span>
           </div>
           <div class="mbar-meta">
             <span>统计周期：<b class="t-num">{{ meeting.start_date }} ~ {{ meeting.end_date }}</b></span>
@@ -856,7 +876,7 @@ onBeforeUnmount(() => {
             <span>·</span>
             <span>
               规模：<b class="t-num">{{ (meeting.projects || []).length }}</b> 个项目 /
-              <b class="t-num">{{ meeting.stats?.total ?? 0 }}</b> 条待办
+              <b class="t-num">{{ meetingTotalTodos }}</b> 条待办
             </span>
             <span>·</span>
             <span>主持人：{{ store.personName(meeting.host) }}</span>
@@ -864,31 +884,11 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="mbar-ops">
-          <!-- 状态推进按钮（系统管理员、系统 SRE 或本场主持人可见） -->
+          <!-- 拉好会议可直接点击「开始会议」开会，次要操作收入隐形下拉菜单 -->
           <button
-            v-if="meeting.status === 'draft' && store.canControlMeeting(meeting)"
+            v-if="(meeting.status === 'draft' || meeting.status === 'locked') && store.canControlMeeting(meeting)"
             type="button"
-            class="btn"
-            :disabled="lifecycleBusy"
-            @click="openEditModal"
-          >
-            编辑资料
-          </button>
-
-          <button
-            v-if="meeting.status === 'draft' && store.canControlMeeting(meeting)"
-            type="button"
-            class="btn btn-primary"
-            :disabled="lifecycleBusy"
-            @click="promptLockMeeting"
-          >
-            锁定议程
-          </button>
-
-          <button
-            v-if="meeting.status === 'locked' && store.canControlMeeting(meeting)"
-            type="button"
-            class="btn btn-primary"
+            class="btn btn-sm btn-primary"
             :disabled="lifecycleBusy"
             @click="handleStartMeeting"
           >
@@ -896,62 +896,33 @@ onBeforeUnmount(() => {
           </button>
 
           <button
-            v-if="meeting.status === 'live' && store.canControlMeeting(meeting)"
+            v-else-if="meeting.status === 'live' && store.canControlMeeting(meeting)"
             type="button"
-            class="btn btn-danger"
+            class="btn btn-sm btn-danger"
             :disabled="lifecycleBusy"
             @click="promptEndMeeting"
           >
             结束会议
           </button>
 
-          <!-- 纪要与投屏常驻入口 -->
           <RouterLink
+            v-else-if="isEnded"
             :to="`/meetings/${meeting.id}/minutes`"
-            class="btn"
-            :class="{ 'btn-primary': isEnded }"
+            class="btn btn-sm btn-primary"
           >
-            {{ isEnded ? '查看纪要' : '纪要预览' }}
+            查看纪要
           </RouterLink>
 
-          <RouterLink :to="screenLink" class="btn">
-            OPS 投屏
-          </RouterLink>
-
-          <button
-            v-if="store.canVoidMeeting(meeting)"
-            type="button"
-            class="btn btn-void"
-            :disabled="lifecycleBusy"
-            @click="promptVoidMeeting"
-          >
-            作废会议
-          </button>
-          <button v-if="store.canDeleteMeeting(meeting)" type="button" class="btn btn-danger"
-            :disabled="lifecycleBusy" @click="deleteModalOpen = true">删除会议</button>
+          <ActionDropdown
+            v-if="meetingMoreMenuItems.length > 0"
+            label="更多操作"
+            :items="meetingMoreMenuItems"
+            align="right"
+            stealth
+            title="编辑资料、预览纪要或删除会议"
+            @select="onMeetingMoreSelect"
+          />
         </div>
-      </div>
-
-      <!-- 议程锁定 / 进行中提示条 -->
-      <div v-if="isLockedOrLive" class="banner-locked">
-        <div>
-          <b>{{ meeting.status === 'live' ? '会议进行中' : '议程已锁定' }}：</b>
-          {{ lockedOrLiveBannerText }}
-          <span v-if="currentPresentingName" style="margin-left: 8px">
-            · 当前投屏：<b>{{ currentPresentingName }}</b>
-          </span>
-        </div>
-      </div>
-
-      <!-- 已结束只读快照横幅 -->
-      <div v-if="isEnded" class="banner-ended">
-        <div>
-          <b>已结束（只读快照）：</b>
-          {{ endedBannerText }}
-        </div>
-        <RouterLink :to="`/meetings/${meeting.id}/minutes`" class="link" style="margin-right: 0">
-          查看正式纪要 ›
-        </RouterLink>
       </div>
 
       <!-- 三视角胶囊/Tab 切换栏 -->
@@ -988,10 +959,6 @@ onBeforeUnmount(() => {
             整体概览
           </button>
         </div>
-
-        <span v-if="isLockedOrLive && store.canControlMeeting(meeting)" class="t-xs t-3">
-          大屏只在「项目汇报」点击「投屏此项目」后切换
-        </span>
       </div>
 
       <!-- 视角一：会议内容预览 -->
@@ -1180,64 +1147,6 @@ onBeforeUnmount(() => {
       <DeleteMeetingModal v-if="deleteModalOpen" :meeting="meeting" @close="deleteModalOpen = false"
         @refresh="loadMeeting(true)" @deleted="onMeetingDeleted" />
 
-      <!-- 作废会议二次确认弹窗 -->
-      <AppModal
-        :open="voidModalOpen"
-        title="确认作废会议记录"
-        width="480px"
-        :dismissible="!lifecycleBusy"
-        @close="voidModalOpen = false"
-      >
-        <p class="t-body t-1">
-          确认作废会议「<b>{{ meeting.title }}</b>」（当前阶段：<b>{{ meetingStatusLabel(meeting.status) }}</b>）吗？
-        </p>
-        <ul class="end-notes mt-2">
-          <li>作废后将返回会议中心，并从有效列表中隐藏；</li>
-          <li>保留全部议程、汇报、冻结快照与纪要数据；</li>
-          <li>可随时在「已作废」列表中恢复回原阶段（{{ meetingStatusLabel(meeting.status) }}）。</li>
-        </ul>
-        <template #footer>
-          <button type="button" class="btn" :disabled="lifecycleBusy" @click="voidModalOpen = false">
-            取消
-          </button>
-          <button
-            type="button"
-            class="btn btn-danger"
-            :disabled="lifecycleBusy"
-            @click="confirmVoidMeeting"
-          >
-            {{ lifecycleBusy ? '作废中…' : '确认作废' }}
-          </button>
-        </template>
-      </AppModal>
-
-      <!-- 锁定议程二次确认弹窗 -->
-      <AppModal
-        :open="lockModalOpen"
-        title="确认锁定本场会议议程"
-        width="500px"
-        :dismissible="!lifecycleBusy"
-        @close="!lifecycleBusy && (lockModalOpen = false)"
-      >
-        <p class="t-body t-1">
-          锁定后，本场 <b class="t-num">{{ (meeting.projects || []).length }}</b> 个议程项目与顺序将固定，不再自动增减。
-        </p>
-        <p class="t-sm t-2 mt-2">
-          {{ lockModalHintText }}
-        </p>
-        <template #footer>
-          <button type="button" class="btn" :disabled="lifecycleBusy" @click="lockModalOpen = false">取消</button>
-          <button
-            type="button"
-            class="btn btn-primary"
-            :disabled="lifecycleBusy"
-            @click="confirmLockMeeting"
-          >
-            {{ lifecycleBusy ? '锁定中…' : '确认锁定议程' }}
-          </button>
-        </template>
-      </AppModal>
-
       <!-- 结束会议二次确认弹窗 -->
       <AppModal
         :open="endModalOpen"
@@ -1394,5 +1303,57 @@ onBeforeUnmount(() => {
 .btn-void:hover:not([disabled]) {
   border-color: var(--error);
   color: var(--error);
+}
+.md-bubble-host {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  outline: none;
+}
+.md-hint-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  font-size: 13px;
+  color: var(--text-3);
+  cursor: help;
+}
+.md-bubble-host:hover .md-hint-icon,
+.md-bubble-host:focus .md-hint-icon {
+  color: var(--primary);
+  background: var(--primary-bg);
+}
+.md-hover-bubble {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 6px);
+  z-index: 60;
+  width: 340px;
+  max-width: 82vw;
+  padding: 9px 12px;
+  border-radius: var(--radius-lg, var(--radius));
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  line-height: 1.55;
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.14);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(-4px);
+  transition: opacity 0.14s ease, transform 0.14s ease, visibility 0.14s ease;
+  white-space: normal;
+}
+.md-bubble-host:hover .md-hover-bubble,
+.md-bubble-host:focus .md-hover-bubble,
+.md-bubble-host:focus-within .md-hover-bubble {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateY(0);
 }
 </style>

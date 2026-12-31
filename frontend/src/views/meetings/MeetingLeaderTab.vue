@@ -24,7 +24,7 @@ import type {
 import { useClientPagination, useKeyedPagination } from '@/composables/useClientPagination'
 import { parsePositiveIntQuery, restoredPageSize } from '@/router/navigation'
 import { useAppStore } from '@/stores/app'
-import { calcRate, priorityLabel, priorityTagClass, shortDate, todoStatusMeta } from '@/utils/format'
+import { calcRate, priorityLabel, priorityTagClass, priorityWeight, shortDate, shortMd, todoStatusMeta } from '@/utils/format'
 
 const props = defineProps<{
   meeting: Meeting
@@ -42,26 +42,60 @@ const store = useAppStore()
 const isEnded = computed(() => props.meeting.status === 'ended')
 const projects = computed<MeetingProject[]>(() => props.meeting.projects || [])
 
-const summaryKpis = computed(() => {
-  const st = props.meeting.stats
-  if (st) {
+function projectDisplayTodos(p: MeetingProject): Todo[] {
+  return Array.isArray(p.all_todos) ? p.all_todos : p.todos || []
+}
+
+function projectDisplayStats(p: MeetingProject) {
+  if (p.all_stats) return p.all_stats
+  if (Array.isArray(p.all_todos)) {
+    const list = p.all_todos
+    const done = list.filter((t) => t.status === 'done').length
     return {
-      projectCount: projects.value.length,
-      total: st.total,
-      done: st.done,
-      overdue: st.overdue,
-      blocked: st.blocked
+      total: list.length,
+      open: list.length - done,
+      done,
+      overdue: list.filter((t) => t.status !== 'done' && t.overdue).length,
+      blocked: list.filter((t) => t.status !== 'done' && Boolean(t.block_reason)).length
     }
   }
+  return p.stats
+}
+
+function projectMilestoneTitle(p: MeetingProject, milestoneId: number): string {
+  const list = Array.isArray(p.all_milestones) ? p.all_milestones : p.milestones || []
+  return list.find((m) => m.id === milestoneId)?.title || ''
+}
+
+function sortedProjectDisplayTodos(p: MeetingProject): Todo[] {
+  const msList = Array.isArray(p.all_milestones) ? p.all_milestones : p.milestones || []
+  const msOrder = new Map(msList.map((m, i) => [m.id, i]))
+  return projectDisplayTodos(p)
+    .slice()
+    .sort((a, b) => {
+      const ma = msOrder.get(a.milestone_id) ?? 9999
+      const mb = msOrder.get(b.milestone_id) ?? 9999
+      if (ma !== mb) return ma - mb
+      if ((a.status === 'done') !== (b.status === 'done')) return a.status === 'done' ? 1 : -1
+      const pw = priorityWeight(a.priority) - priorityWeight(b.priority)
+      if (pw !== 0) return pw
+      const ea = a.end_date || '9999-99-99'
+      const eb = b.end_date || '9999-99-99'
+      return ea === eb ? a.id - b.id : ea < eb ? -1 : 1
+    })
+}
+
+const summaryKpis = computed(() => {
   let total = 0
   let done = 0
   let overdue = 0
   let blocked = 0
   for (const p of projects.value) {
-    total += p.stats?.total ?? 0
-    done += p.stats?.done ?? 0
-    overdue += p.stats?.overdue ?? 0
-    blocked += p.stats?.blocked ?? 0
+    const st = projectDisplayStats(p)
+    total += st?.total ?? 0
+    done += st?.done ?? 0
+    overdue += st?.overdue ?? 0
+    blocked += st?.blocked ?? 0
   }
   return {
     projectCount: projects.value.length,
@@ -1526,30 +1560,30 @@ defineExpose({
                   </td>
                   <td class="t-2">{{ store.personName(p.reporter) }}</td>
                   <td>
-                    <ProgressBar :rate="calcRate(p.stats.done, p.stats.total)" />
+                    <ProgressBar :rate="calcRate(projectDisplayStats(p).done, projectDisplayStats(p).total)" />
                   </td>
                   <td class="t-num" style="text-align: right">
-                    {{ p.stats.done }}/{{ p.stats.total }}
+                    {{ projectDisplayStats(p).done }}/{{ projectDisplayStats(p).total }}
                   </td>
                   <td
                     class="t-num"
                     :style="{
                       textAlign: 'right',
-                      color: p.stats.overdue > 0 ? 'var(--error)' : 'inherit',
-                      fontWeight: p.stats.overdue > 0 ? '600' : '400'
+                      color: projectDisplayStats(p).overdue > 0 ? 'var(--error)' : 'inherit',
+                      fontWeight: projectDisplayStats(p).overdue > 0 ? '600' : '400'
                     }"
                   >
-                    {{ p.stats.overdue }}
+                    {{ projectDisplayStats(p).overdue }}
                   </td>
                   <td
                     class="t-num"
                     :style="{
                       textAlign: 'right',
-                      color: p.stats.blocked > 0 ? 'var(--warning-text)' : 'inherit',
-                      fontWeight: p.stats.blocked > 0 ? '600' : '400'
+                      color: projectDisplayStats(p).blocked > 0 ? 'var(--warning-text)' : 'inherit',
+                      fontWeight: projectDisplayStats(p).blocked > 0 ? '600' : '400'
                     }"
                   >
-                    {{ p.stats.blocked }}
+                    {{ projectDisplayStats(p).blocked }}
                   </td>
                   <td class="t-sm">
                     <div v-if="p.report?.progress" class="t-1 summary-clamp" :title="p.report.progress">
@@ -1643,11 +1677,11 @@ defineExpose({
                       当前编辑
                     </span>
                     <a
-                      v-if="p.meeting_events?.length || (p.todos || []).length > 0"
+                      v-if="p.meeting_events?.length || projectDisplayTodos(p).length > 0"
                       class="link"
                       @click.prevent="toggleProjectExpand(p.id)"
                     >
-                      {{ expandedProjects[p.id] ? '收起' : p.meeting_events?.length ? '展开本场事件' : `待办(${p.todos.length})` }}
+                      {{ expandedProjects[p.id] ? '收起' : p.meeting_events?.length ? '展开本场事件' : `待办(${projectDisplayTodos(p).length})` }}
                     </a>
                     <button
                       type="button"
@@ -1679,22 +1713,26 @@ defineExpose({
                   <td colspan="9" style="padding: 0">
                     <div class="expand-box">
                       <MeetingEventList v-if="p.meeting_events?.length" :events="p.meeting_events" />
-                      <div v-if="!(p.todos || []).length && !p.meeting_events?.length" class="t-xs t-3" style="padding: 8px 0">
-                        该项目在本周期暂无待办
+                      <div v-if="!projectDisplayTodos(p).length && !p.meeting_events?.length" class="t-xs t-3" style="padding: 8px 0">
+                        该项目暂无待办
                       </div>
-                      <template v-else-if="p.todos?.length">
+                      <template v-else-if="projectDisplayTodos(p).length">
                         <ResponsiveTable :stack-below="545" class="expand-sub-table">
                           <thead>
                             <tr>
+                              <th style="width: 11em">所属里程碑</th>
                               <th data-full>待办事项</th>
                               <th style="width: 6.8em">跟进人</th>
                               <th style="width: 5.5em">优先级</th>
-                              <th style="width: 7.5em">截止日期</th>
+                              <th style="width: 9em">起止日期</th>
                               <th style="width: 6em">状态</th>
                             </tr>
                           </thead>
                           <tbody>
-                            <tr v-for="t in projectTodoPager.slice(p.id, p.todos || [])" :key="t.id">
+                            <tr v-for="t in projectTodoPager.slice(p.id, sortedProjectDisplayTodos(p))" :key="t.id">
+                              <td class="t-xs t-2">
+                                {{ projectMilestoneTitle(p, t.milestone_id) || '—' }}
+                              </td>
                               <td>
                                 <span
                                   :style="{
@@ -1714,11 +1752,12 @@ defineExpose({
                                   {{ priorityLabel(t.priority) }}
                                 </span>
                               </td>
-                              <td
-                                class="t-num t-sm"
-                                :class="{ 't-error': t.overdue && t.status !== 'done' }"
-                              >
-                                {{ shortDate(t.end_date) }}
+                              <td class="t-num t-sm">
+                                <span>{{ shortMd(t.start_date) }}</span>
+                                <span class="t-3"> ~ </span>
+                                <span :class="{ 't-error': t.overdue && t.status !== 'done' }">
+                                  {{ shortMd(t.end_date) }}
+                                </span>
                               </td>
                               <td>
                                 <span class="tag" :class="todoStatusMeta(t).cls">
@@ -1730,12 +1769,12 @@ defineExpose({
                         </ResponsiveTable>
 
                         <CompactPagination
-                          :page="projectTodoPager.getPage(p.id, (p.todos || []).length)"
+                          :page="projectTodoPager.getPage(p.id, projectDisplayTodos(p).length)"
                           :page-size="8"
-                          :total="(p.todos || []).length"
+                          :total="projectDisplayTodos(p).length"
                           unit="条待办"
                           compact
-                          @update:page="(pg) => projectTodoPager.setPage(p.id, pg, (p.todos || []).length)"
+                          @update:page="(pg) => projectTodoPager.setPage(p.id, pg, projectDisplayTodos(p).length)"
                         />
                       </template>
                     </div>

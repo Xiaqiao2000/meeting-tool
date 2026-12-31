@@ -4,6 +4,7 @@ import { confirmLinkedCompletion } from '@/stores/jiraCompletion'
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import AppDrawer from '@/components/AppDrawer.vue'
+import ActionDropdown, { type DropdownMenuItem } from '@/components/ActionDropdown.vue'
 import AppModal from '@/components/AppModal.vue'
 import AiSummaryTrigger from '@/components/AiSummaryTrigger.vue'
 import MeetingEventSwitch from './MeetingEventSwitch.vue'
@@ -25,6 +26,7 @@ import type {
   MeetingReport,
   MeetingReviewItem,
   Milestone,
+  Project,
   ProjectSummary,
   Todo,
   TodoPriority,
@@ -36,9 +38,12 @@ import { useClientPagination, useKeyedPagination } from '@/composables/useClient
 import { useAppStore } from '@/stores/app'
 import {
   calcRate,
+  formatDateTime,
   priorityLabel,
   priorityTagClass,
+  priorityWeight,
   shortDate,
+  shortMd,
   todoStatusMeta
 } from '@/utils/format'
 import {
@@ -109,8 +114,205 @@ watch(
   { immediate: true }
 )
 
+// 左侧议程栏可收起（汇报时最大化正文空间）+ 事件大项目下可下拉展开子事件 1, 2, 3
+const agendaSidebarCollapsed = ref(false)
+const expandedEventProjects = reactive(new Set<number>())
+
+function toggleEventProjectDropdown(projectId: number) {
+  if (expandedEventProjects.has(projectId)) {
+    expandedEventProjects.delete(projectId)
+  } else {
+    expandedEventProjects.add(projectId)
+  }
+}
+
+function eventsForAgendaProject(project: MeetingProject) {
+  if (project.id === currentProject.value?.id && showAllProjectEvents.value) {
+    return allProjectEvents.value
+  }
+  return project.meeting_events || []
+}
+
 function selectSidebarProject(projectId: number) {
+  const target = projects.value.find((p) => p.id === projectId)
+  if (target?.group_kind === 'events') {
+    if (projectId === currentProject.value?.id) {
+      toggleEventProjectDropdown(projectId)
+      return
+    }
+    expandedEventProjects.add(projectId)
+  }
   emit('select-project', projectId)
+}
+
+function selectSidebarEvent(projectId: number, eventId: number) {
+  expandedEventProjects.add(projectId)
+  if (currentProject.value?.id !== projectId) {
+    jumpInMeetingToProject(projectId, eventId)
+    return
+  }
+  if (!isEnded.value) {
+    eventWorkspaceMode.value = 'workspace'
+  }
+  selectMeetingEvent(eventId)
+}
+
+watch(
+  () => currentProject.value,
+  (proj) => {
+    if (proj?.group_kind === 'events') {
+      expandedEventProjects.add(proj.id)
+    }
+  },
+  { immediate: true }
+)
+
+const embeddedReportMode = ref<'edit' | 'preview'>('preview')
+
+const isEmbeddedEventArchived = computed(() => {
+  const d = activeEmbeddedEventDetail.value
+  if (d) return Boolean(d.event_status === 'archived' || d.archived_at)
+  const s = activeMeetingEventSummary.value
+  return Boolean(s && (s.event_status === 'archived' || s.archived_at))
+})
+
+const projectNavMoreItems = computed<DropdownMenuItem[]>(() => {
+  if (isEnded.value || isCurrentEventProject.value) return []
+  return [
+    {
+      key: 'toggle_analytics',
+      label: inlineAnalyticsOpen.value ? '收起项目待办分析' : '项目待办分析',
+      active: inlineAnalyticsOpen.value
+    }
+  ]
+})
+
+function onProjectNavMoreSelect(key: string) {
+  if (key === 'toggle_analytics') {
+    inlineAnalyticsOpen.value = !inlineAnalyticsOpen.value
+  }
+}
+
+const eventWorkspaceMoreItems = computed<DropdownMenuItem[]>(() => {
+  const d = activeEmbeddedEventDetail.value
+  const pid = currentProject.value?.id
+  const items: DropdownMenuItem[] = [
+    {
+      key: 'toggle_controls',
+      label: eventControlsExpanded.value ? '收起流程图与质量测评' : '展开流程图与质量测评',
+      active: eventControlsExpanded.value
+    },
+    {
+      key: 'toggle_event_header',
+      label:
+        eventControlsExpanded.value && embeddedPanelRef.value?.headerExpanded
+          ? '收起事件概览与进度'
+          : '展开事件概览与进度'
+    },
+    {
+      key: 'toggle_analytics',
+      label: inlineAnalyticsOpen.value ? '收起项目待办分析' : '项目待办分析',
+      active: inlineAnalyticsOpen.value
+    }
+  ]
+
+  if (d && pid) {
+    if (d.can_manage && embeddedWorkspaceTab.value === 'report') {
+      items.push({
+        key: 'ai_draft',
+        label: 'AI 填充报告初稿',
+        dividerBefore: true
+      })
+    }
+    if (d.can_manage && (embeddedWorkspaceTab.value === 'tasks' || d.report_stage === 'published')) {
+      items.push({
+        key: 'ai_tasks',
+        label: 'AI 拆解改进计划 → 待办 & Jira',
+        primary: true,
+        dividerBefore: embeddedWorkspaceTab.value === 'tasks'
+      })
+    }
+    if (embeddedWorkspaceTab.value === 'report' && typeof api.incidentReportExportUrl === 'function') {
+      items.push({
+        key: 'export_docx',
+        label: '导出报告 Word',
+        href: api.incidentReportExportUrl(pid, d.event.id, 'docx'),
+        download: true,
+        dividerBefore: true
+      })
+      items.push({
+        key: 'export_md',
+        label: '导出报告 MD',
+        href: api.incidentReportExportUrl(pid, d.event.id, 'md'),
+        download: true
+      })
+    }
+    if (d.can_manage) {
+      items.push({
+        key: 'toggle_archive',
+        label: embeddedPanelRef.value?.togglingArchive
+          ? '处理中…'
+          : isEmbeddedEventArchived.value
+            ? '取消归档（恢复进行中）'
+            : '归档该事件',
+        disabled: Boolean(embeddedPanelRef.value?.togglingArchive),
+        dividerBefore: true
+      })
+    }
+  }
+
+  items.push(
+    {
+      key: 'summary',
+      label: '查看本场事件摘要',
+      dividerBefore: true
+    },
+    {
+      key: 'scope',
+      label: loadingAllProjectEvents.value
+        ? '加载中…'
+        : showAllProjectEvents.value
+          ? '返回本场事件'
+          : '查看项目全部事件',
+      disabled: loadingAllProjectEvents.value
+    },
+    {
+      key: 'refresh_event',
+      label: '刷新当前事件',
+      dividerBefore: true
+    }
+  )
+  return items
+})
+
+function onEventWorkspaceMoreSelect(key: string) {
+  if (key === 'toggle_controls') {
+    eventControlsExpanded.value = !eventControlsExpanded.value
+  } else if (key === 'toggle_event_header') {
+    if (!eventControlsExpanded.value) {
+      eventControlsExpanded.value = true
+      if (!embeddedPanelRef.value?.headerExpanded) {
+        embeddedPanelRef.value?.toggleHeader?.()
+      }
+    } else {
+      embeddedPanelRef.value?.toggleHeader?.()
+    }
+  } else if (key === 'toggle_analytics') {
+    inlineAnalyticsOpen.value = !inlineAnalyticsOpen.value
+  } else if (key === 'ai_draft') {
+    embeddedReportMode.value = 'edit'
+    void embeddedPanelRef.value?.openAiDraft?.()
+  } else if (key === 'ai_tasks') {
+    embeddedPanelRef.value?.openAiTasks?.()
+  } else if (key === 'toggle_archive') {
+    void embeddedPanelRef.value?.toggleArchive?.()
+  } else if (key === 'summary') {
+    summaryOpen.value = true
+  } else if (key === 'scope') {
+    void toggleShowAllProjectEvents()
+  } else if (key === 'refresh_event') {
+    void embeddedPanelRef.value?.refreshDetail?.()
+  }
 }
 
 const currentUserId = computed(() => store.state.user?.id || '')
@@ -272,6 +474,7 @@ watch(
     eventControlsExpanded.value = false
     summaryOpen.value = false
     embeddedWorkspaceTab.value = 'report'
+    embeddedReportMode.value = 'preview'
     activeEmbeddedEventDetail.value = null
     if (pid && pendingJumpEvent && pendingJumpEvent.pid === pid) {
       const targetEv = pendingJumpEvent.eventId
@@ -294,6 +497,7 @@ watch(activeMeetingEventId, (nextId) => {
     activeEmbeddedEventDetail.value = null
   }
   embeddedWorkspaceTab.value = 'report'
+  embeddedReportMode.value = 'preview'
 })
 
 watch(
@@ -598,7 +802,8 @@ onBeforeUnmount(() => {
   clearScheduledRefreshes()
 })
 
-// Extra milestones fetched so empty / newly created milestones are always visible when !isEnded
+// Live full project milestones & todos fetched when !isEnded so meeting view matches ProjectDetailView 1:1
+const liveProjectDetail = ref<Project | null>(null)
 const extraMilestones = ref<Milestone[]>([])
 let msReqSeq = 0
 const collapsedMs = reactive<Record<number, boolean>>({})
@@ -607,11 +812,29 @@ const msTodoPager = useKeyedPagination(10)
 
 async function loadExtraMilestones(projectId: number) {
   const seq = ++msReqSeq
-  if (isEnded.value || currentProject.value?.group_kind === 'events') {
+  const proj = currentProject.value
+  // 未结束会议拉取实时项目全量数据；已结束旧快照若无 all_todos 也按需补齐历史已完成待办（只读展示）
+  const needsLegacyEndedBackfill = Boolean(isEnded.value && proj && !Array.isArray(proj.all_todos))
+  if ((!needsLegacyEndedBackfill && isEnded.value) || proj?.group_kind === 'events') {
+    liveProjectDetail.value = null
     extraMilestones.value = []
     return
   }
   try {
+    if (typeof api.getProject === 'function') {
+      const full = await api.getProject(projectId)
+      if (
+        isUnmounted ||
+        seq !== msReqSeq ||
+        currentProject.value?.id !== projectId
+      ) {
+        return
+      }
+      liveProjectDetail.value = full || null
+      extraMilestones.value = Array.isArray(full?.milestones) ? full.milestones : []
+      return
+    }
+    if (isEnded.value) return
     const list = await api.listMilestones(projectId)
     if (
       isUnmounted ||
@@ -621,9 +844,10 @@ async function loadExtraMilestones(projectId: number) {
     ) {
       return
     }
+    liveProjectDetail.value = null
     extraMilestones.value = Array.isArray(list) ? list : []
   } catch {
-    // ignore
+    // ignore and keep meeting snapshot fallback
   }
 }
 
@@ -635,6 +859,7 @@ watch(
     }
     syncReportFormFromProject(currentProject.value)
     selectedTodoIds.value = []
+    liveProjectDetail.value = null
     if (pid) {
       loadExtraMilestones(pid)
     } else {
@@ -908,24 +1133,114 @@ function discardDraftAndLoadLatest() {
   store.toast('已放弃草稿并加载最新版汇报', 'info')
 }
 
-// Todo scope filter ("全部待办" / "仅看我的待办")
-const todoScope = ref<'all' | 'mine'>('all')
-const allProjectTodos = computed(() => currentProject.value?.todos || [])
-const myProjectTodosCount = computed(
-  () => allProjectTodos.value.filter((t) => t.assignee === currentUserId.value).length
-)
-const visibleProjectTodos = computed(() =>
-  todoScope.value === 'mine'
-    ? allProjectTodos.value.filter((t) => t.assignee === currentUserId.value)
-    : allProjectTodos.value
-)
+// Todo scope filter & search (aligned with ProjectDetailView: 全部 / 未完成 / 已完成 / 我的 + 搜索)
+type ReporterTodoScope = 'all' | 'open' | 'done' | 'mine'
+const todoScope = ref<ReporterTodoScope>('all')
+const todoKeyword = ref('')
+const expandedTodoExtraIds = ref<Set<number>>(new Set())
 
-// Merged milestones & todos grouping
+const TODO_EXTRA_FIELD_DEFS = [
+  { key: 'description', label: '待办说明' },
+  { key: 'progress', label: '当前进展' },
+  { key: 'outcome', label: '交付成果' },
+  { key: 'impact', label: '影响评估' },
+  { key: 'next_steps', label: '后续推进' }
+] as const
+
+function todoExtraEntries(todo: Todo): Array<{ key: string; label: string; value: string }> {
+  const out: Array<{ key: string; label: string; value: string }> = []
+  for (const def of TODO_EXTRA_FIELD_DEFS) {
+    const val = (todo[def.key] || '').trim()
+    if (val) out.push({ key: def.key, label: def.label, value: val })
+  }
+  return out
+}
+
+function hasTodoDetails(todo: Todo): boolean {
+  return todoExtraEntries(todo).length > 0
+}
+
+function toggleTodoExtra(todoId: number) {
+  const next = new Set(expandedTodoExtraIds.value)
+  if (next.has(todoId)) next.delete(todoId)
+  else next.add(todoId)
+  expandedTodoExtraIds.value = next
+}
+
+function isTodoExtraExpanded(todoId: number): boolean {
+  return expandedTodoExtraIds.value.has(todoId)
+}
+
+function compareProjectTodos(a: Todo, b: Todo) {
+  if (a.status === 'done' && b.status === 'done') {
+    const ca = a.completed_at || ''
+    const cb = b.completed_at || ''
+    return ca === cb ? b.id - a.id : ca < cb ? 1 : -1
+  }
+  if (a.status === 'done') return 1
+  if (b.status === 'done') return -1
+  const p = priorityWeight(a.priority) - priorityWeight(b.priority)
+  if (p !== 0) return p
+  const ea = a.end_date || '9999-99-99'
+  const eb = b.end_date || '9999-99-99'
+  return ea === eb ? a.id - b.id : ea < eb ? -1 : 1
+}
+
+const allProjectTodos = computed<Todo[]>(() => {
+  const proj = currentProject.value
+  if (!proj) return []
+  if (
+    !isEnded.value &&
+    liveProjectDetail.value &&
+    liveProjectDetail.value.id === proj.id &&
+    Array.isArray(liveProjectDetail.value.todos)
+  ) {
+    return liveProjectDetail.value.todos
+  }
+  if (Array.isArray(proj.all_todos)) {
+    return proj.all_todos
+  }
+  // 兼容旧版已结束快照：保留冻结待办状态，同时补齐未收入快照的历史已完成/周期外待办
+  if (
+    isEnded.value &&
+    liveProjectDetail.value &&
+    liveProjectDetail.value.id === proj.id &&
+    Array.isArray(liveProjectDetail.value.todos)
+  ) {
+    const base = proj.todos || []
+    const baseIds = new Set(base.map((t) => t.id))
+    const extras = liveProjectDetail.value.todos.filter((t) => !baseIds.has(t.id))
+    return [...base, ...extras]
+  }
+  return proj.todos || []
+})
+
+const displayProjectStats = computed(() => {
+  const list = allProjectTodos.value
+  const total = list.length
+  const done = list.filter((t) => t.status === 'done').length
+  const open = total - done
+  const overdue = list.filter((t) => t.status !== 'done' && t.overdue).length
+  const blocked = list.filter((t) => t.status !== 'done' && Boolean(t.block_reason)).length
+  return {
+    total,
+    done,
+    open,
+    overdue,
+    blocked,
+    rate: calcRate(done, total)
+  }
+})
+
+// Merged milestones & todos grouping (aligned with ProjectDetailView)
 interface MilestoneGroup {
   milestone: Milestone
+  seq: number
   todos: Todo[]
+  totalCount: number
   doneCount: number
   overdueCount: number
+  rate: number | null
 }
 
 const allMilestoneGroups = computed<MilestoneGroup[]>(() => {
@@ -933,13 +1248,14 @@ const allMilestoneGroups = computed<MilestoneGroup[]>(() => {
   if (!proj) return []
 
   const msMap = new Map<number, Milestone>()
-  for (const ms of proj.milestones || []) {
+  const baseMilestones = Array.isArray(proj.all_milestones) ? proj.all_milestones : proj.milestones || []
+  for (const ms of baseMilestones) {
     msMap.set(ms.id, ms)
   }
-  if (!isEnded.value) {
+  if (!isEnded.value || !Array.isArray(proj.all_milestones)) {
     for (const ms of extraMilestones.value) {
       const existing = msMap.get(ms.id)
-      // Prefer latest version from extraMilestones while keeping stats if present
+      // Prefer latest version & description from live project detail
       msMap.set(ms.id, existing ? { ...existing, ...ms } : ms)
     }
   }
@@ -948,25 +1264,35 @@ const allMilestoneGroups = computed<MilestoneGroup[]>(() => {
     (a, b) => a.order - b.order || a.id - b.id
   )
   const todosByMs = new Map<number, Todo[]>()
-  for (const t of proj.todos || []) {
+  for (const t of allProjectTodos.value) {
     const bucket = todosByMs.get(t.milestone_id) || []
     bucket.push(t)
     todosByMs.set(t.milestone_id, bucket)
   }
+  for (const list of todosByMs.values()) {
+    list.sort(compareProjectTodos)
+  }
 
-  const groups: MilestoneGroup[] = ordered.map((ms) => {
+  const groups: MilestoneGroup[] = ordered.map((ms, idx) => {
     const list = todosByMs.get(ms.id) || []
     todosByMs.delete(ms.id)
+    const doneCount = list.filter((t) => t.status === 'done').length
+    const overdueCount = list.filter((t) => t.status !== 'done' && t.overdue).length
     return {
       milestone: ms,
+      seq: idx + 1,
       todos: list,
-      doneCount: list.filter((t) => t.status === 'done').length,
-      overdueCount: list.filter((t) => t.status !== 'done' && t.overdue).length
+      totalCount: list.length,
+      doneCount,
+      overdueCount,
+      rate: calcRate(doneCount, list.length)
     }
   })
 
   // Fallback group for any orphan todos in snapshot
   for (const [msId, list] of todosByMs.entries()) {
+    const doneCount = list.filter((t) => t.status === 'done').length
+    const overdueCount = list.filter((t) => t.status !== 'done' && t.overdue).length
     groups.push({
       milestone: {
         id: msId,
@@ -979,43 +1305,204 @@ const allMilestoneGroups = computed<MilestoneGroup[]>(() => {
         end_date: null,
         version: 1
       },
+      seq: groups.length + 1,
       todos: list,
-      doneCount: list.filter((t) => t.status === 'done').length,
-      overdueCount: list.filter((t) => t.status !== 'done' && t.overdue).length
+      totalCount: list.length,
+      doneCount,
+      overdueCount,
+      rate: calcRate(doneCount, list.length)
     })
   }
 
   return groups
 })
 
+const milestoneTitleMap = computed(
+  () => new Map(allMilestoneGroups.value.map((g) => [g.milestone.id, g.milestone.title]))
+)
+
+const normalizedTodoKeyword = computed(() => todoKeyword.value.trim().toLowerCase())
+
+const searchedProjectTodos = computed<Todo[]>(() => {
+  const kw = normalizedTodoKeyword.value
+  if (!kw) return allProjectTodos.value
+  return allProjectTodos.value.filter((t) =>
+    [
+      t.title,
+      t.jira_key,
+      t.assignee,
+      store.personName(t.assignee),
+      milestoneTitleMap.value.get(t.milestone_id)
+    ].some((v) => v?.toLowerCase().includes(kw))
+  )
+})
+
+const reporterTodoScopes = computed(() => {
+  const list = searchedProjectTodos.value
+  const total = list.length
+  const done = list.filter((t) => t.status === 'done').length
+  const mine = list.filter((t) => t.assignee === currentUserId.value).length
+  return [
+    { key: 'all' as const, label: '全部', count: total },
+    { key: 'open' as const, label: '未完成', count: total - done },
+    { key: 'done' as const, label: '已完成', count: done },
+    { key: 'mine' as const, label: '我的', count: mine }
+  ]
+})
+
+const visibleProjectTodos = computed<Todo[]>(() => {
+  const list = searchedProjectTodos.value
+  if (todoScope.value === 'open') return list.filter((t) => t.status !== 'done')
+  if (todoScope.value === 'done') return list.filter((t) => t.status === 'done')
+  if (todoScope.value === 'mine') return list.filter((t) => t.assignee === currentUserId.value)
+  return list
+})
+
+const hasTodoFilters = computed(
+  () => Boolean(normalizedTodoKeyword.value) || todoScope.value !== 'all'
+)
+
+function resetTodoFilters() {
+  todoScope.value = 'all'
+  todoKeyword.value = ''
+}
+
 const milestoneGroups = computed<MilestoneGroup[]>(() => {
-  if (todoScope.value === 'all') return allMilestoneGroups.value
-  const uid = currentUserId.value
+  if (!hasTodoFilters.value) return allMilestoneGroups.value
+  const visibleIds = new Set(visibleProjectTodos.value.map((t) => t.id))
   const filtered: MilestoneGroup[] = []
   for (const grp of allMilestoneGroups.value) {
-    const mine = grp.todos.filter((t) => t.assignee === uid)
-    if (mine.length > 0) {
+    const matched = grp.todos.filter((t) => visibleIds.has(t.id))
+    if (matched.length > 0) {
       filtered.push({
-        milestone: grp.milestone,
-        todos: mine,
-        doneCount: mine.filter((t) => t.status === 'done').length,
-        overdueCount: mine.filter((t) => t.status !== 'done' && t.overdue).length
+        ...grp,
+        todos: matched
       })
     }
   }
   return filtered
 })
 
-const milestonePager = useClientPagination(milestoneGroups, 6)
+const allMilestonesCollapsed = computed(
+  () =>
+    milestoneGroups.value.length > 0 &&
+    milestoneGroups.value.every((g) => Boolean(collapsedMs[g.milestone.id]))
+)
 
-watch(todoScope, () => {
+function toggleAllMilestonesCollapse() {
+  const nextCollapsed = !allMilestonesCollapsed.value
+  for (const g of milestoneGroups.value) {
+    collapsedMs[g.milestone.id] = nextCollapsed
+  }
+}
+
+const visibleTodosWithDetails = computed(() =>
+  visibleProjectTodos.value.filter((t) => hasTodoDetails(t))
+)
+
+const allTodoDetailsExpanded = computed(
+  () =>
+    visibleTodosWithDetails.value.length > 0 &&
+    visibleTodosWithDetails.value.every((t) => expandedTodoExtraIds.value.has(t.id))
+)
+
+function toggleAllTodoDetails() {
+  if (allTodoDetailsExpanded.value) {
+    expandedTodoExtraIds.value = new Set()
+  } else {
+    expandedTodoExtraIds.value = new Set(visibleTodosWithDetails.value.map((t) => t.id))
+  }
+}
+
+const msToolbarMoreItems = computed<DropdownMenuItem[]>(() => {
+  const items: DropdownMenuItem[] = []
+  if (!isEnded.value && canCreateMs.value && allMilestoneGroups.value.length > 0) {
+    items.push({ key: 'add_ms', label: '+ 新增里程碑' })
+  }
+  if (milestoneGroups.value.length > 0) {
+    items.push({
+      key: 'toggle_collapse',
+      label: allMilestonesCollapsed.value ? '展开全部里程碑' : '收起全部里程碑',
+      dividerBefore: items.length > 0
+    })
+  }
+  if (visibleTodosWithDetails.value.length > 0) {
+    items.push({
+      key: 'toggle_details',
+      label: allTodoDetailsExpanded.value ? '收起全部进展详情' : '展开全部进展详情'
+    })
+  }
+  if (hasTodoFilters.value) {
+    items.push({ key: 'reset_filters', label: '重置待办筛选', dividerBefore: items.length > 0 })
+  }
+  return items
+})
+
+function onMsToolbarMoreSelect(key: string) {
+  if (key === 'add_ms') openAddMilestone()
+  else if (key === 'toggle_collapse') toggleAllMilestonesCollapse()
+  else if (key === 'toggle_details') toggleAllTodoDetails()
+  else if (key === 'reset_filters') resetTodoFilters()
+}
+
+function milestoneTableColspan(grp: MilestoneGroup): number {
+  return (
+    6 +
+    (hasAnyBatchableTodoInMilestone(grp) ? 1 : 0) +
+    (hasAnyTodoActionInMilestone(grp) ? 1 : 0)
+  )
+}
+
+function hasAnyBatchableTodoInMilestone(grp: MilestoneGroup): boolean {
+  return !isEnded.value && grp.todos.some((t) => canSelectJira(t))
+}
+
+function isMilestoneAllSelected(grp: MilestoneGroup): boolean {
+  const selectable = grp.todos.filter(canSelectJira)
+  if (selectable.length === 0) return false
+  return selectable.every((t) => selectedTodoIds.value.includes(t.id))
+}
+
+function isMilestonePartiallySelected(grp: MilestoneGroup): boolean {
+  const selectable = grp.todos.filter(canSelectJira)
+  if (selectable.length === 0) return false
+  const cnt = selectable.filter((t) => selectedTodoIds.value.includes(t.id)).length
+  return cnt > 0 && cnt < selectable.length
+}
+
+function toggleSelectMilestoneAll(grp: MilestoneGroup, checked: boolean) {
+  const selectable = grp.todos.filter(canSelectJira)
+  const next = new Set(selectedTodoIds.value)
+  for (const t of selectable) {
+    if (checked) next.add(t.id)
+    else next.delete(t.id)
+  }
+  selectedTodoIds.value = Array.from(next)
+}
+
+function hasAnyTodoActionInMilestone(grp: MilestoneGroup): boolean {
+  if (isEnded.value) return false
+  return grp.todos.some((t) => canCompleteTodo(t) || canEditTodo(t) || canDeleteTodo(t))
+}
+
+const milestonePager = useClientPagination(milestoneGroups, 8)
+
+watch([todoScope, normalizedTodoKeyword], () => {
   milestonePager.resetPage()
   msTodoPager.reset()
+  if (hasTodoFilters.value) {
+    for (const g of allMilestoneGroups.value) {
+      collapsedMs[g.milestone.id] = false
+    }
+  }
 })
 
 watch(
   () => currentProject.value?.id,
   () => {
+    todoScope.value = 'all'
+    todoKeyword.value = ''
+    expandedTodoExtraIds.value = new Set()
     milestonePager.resetPage()
     msTodoPager.reset()
   }
@@ -1321,6 +1808,7 @@ watch(isEnded, (ended) => {
     summaryOpen.value = false
     allProjectEvents.value = []
     activeEmbeddedEventDetail.value = null
+    liveProjectDetail.value = null
     extraMilestones.value = []
     selectedTodoIds.value = []
     closeAllWriteModals()
@@ -1896,12 +2384,25 @@ defineExpose({
     </div>
 
     <template v-else>
-      <div class="reporter-layout">
-        <!-- 左侧议程项目列表（分页 + 切换项目自动定位页码） -->
-        <aside class="reporter-sidebar panel">
+      <div class="reporter-layout" :class="{ 'is-sidebar-hidden': agendaSidebarCollapsed }">
+        <!-- 左侧可隐藏议程项目栏（事件项目下方支持下拉展开事件 1, 2, 3） -->
+        <aside v-if="!agendaSidebarCollapsed" class="reporter-sidebar panel">
           <div class="sidebar-hd">
-            <h3 class="t-h3">议程项目（{{ projects.length }}）</h3>
-            <span class="t-xs t-3">翻页保留草稿</span>
+            <div class="flex items-center gap-1">
+              <h3 class="t-h3">议程项目（{{ projects.length }}）</h3>
+              <span class="mr-bubble-host" tabindex="0" aria-label="草稿说明">
+                <span class="mr-hint-icon" aria-hidden="true">ⓘ</span>
+                <span class="mr-hover-bubble" role="tooltip">翻页或切换事件时自动保留未保存草稿</span>
+              </span>
+            </div>
+            <button
+              type="button"
+              class="btn btn-sm btn-ghost sidebar-hide-btn"
+              title="收起议程项目栏，扩大汇报视野"
+              @click="agendaSidebarCollapsed = true"
+            >
+              ‹ 收起
+            </button>
           </div>
 
           <input
@@ -1916,47 +2417,110 @@ defineExpose({
           </div>
 
           <div v-else class="sidebar-list">
-            <button
+            <div
               v-for="entry in projectPager.items.value"
               :key="entry.project.id"
-              type="button"
-              class="sidebar-item"
-              :class="{ active: entry.project.id === currentProject.id }"
-              @click="selectSidebarProject(entry.project.id)"
+              class="sidebar-item-group"
             >
-              <div class="sidebar-item-top">
-                <span class="t-num t-xs t-3">{{ entry.agendaIndex + 1 }}.</span>
-                <span class="sidebar-item-name ellipsis" :title="entry.project.name">
-                  {{ entry.project.name }}
-                </span>
-              </div>
-              <div class="sidebar-item-meta">
-                <span class="t-xs t-3 ellipsis">{{ store.personName(entry.project.reporter) }}</span>
-                <div class="flex items-center gap-1">
-                  <span
-                    v-if="
-                      meeting.current_project_id === entry.project.id &&
-                      (meeting.status === 'live' || meeting.status === 'locked')
-                    "
-                    class="tag tag-processing sidebar-mini-tag"
-                  >
-                    投屏中
+              <button
+                type="button"
+                class="sidebar-item"
+                :class="{ active: entry.project.id === currentProject.id }"
+                @click="selectSidebarProject(entry.project.id)"
+              >
+                <div class="sidebar-item-top">
+                  <span class="t-num t-xs t-3">{{ entry.agendaIndex + 1 }}.</span>
+                  <span class="sidebar-item-name ellipsis" :title="entry.project.name">
+                    {{ entry.project.name }}
                   </span>
                   <span
-                    v-if="(entry.project.stats?.overdue ?? 0) > 0"
-                    class="tag tag-error sidebar-mini-tag"
+                    v-if="entry.project.group_kind === 'events'"
+                    class="sidebar-ev-caret"
+                    :class="{ open: expandedEventProjects.has(entry.project.id) }"
+                    :title="expandedEventProjects.has(entry.project.id) ? '收起子事件列表' : '展开子事件列表'"
+                    @click.stop="toggleEventProjectDropdown(entry.project.id)"
                   >
-                    逾{{ entry.project.stats.overdue }}
-                  </span>
-                  <span
-                    class="tag sidebar-mini-tag"
-                    :class="entry.project.report?.submitted ? 'tag-success' : 'tag-default'"
-                  >
-                    {{ entry.project.report?.submitted ? '已就绪' : '未提交' }}
+                    {{ eventsForAgendaProject(entry.project).length }}起 {{ expandedEventProjects.has(entry.project.id) ? '▾' : '▸' }}
                   </span>
                 </div>
+                <div class="sidebar-item-meta">
+                  <span class="t-xs t-3 ellipsis">{{ store.personName(entry.project.reporter) }}</span>
+                  <div class="flex items-center gap-1">
+                    <span
+                      v-if="(entry.project.stats?.overdue ?? 0) > 0"
+                      class="tag tag-error sidebar-mini-tag"
+                    >
+                      逾{{ entry.project.stats.overdue }}
+                    </span>
+                    <span
+                      class="tag sidebar-mini-tag"
+                      :class="entry.project.report?.submitted ? 'tag-success' : 'tag-default'"
+                    >
+                      {{ entry.project.report?.submitted ? '已就绪' : '未提交' }}
+                    </span>
+                  </div>
+                </div>
+              </button>
+
+              <!-- 事件大项目下的可下拉子事件列表（事件 1, 2, 3…） -->
+              <div
+                v-if="entry.project.group_kind === 'events' && expandedEventProjects.has(entry.project.id)"
+                class="sidebar-event-dropdown"
+              >
+                <div
+                  v-if="entry.project.id === currentProject.id && !isEnded"
+                  class="sidebar-ev-dd-hd"
+                >
+                  <span class="t-xs t-3">
+                    {{ showAllProjectEvents ? '项目全部事件' : '本场事件' }} ({{ eventsForAgendaProject(entry.project).length }})
+                  </span>
+                  <button
+                    type="button"
+                    class="sidebar-ev-scope-btn"
+                    :disabled="loadingAllProjectEvents"
+                    @click="toggleShowAllProjectEvents"
+                  >
+                    {{ loadingAllProjectEvents ? '加载中…' : showAllProjectEvents ? '仅本场' : '全部事件' }}
+                  </button>
+                </div>
+
+                <div v-if="eventsForAgendaProject(entry.project).length === 0" class="t-xs t-3 sidebar-ev-empty">
+                  暂无事件
+                </div>
+                <div v-else class="sidebar-ev-list" role="group" aria-label="子事件切换列表">
+                  <button
+                    v-for="(ev, evIdx) in eventsForAgendaProject(entry.project)"
+                    :key="ev.id"
+                    type="button"
+                    class="sidebar-ev-row"
+                    :class="{ active: entry.project.id === currentProject.id && activeMeetingEventId === ev.id }"
+                    :title="ev.title"
+                    @click="selectSidebarEvent(entry.project.id, ev.id)"
+                  >
+                    <span class="t-num sidebar-ev-idx">{{ evIdx + 1 }}.</span>
+                    <span
+                      v-if="ev.level"
+                      class="sidebar-ev-lv"
+                      :class="{ severe: ['P1', 'P2'].includes(ev.level) }"
+                    >
+                      {{ ev.level }}
+                    </span>
+                    <span class="sidebar-ev-title ellipsis">
+                      <span class="sidebar-ev-no t-num">{{ ev.jira_key || `INC-${ev.id}` }}</span>
+                      {{ ev.title }}
+                    </span>
+                    <span
+                      v-if="ev.event_status === 'archived' || ev.archived_at"
+                      class="sidebar-ev-arch"
+                    >
+                      归档
+                    </span>
+                    <span v-if="ev.overdue > 0" class="sidebar-ev-late t-num">逾{{ ev.overdue }}</span>
+                    <span class="sidebar-ev-cnt t-num">{{ ev.done }}/{{ ev.total }}</span>
+                  </button>
+                </div>
               </div>
-            </button>
+            </div>
           </div>
 
           <CompactPagination
@@ -1969,15 +2533,19 @@ defineExpose({
         </aside>
 
         <div class="reporter-main">
-          <!-- 进行中主持人临时协作提示条 -->
-          <div v-if="isLiveHostTempMode" class="live-host-banner">
-            <template v-if="currentProject.group_kind === 'events'">会中可编辑本项目汇报，进入事件详情后可为已有整改待办代建 Jira。</template>
-            <template v-else>会中可编辑汇报、新增里程碑、新建或转交待办，也可为项目成员代建 Jira。</template>
-          </div>
-
           <!-- 顶部汇报项目切换条 -->
           <div class="reporter-nav">
             <div class="reporter-nav-row">
+              <button
+                v-if="agendaSidebarCollapsed"
+                type="button"
+                class="btn btn-sm"
+                title="展开左侧议程项目列表"
+                @click="agendaSidebarCollapsed = false"
+              >
+                ☰ 议程 ({{ projects.length }})
+              </button>
+
               <button
                 type="button"
                 class="btn btn-sm"
@@ -1999,29 +2567,6 @@ defineExpose({
                     {{ idx + 1 }}. {{ p.name }}（{{ store.personName(p.reporter) }}）
                   </option>
                 </select>
-              </div>
-
-              <div class="flex items-center gap-2" style="margin-left: auto">
-                <template v-if="canControlBroadcast">
-                  <button
-                    v-if="isCurrentProjectPresenting"
-                    type="button"
-                    class="btn btn-sm btn-presented"
-                    disabled
-                  >
-                    当前已投屏
-                  </button>
-                  <button
-                    v-else
-                    type="button"
-                    class="btn btn-sm btn-primary"
-                    :disabled="broadcastingProjectId === currentProject.id"
-                    @click="emit('present-project', currentProject.id)"
-                  >
-                    {{ broadcastingProjectId === currentProject.id ? '投屏中…' : '投屏此项目' }}
-                  </button>
-                </template>
-
                 <button
                   type="button"
                   class="btn btn-sm"
@@ -2030,6 +2575,33 @@ defineExpose({
                 >
                   下一项 ›
                 </button>
+                <span
+                  v-if="isLiveHostTempMode"
+                  class="mr-bubble-host"
+                  tabindex="0"
+                  aria-label="主持人协作说明"
+                >
+                  <span class="mr-hint-icon" aria-hidden="true">ⓘ</span>
+                  <span class="mr-hover-bubble" role="tooltip">
+                    <template v-if="currentProject.group_kind === 'events'">会中可编辑本项目汇报，进入事件详情后可为已有整改待办代建 Jira。</template>
+                    <template v-else>会中可编辑汇报、新增里程碑、新建或转交待办，也可为项目成员代建 Jira。</template>
+                  </span>
+                </span>
+              </div>
+
+              <div
+                v-if="projectNavMoreItems.length > 0"
+                class="flex items-center gap-2"
+                style="margin-left: auto"
+              >
+                <ActionDropdown
+                  label="项目工具"
+                  :items="projectNavMoreItems"
+                  align="right"
+                  stealth
+                  title="展开或收起项目待办分析"
+                  @select="onProjectNavMoreSelect"
+                />
               </div>
             </div>
           </div>
@@ -2066,39 +2638,28 @@ defineExpose({
         </div>
         <template v-else>
         <div class="pinfo-item">
-          <span class="lbl">完成率（{{ currentProject.stats.done }}/{{ currentProject.stats.total }}）</span>
+          <span class="lbl">完成率（{{ displayProjectStats.done }}/{{ displayProjectStats.total }}）</span>
           <div class="mt-1">
-            <ProgressBar :rate="projectRate" />
+            <ProgressBar :rate="displayProjectStats.rate" />
           </div>
         </div>
         <div class="pinfo-item">
           <span class="lbl">逾期</span>
-          <b :style="{ color: currentProject.stats.overdue > 0 ? 'var(--error)' : 'var(--text-1)' }">
-            {{ currentProject.stats.overdue }} 条
+          <b :style="{ color: displayProjectStats.overdue > 0 ? 'var(--error)' : 'var(--text-1)' }">
+            {{ displayProjectStats.overdue }} 条
           </b>
         </div>
         <div class="pinfo-item">
           <span class="lbl">阻塞</span>
           <b
             :style="{
-              color: currentProject.stats.blocked > 0 ? 'var(--warning-text)' : 'var(--text-1)'
+              color: displayProjectStats.blocked > 0 ? 'var(--warning-text)' : 'var(--text-1)'
             }"
           >
-            {{ currentProject.stats.blocked }} 条
+            {{ displayProjectStats.blocked }} 条
           </b>
         </div>
         </template>
-        <div v-if="!isEnded" style="margin-left: auto; align-self: center; display: flex; align-items: center; gap: 8px">
-          <button
-            type="button"
-            class="btn btn-sm"
-            :class="{ 'btn-primary': inlineAnalyticsOpen }"
-            :aria-expanded="inlineAnalyticsOpen"
-            @click="inlineAnalyticsOpen = !inlineAnalyticsOpen"
-          >
-            {{ inlineAnalyticsOpen ? '收起项目分析 ▴' : '项目待办分析 ▾' }}
-          </button>
-        </div>
       </div>
 
       <!-- 会中原地展开项目待办管理分析（无需跳转到项目页） -->
@@ -2106,45 +2667,97 @@ defineExpose({
         <ProjectSingleAnalyticsPanel :project="currentProject" compact />
       </div>
 
-      <!-- 事件导航与评审工具分别控制。每次只加载当前报告。 -->
+      <!-- 事件导航已移至左侧议程事件大项目下方下拉展示；右侧仅保留紧凑单行工具栏 -->
       <section v-if="currentProject.group_kind === 'events'" class="panel mb-4 meeting-event-workspace">
         <template v-if="!isEnded && eventWorkspaceMode === 'workspace'">
-          <MeetingEventSwitch
-            :key="currentProject.id"
-            :events="switchableEvents"
-            :selected="activeMeetingEventId"
-            :busy="loadingAllProjectEvents"
-            :invalid="Boolean(currentProject.event_selection_invalid)"
-            :in-project="showAllProjectEvents"
-            @scope="toggleShowAllProjectEvents"
-            @summary="summaryOpen = true"
-            @select="selectMeetingEvent"
-          />
           <div v-if="!switchableEvents.length && !activeMeetingEventId" class="empty">
             {{ showAllProjectEvents ? '该项目暂无可选事件。' : '本场暂无事件，可查看项目全部事件。' }}
+            <button
+              v-if="!showAllProjectEvents"
+              type="button"
+              class="btn btn-sm mt-2"
+              :disabled="loadingAllProjectEvents"
+              @click="toggleShowAllProjectEvents"
+            >
+              {{ loadingAllProjectEvents ? '加载中…' : '查看项目全部事件' }}
+            </button>
           </div>
           <div v-else-if="activeMeetingEventId">
             <p v-if="!activeMeetingEventSummary" role="status" class="t-warning">
               当前事件已不在列表中，请先保留未保存的内容。
             </p>
             <div class="mew-controls">
-              <div class="mew-tabs" role="group" aria-label="当前事件内容">
-                <button type="button" :aria-pressed="embeddedWorkspaceTab === 'report'"
-                        @click="embeddedWorkspaceTab = 'report'">事件报告</button>
-                <button type="button" :aria-pressed="embeddedWorkspaceTab === 'tasks'"
-                        @click="embeddedWorkspaceTab = 'tasks'">整改待办
-                  <span class="t-num">{{ activeEmbeddedEventDetail
-                    ? activeEmbeddedEventDetail.tasks.filter(t => t.done).length + '/' + activeEmbeddedEventDetail.tasks.length
-                    : (activeMeetingEventSummary?.done ?? 0) + '/' + (activeMeetingEventSummary?.total ?? 0) }}</span>
-                </button>
+              <div class="flex items-center gap-2 flex-wrap" style="min-width: 0">
+                <div class="mew-tabs" role="group" aria-label="当前事件内容">
+                  <button type="button" :aria-pressed="embeddedWorkspaceTab === 'report'"
+                          @click="embeddedWorkspaceTab = 'report'">事件报告</button>
+                  <button type="button" :aria-pressed="embeddedWorkspaceTab === 'tasks'"
+                          @click="embeddedWorkspaceTab = 'tasks'">整改待办
+                    <span class="t-num">{{ activeEmbeddedEventDetail
+                      ? activeEmbeddedEventDetail.tasks.filter(t => t.done).length + '/' + activeEmbeddedEventDetail.tasks.length
+                      : (activeMeetingEventSummary?.done ?? 0) + '/' + (activeMeetingEventSummary?.total ?? 0) }}</span>
+                  </button>
+                </div>
+                <select
+                  v-if="agendaSidebarCollapsed && switchableEvents.length > 1"
+                  class="select select-compact mew-collapsed-ev-select"
+                  :value="activeMeetingEventId"
+                  aria-label="切换当前事件"
+                  @change="selectMeetingEvent(Number(($event.target as HTMLSelectElement).value))"
+                >
+                  <option v-for="(ev, idx) in switchableEvents" :key="ev.id" :value="ev.id">
+                    {{ idx + 1 }}. {{ ev.jira_key || `INC-${ev.id}` }} {{ ev.title }}
+                  </option>
+                </select>
+                <span
+                  class="tag"
+                  :class="isEmbeddedEventArchived ? 'tag-default mew-archived-tag' : 'tag-success'"
+                >
+                  {{ isEmbeddedEventArchived ? '已归档' : '进行中' }}
+                </span>
+                <span v-if="currentProject.event_selection_invalid && !showAllProjectEvents" class="tag tag-warning">
+                  原指定事件已失效
+                </span>
               </div>
               <div class="flex items-center gap-2">
                 <span v-if="embeddedPanelRef?.hasUnsavedDraft?.()" class="tag tag-warning">有未保存修改</span>
-                <button type="button" class="btn btn-sm" :aria-expanded="eventControlsExpanded"
-                        :class="{ 'btn-primary':eventControlsExpanded }"
-                        @click="eventControlsExpanded = !eventControlsExpanded">
-                  {{ eventControlsExpanded ? '收起评审工具 ▴' : '评审工具 ▾' }}
-                </button>
+                <div
+                  v-if="embeddedWorkspaceTab === 'report'"
+                  class="mew-report-mode-switch"
+                  role="tablist"
+                  aria-label="事件报告编辑与正式预览切换"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    class="mew-report-mode-btn"
+                    :class="{ active: embeddedReportMode === 'edit' }"
+                    :aria-selected="embeddedReportMode === 'edit'"
+                    :disabled="Boolean(activeEmbeddedEventDetail && !activeEmbeddedEventDetail.can_manage)"
+                    :title="activeEmbeddedEventDetail && !activeEmbeddedEventDetail.can_manage ? '当前账号对该事件报告只读' : '切换到编辑报告模式'"
+                    @click="embeddedReportMode = 'edit'"
+                  >
+                    <span aria-hidden="true">✎</span> 编辑报告
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    class="mew-report-mode-btn"
+                    :class="{ active: embeddedReportMode === 'preview' }"
+                    :aria-selected="embeddedReportMode === 'preview'"
+                    @click="embeddedReportMode = 'preview'"
+                  >
+                    <span aria-hidden="true">📄</span> 正式预览
+                  </button>
+                </div>
+                <ActionDropdown
+                  label="事件与报告工具"
+                  :items="eventWorkspaceMoreItems"
+                  align="right"
+                  stealth
+                  title="流程图与质量测评、项目分析、导出、事件归档或切换全部事件"
+                  @select="onEventWorkspaceMoreSelect"
+                />
               </div>
             </div>
             <ProjectEventRemediationPanel
@@ -2155,7 +2768,9 @@ defineExpose({
               :live-meeting="meeting.status === 'live' ? meeting : null"
               :refresh-project="refreshEventWorkspace"
               :compact-chrome="!eventControlsExpanded"
+              :hide-detail-action-menu="true"
               v-model:workspace-tab="embeddedWorkspaceTab"
+              v-model:report-mode="embeddedReportMode"
               embedded
               @detail-loaded="onEmbeddedEventDetailLoaded"
               @select-event="handleEmbeddedSelectEvent"
@@ -2203,8 +2818,11 @@ defineExpose({
             >
               从项目总结导入
             </button>
-            <span v-if="!canEditReport && !isEnded" class="t-xs t-3">
-              仅系统管理员、参与本项目的 SRE 和汇报人（{{ store.personName(currentProject.reporter) }}）可编辑。会议进行中，主持人也可编辑。
+            <span v-if="!canEditReport && !isEnded" class="mr-bubble-host" tabindex="0" aria-label="编辑权限说明">
+              <span class="mr-hint-icon" aria-hidden="true">ⓘ</span>
+              <span class="mr-hover-bubble mr-hover-right" role="tooltip">
+                仅系统管理员、参与本项目的 SRE 和汇报人（{{ store.personName(currentProject.reporter) }}）可编辑。会议进行中，主持人也可编辑。
+              </span>
             </span>
           </div>
         </div>
@@ -2379,329 +2997,395 @@ defineExpose({
         />
       </div>
 
-      <!-- 结会快照保留已有的里程碑记录 -->
-      <div v-if="currentProject.group_kind !== 'events' || (isEnded && (currentProject.milestones?.length || currentProject.todos?.length))" class="panel" style="padding: 0; overflow: hidden">
-        <div class="ms-toolbar">
-          <div class="flex items-center gap-3" style="flex-wrap: wrap">
-            <h3 class="t-h3">里程碑与待办</h3>
-            <div class="chip-group" role="tablist" aria-label="待办归属筛选">
-              <button
-                type="button"
-                role="tab"
-                class="chip"
-                :class="{ active: todoScope === 'all' }"
-                :aria-selected="todoScope === 'all'"
-                @click="todoScope = 'all'"
-              >
-                <span>全部待办</span>
-                <span class="cnt">{{ allProjectTodos.length }}</span>
-              </button>
-              <button
-                type="button"
-                role="tab"
-                class="chip"
-                :class="{ active: todoScope === 'mine' }"
-                :aria-selected="todoScope === 'mine'"
-                @click="todoScope = 'mine'"
-              >
-                <span>仅看我的待办</span>
-                <span class="cnt">{{ myProjectTodosCount }}</span>
-              </button>
-            </div>
-            <label
-              v-if="!isEnded && selectableJiraTodos.length > 0"
-              class="t-xs t-2 flex items-center gap-1"
-              style="cursor: pointer"
-            >
+      <!-- 里程碑与待办（与《项目管理》项目详情页里程碑与待办视图完全对齐；结会快照保留只读历史记录） -->
+      <div
+        v-if="currentProject.group_kind !== 'events' || (isEnded && (currentProject.milestones?.length || currentProject.todos?.length))"
+        class="reporter-ms-wrap"
+      >
+        <div class="ms-toolbar-surface">
+          <div class="ms-toolbar-row">
+            <div class="todo-filters">
+              <div class="todo-scopes" role="group" aria-label="待办状态筛选">
+                <button
+                  v-for="sc in reporterTodoScopes"
+                  :key="sc.key"
+                  type="button"
+                  :aria-pressed="todoScope === sc.key"
+                  @click="todoScope = sc.key"
+                >
+                  {{ sc.label }} <span class="t-num">{{ sc.count }}</span>
+                </button>
+              </div>
               <input
-                type="checkbox"
-                :checked="allTodosSelected"
-                @change="toggleSelectAllTodos(($event.target as HTMLInputElement).checked)"
+                v-model="todoKeyword"
+                type="search"
+                class="input input-sm todo-search"
+                aria-label="搜索待办、Jira 单号、里程碑或跟进人"
+                placeholder="待办、Jira 单号、里程碑或跟进人"
               />
-              <span>全选待办 ({{ selectedJiraTodos.length }}/{{ selectableJiraTodos.length }})</span>
-            </label>
-          </div>
+            </div>
 
-          <div v-if="!isEnded" class="flex items-center gap-2" style="flex-wrap: wrap">
-            <button
-              v-if="selectedJiraTodos.length > 0"
-              type="button"
-              class="btn btn-sm btn-primary"
-              :disabled="jiraModalOpen"
-              @click="openSelectedJira"
-            >
-              {{ selectedJiraButtonLabel }}
-            </button>
-            <button
-              v-if="canCreateMs"
-              type="button"
-              class="btn btn-sm"
-              @click="openAddMilestone"
-            >
-              + 新增里程碑
-            </button>
-            <button
-              v-if="canCreateTodo"
-              type="button"
-              class="btn btn-primary btn-sm"
-              @click="openAddTodo()"
-            >
-              + 新增待办
-            </button>
+            <div class="flex items-center gap-2 ms-toolbar-actions" style="flex-wrap: wrap">
+              <button
+                v-if="!isEnded && selectedJiraTodos.length > 0"
+                type="button"
+                class="btn btn-sm btn-primary"
+                :disabled="jiraModalOpen"
+                @click="openSelectedJira"
+              >
+                {{ selectedJiraButtonLabel }}
+              </button>
+              <button
+                v-if="!isEnded && canCreateTodo && allMilestoneGroups.length > 0"
+                type="button"
+                class="btn btn-sm btn-primary"
+                @click="openAddTodo()"
+              >
+                + 新增待办
+              </button>
+              <button
+                v-else-if="!isEnded && canCreateMs && allMilestoneGroups.length === 0"
+                type="button"
+                class="btn btn-sm btn-primary"
+                @click="openAddMilestone"
+              >
+                + 新增里程碑
+              </button>
+              <ActionDropdown
+                v-if="msToolbarMoreItems.length > 0"
+                label="里程碑与待办工具"
+                :items="msToolbarMoreItems"
+                align="right"
+                stealth
+                title="新增里程碑、全部展开或收起"
+                @select="onMsToolbarMoreSelect"
+              />
+            </div>
           </div>
         </div>
 
-        <div v-if="todoScope === 'mine' && milestoneGroups.length === 0" class="empty">
-          <div class="ico">☑</div>
-          <p>该项目在本周期暂无分配给您的待办</p>
-          <button type="button" class="btn btn-sm" @click="todoScope = 'all'">
-            查看全部待办 ({{ allProjectTodos.length }})
-          </button>
+        <div v-if="hasTodoFilters" class="todo-filter-summary mb-3 t-xs" role="status">
+          <span>匹配 {{ milestoneGroups.length }} 个里程碑 · {{ visibleProjectTodos.length }} 条待办</span>
+          <button type="button" class="btn btn-sm btn-ghost" @click="resetTodoFilters">查看全部待办</button>
         </div>
 
-        <div v-else-if="milestoneGroups.length === 0" class="empty">
-          <div class="ico">☑</div>
-          <p>该项目下暂无里程碑与待办记录</p>
+        <div v-if="allMilestoneGroups.length === 0" class="panel empty">
+          <div class="ico">▢</div>
+          <p>暂无里程碑</p>
           <button
-            v-if="canCreateMs"
+            v-if="!isEnded && canCreateMs"
             type="button"
             class="btn btn-primary btn-sm"
             @click="openAddMilestone"
           >
-            + 创建第一个里程碑
+            + 新增里程碑
           </button>
         </div>
 
+        <div v-else-if="milestoneGroups.length === 0" class="panel empty">
+          <div class="ico">☑</div>
+          <p>没有符合筛选条件的待办</p>
+          <button type="button" class="btn btn-sm" @click="resetTodoFilters">
+            查看全部待办 ({{ allProjectTodos.length }})
+          </button>
+        </div>
+
+        <!-- 独立里程碑折叠卡片列表（与《项目管理》一致） -->
         <div v-else>
-          <div v-for="grp in milestonePager.items.value" :key="grp.milestone.id" class="ms-section">
-            <div class="ms-section-hd" @click="toggleMsCollapse(grp.milestone.id)">
-              <div class="flex items-center gap-2" style="flex-wrap: wrap">
-                <span class="t-sm t-3">{{ collapsedMs[grp.milestone.id] ? '▸' : '▾' }}</span>
-                <b class="t-body t-1">{{ grp.milestone.title }}</b>
-                <span class="tag tag-default">
-                  {{ grp.doneCount }}/{{ grp.todos.length }} 完成
-                </span>
-                <span v-if="grp.overdueCount > 0" class="tag tag-error">
-                  {{ grp.overdueCount }} 逾期
-                </span>
-                <span v-if="grp.milestone.assignee" class="t-xs t-3">
-                  负责人：{{ store.personName(grp.milestone.assignee) }}
-                </span>
-                <span v-if="grp.milestone.end_date" class="t-xs t-3 t-num">
-                  截止 {{ shortDate(grp.milestone.end_date) }}
-                </span>
+          <div
+            v-for="grp in milestonePager.items.value"
+            :key="grp.milestone.id"
+            :data-ms-id="grp.milestone.id"
+            class="ms-card"
+            :class="{
+              open: !collapsedMs[grp.milestone.id],
+              'is-ms-done': grp.totalCount > 0 && grp.doneCount === grp.totalCount,
+              'is-ms-overdue': grp.overdueCount > 0
+            }"
+          >
+            <div class="ms-hd" @click="toggleMsCollapse(grp.milestone.id)">
+              <span class="caret">▶</span>
+              <div class="ms-hd-main">
+                <div class="flex items-center gap-2 ms-title-row">
+                  <span class="t-xs t-3 t-num ms-seq">#{{ grp.seq }}</span>
+                  <span class="ms-title">{{ grp.milestone.title }}</span>
+                  <span v-if="grp.milestone.description" class="t-xs t-3 ellipsis ms-desc">
+                    — {{ grp.milestone.description }}
+                  </span>
+                </div>
+                <div class="ms-meta">
+                  <span>负责人：{{ grp.milestone.assignee ? store.personName(grp.milestone.assignee) : '未指定' }}</span>
+                  <template v-if="grp.milestone.start_date || grp.milestone.end_date">
+                    <span>·</span>
+                    <span class="t-num">{{ shortMd(grp.milestone.start_date) }} ~ {{ shortMd(grp.milestone.end_date) }}</span>
+                  </template>
+                </div>
               </div>
 
-              <div v-if="!isEnded" class="flex items-center gap-2" @click.stop>
-                <button
-                  v-if="canCreateTodo"
-                  type="button"
-                  class="btn btn-text btn-sm"
-                  @click="openAddTodo(grp.milestone.id)"
-                >
-                  + 待办
-                </button>
-                <template v-if="canManageMs">
-                  <button
-                    type="button"
-                    class="btn btn-text btn-sm"
-                    @click="openEditMilestone(grp.milestone)"
-                  >
-                    编辑
-                  </button>
-                  <button
-                    type="button"
-                    class="btn btn-text btn-sm"
-                    style="color: var(--error)"
+              <div class="ms-right" @click.stop>
+                <span class="t-num">
+                  {{ grp.doneCount }}/{{ grp.totalCount }} 完成
+                </span>
+                <span v-if="grp.overdueCount > 0" class="t-error t-num">
+                  {{ grp.overdueCount }} 逾期
+                </span>
+                <ProgressBar :rate="grp.rate" width="56px" />
+                <template v-if="!isEnded && canManageMs">
+                  <span class="link t-xs" @click="openEditMilestone(grp.milestone)">编辑</span>
+                  <span
+                    class="link link-danger t-xs"
+                    style="margin-right: 0"
                     @click="promptDeleteMilestone(grp)"
                   >
                     删除
-                  </button>
+                  </span>
                 </template>
               </div>
             </div>
 
-            <div v-show="!collapsedMs[grp.milestone.id]" class="table-wrap">
-              <table class="table reporter-todo-table">
-                <thead>
-                  <tr>
-                    <th v-if="!isEnded" class="col-check">选</th>
-                    <th class="col-todo">待办标题</th>
-                    <th class="col-assignee col-compact-hide">跟进人</th>
-                    <th class="col-priority col-compact-hide">优先级</th>
-                    <th class="col-date col-compact-hide">截止日期</th>
-                    <th class="col-status col-compact-hide">状态</th>
-                    <th class="col-jira">Jira 状态</th>
-                    <th v-if="!isEnded" class="col-op">操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr v-if="grp.todos.length === 0">
-                    <td :colspan="isEnded ? 6 : 8" class="t-xs t-3" style="padding: 12px 16px">
-                      该里程碑在本周期暂无待办
-                    </td>
-                  </tr>
-                  <tr
-                    v-for="t in msTodoPager.slice(grp.milestone.id, grp.todos)"
-                    :key="t.id"
-                    :class="{
-                      selected: canSelectJira(t) && selectedTodoIds.includes(t.id),
-                      'done-row': t.status === 'done'
-                    }"
-                  >
-                    <td v-if="!isEnded" class="col-check">
-                      <input
-                        type="checkbox"
-                        :checked="canSelectJira(t) && selectedTodoIds.includes(t.id)"
-                        :disabled="!canSelectJira(t)"
-                        :title="jiraCheckboxTitle(t)"
-                        @change="toggleSelectTodo(t)"
-                      />
-                    </td>
-                    <td class="col-todo">
-                      <div class="flex items-center gap-1" style="flex-wrap: wrap">
-                        <span
-                          class="todo-title-text"
-                          :class="{ 'is-done': t.status === 'done' }"
-                        >
-                          {{ t.title }}
-                        </span>
-                        <span
-                          v-if="t.assignee === currentUserId"
-                          class="tag tag-processing my-todo-tag"
-                        >
-                          我的
-                        </span>
-                      </div>
-                      <div v-if="t.block_reason && t.status !== 'done'" class="t-xs t-error mt-1">
-                        阻塞：{{ t.block_reason }}
-                      </div>
-                      <div class="todo-compact-meta">
-                        <span>{{ store.personName(t.assignee) }}</span>
-                        <span class="tag" :class="priorityTagClass(t.priority)">
-                          {{ priorityLabel(t.priority) }}
-                        </span>
-                        <span
-                          class="t-num"
-                          :class="{ 't-error': t.overdue && t.status !== 'done' }"
-                          :style="{ fontWeight: t.overdue && t.status !== 'done' ? 600 : 400 }"
-                        >
-                          {{ shortDate(t.end_date) }}
-                        </span>
-                        <span class="tag" :class="todoStatusMeta(t).cls">
-                          {{ todoStatusMeta(t).label }}
-                        </span>
-                      </div>
-                    </td>
-                    <td class="col-assignee col-compact-hide">{{ store.personName(t.assignee) }}</td>
-                    <td class="col-priority col-compact-hide">
-                      <span class="tag" :class="priorityTagClass(t.priority)">
-                        {{ priorityLabel(t.priority) }}
-                      </span>
-                    </td>
-                    <td
-                      class="col-date col-compact-hide t-num t-sm"
-                      :class="{ 't-error': t.overdue && t.status !== 'done' }"
-                      :style="{ fontWeight: t.overdue && t.status !== 'done' ? 600 : 400 }"
-                    >
-                      {{ shortDate(t.end_date) }}
-                    </td>
-                    <td class="col-status col-compact-hide">
-                      <span class="tag" :class="todoStatusMeta(t).cls">
-                        {{ todoStatusMeta(t).label }}
-                      </span>
-                    </td>
-                    <td class="col-jira">
-                      <template v-if="canInlineCreateJira(t)">
-                        <button
-                          type="button"
-                          class="btn btn-sm inline-jira-btn"
-                          :disabled="retryingTodoId === t.id || jiraModalOpen"
-                          @click="openSingleJira(t)"
-                        >
-                          转 Jira
-                        </button>
-                      </template>
-                      <template v-else>
-                        <div class="jira-cell-row">
-                          <JiraStatus :item="t" />
-                          <button
-                            v-if="canRetryJira(t)"
-                            type="button"
-                            class="btn btn-sm inline-jira-retry"
-                            :disabled="retryingTodoId === t.id"
-                            @click="handleRetrySingleJira(t)"
-                          >
-                            {{ retryingTodoId === t.id ? '…' : '重试' }}
-                          </button>
-                        </div>
-                      </template>
-                    </td>
-                    <td v-if="!isEnded" class="col-op">
-                      <div class="op-actions">
-                        <a
-                          v-if="canCompleteTodo(t)"
-                          class="link"
-                          @click.prevent="toggleCompleteTodo(t)"
-                        >
-                          {{ t.status === 'done' ? '取消完成' : '完成' }}
-                        </a>
-                        <a
-                          v-if="canEditTodo(t) && t.status !== 'done'"
-                          class="link"
-                          @click.prevent="handleBlockClick(t)"
-                        >
-                          {{ t.block_reason ? '解除阻塞' : '阻塞' }}
-                        </a>
-                        <a
-                          v-if="canEditTodo(t)"
-                          class="link"
-                          @click.prevent="openEditTodo(t)"
-                        >
-                          编辑
-                        </a>
-                        <a
-                          v-if="canDeleteTodo(t)"
-                          class="link link-danger"
-                          @click.prevent="deletingTodo = t"
-                        >
-                          删除
-                        </a>
-                        <span
-                          v-if="!canCompleteTodo(t) && !canEditTodo(t) && !canDeleteTodo(t)"
-                          class="t-xs t-3"
-                        >
-                          —
-                        </span>
-                      </div>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
+            <div v-if="!collapsedMs[grp.milestone.id]" class="ms-bd">
+              <div v-if="grp.todos.length === 0" class="empty" style="padding: 24px">
+                <p style="margin-bottom: 0" class="t-sm">暂无待办</p>
+              </div>
 
-              <div v-if="grp.todos.length > 0" class="ms-todo-pg">
+              <template v-else>
+                <div class="table-wrap">
+                  <table class="table ms-todo-table">
+                    <thead>
+                      <tr>
+                        <th v-if="hasAnyBatchableTodoInMilestone(grp)" class="col-check">
+                          <input
+                            type="checkbox"
+                            :checked="isMilestoneAllSelected(grp)"
+                            :indeterminate="isMilestonePartiallySelected(grp)"
+                            title="全选本里程碑可转 Jira 的未完成待办"
+                            @change="toggleSelectMilestoneAll(grp, ($event.target as HTMLInputElement).checked)"
+                          />
+                        </th>
+                        <th class="col-todo">待办标题</th>
+                        <th class="col-assignee col-compact-hide">跟进人</th>
+                        <th class="col-priority col-compact-hide">优先级</th>
+                        <th class="col-date col-compact-hide">起止日期</th>
+                        <th class="col-status col-compact-hide">状态</th>
+                        <th class="col-jira">Jira 状态</th>
+                        <th v-if="hasAnyTodoActionInMilestone(grp)" class="col-op">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <template
+                        v-for="t in msTodoPager.slice(grp.milestone.id, grp.todos)"
+                        :key="t.id"
+                      >
+                      <tr
+                        :data-todo-id="t.id"
+                        :class="{
+                          selected: canSelectJira(t) && selectedTodoIds.includes(t.id),
+                          'done-row': t.status === 'done',
+                          'has-detail-open': hasTodoDetails(t) && isTodoExtraExpanded(t.id)
+                        }"
+                      >
+                        <td v-if="hasAnyBatchableTodoInMilestone(grp)" class="col-check">
+                          <input
+                            v-if="canSelectJira(t)"
+                            type="checkbox"
+                            :checked="selectedTodoIds.includes(t.id)"
+                            :title="jiraCheckboxTitle(t)"
+                            @change="toggleSelectTodo(t)"
+                          />
+                        </td>
+
+                        <td class="col-todo">
+                          <div class="flex items-center gap-1" style="flex-wrap: wrap">
+                            <span class="t-1 todo-title-text" :class="{ 'is-done': t.status === 'done' }">
+                              {{ t.title }}
+                            </span>
+                            <span
+                              v-if="t.assignee === currentUserId"
+                              class="tag tag-processing my-todo-tag"
+                            >
+                              我的
+                            </span>
+                            <button
+                              v-if="hasTodoDetails(t)"
+                              type="button"
+                              class="todo-detail-trigger"
+                              :class="{ open: isTodoExtraExpanded(t.id) }"
+                              :aria-expanded="isTodoExtraExpanded(t.id)"
+                              @click.stop="toggleTodoExtra(t.id)"
+                            >
+                              <span class="todo-detail-caret" aria-hidden="true">▸</span>
+                              <span>{{ isTodoExtraExpanded(t.id) ? '收起详情' : `进展详情 (${todoExtraEntries(t).length})` }}</span>
+                            </button>
+                          </div>
+                          <div v-if="t.status === 'done' && t.completed_at" class="t-xs t-3 t-num mt-1">
+                            完成于 {{ formatDateTime(t.completed_at) }}
+                          </div>
+                          <div
+                            v-if="t.status !== 'done' && t.block_reason"
+                            class="t-xs mt-1"
+                            style="color: var(--warning-text)"
+                          >
+                            ⛔ 阻塞原因：{{ t.block_reason }}
+                          </div>
+                          <div class="todo-compact-meta">
+                            <span>{{ store.personName(t.assignee) }}</span>
+                            <span class="tag" :class="priorityTagClass(t.priority)">
+                              {{ priorityLabel(t.priority) }}
+                            </span>
+                            <span class="t-num">
+                              <span>{{ shortMd(t.start_date) }}</span>
+                              <span class="t-3"> ~ </span>
+                              <span
+                                :class="{ 't-error': t.overdue && t.status !== 'done' }"
+                                :style="{ fontWeight: t.overdue && t.status !== 'done' ? 600 : 400 }"
+                              >
+                                {{ shortMd(t.end_date) }}
+                              </span>
+                            </span>
+                            <span class="tag" :class="todoStatusMeta(t).cls">
+                              {{ todoStatusMeta(t).label }}
+                            </span>
+                          </div>
+                        </td>
+
+                        <td class="col-assignee col-compact-hide">{{ store.personName(t.assignee) }}</td>
+
+                        <td class="col-priority col-compact-hide">
+                          <span class="tag" :class="priorityTagClass(t.priority)">
+                            {{ priorityLabel(t.priority) }}
+                          </span>
+                        </td>
+
+                        <td class="col-date col-compact-hide t-num t-sm">
+                          <span>{{ shortMd(t.start_date) }}</span>
+                          <span class="t-3"> ~ </span>
+                          <span
+                            :class="{ 't-error': t.overdue && t.status !== 'done' }"
+                            :style="{ fontWeight: t.overdue && t.status !== 'done' ? 600 : 400 }"
+                          >
+                            {{ shortMd(t.end_date) }}
+                          </span>
+                        </td>
+
+                        <td class="col-status col-compact-hide">
+                          <span class="tag" :class="todoStatusMeta(t).cls">
+                            {{ todoStatusMeta(t).label }}
+                          </span>
+                        </td>
+
+                        <td class="col-jira">
+                          <template v-if="canInlineCreateJira(t)">
+                            <button
+                              type="button"
+                              class="btn btn-sm inline-jira-btn"
+                              :disabled="retryingTodoId === t.id || jiraModalOpen"
+                              @click="openSingleJira(t)"
+                            >
+                              转 Jira
+                            </button>
+                          </template>
+                          <template v-else>
+                            <div class="jira-cell-row">
+                              <JiraStatus :item="t" />
+                              <button
+                                v-if="canRetryJira(t)"
+                                type="button"
+                                class="btn btn-sm inline-jira-retry"
+                                :disabled="retryingTodoId === t.id"
+                                @click="handleRetrySingleJira(t)"
+                              >
+                                {{ retryingTodoId === t.id ? '…' : '重试' }}
+                              </button>
+                            </div>
+                          </template>
+                        </td>
+
+                        <td v-if="hasAnyTodoActionInMilestone(grp)" class="col-op">
+                          <div class="op-actions">
+                            <button
+                              v-if="canCompleteTodo(t)"
+                              type="button"
+                              class="link"
+                              :disabled="busyTodoId === t.id"
+                              @click="toggleCompleteTodo(t)"
+                            >
+                              {{ t.status === 'done' ? '取消完成' : '完成' }}
+                            </button>
+                            <template v-if="canEditTodo(t)">
+                              <template v-if="t.status !== 'done'">
+                                <span class="link" @click="handleBlockClick(t)">
+                                  {{ t.block_reason ? '解除阻塞' : '标阻塞' }}
+                                </span>
+                              </template>
+                              <span class="link" @click="openEditTodo(t)">编辑</span>
+                            </template>
+                            <span
+                              v-if="canDeleteTodo(t)"
+                              class="link link-danger"
+                              @click="deletingTodo = t"
+                            >
+                              删除
+                            </span>
+                            <span
+                              v-if="!canCompleteTodo(t) && !canEditTodo(t) && !canDeleteTodo(t)"
+                              class="t-3"
+                            >
+                              —
+                            </span>
+                          </div>
+                        </td>
+                      </tr>
+                      <tr
+                        v-if="hasTodoDetails(t) && isTodoExtraExpanded(t.id)"
+                        class="todo-detail-row"
+                      >
+                        <td :colspan="milestoneTableColspan(grp)" class="todo-detail-cell">
+                          <div class="todo-detail-panel">
+                            <div
+                              v-for="entry in todoExtraEntries(t)"
+                              :key="entry.key"
+                              class="todo-detail-item"
+                            >
+                              <span class="todo-detail-label">{{ entry.label }}</span>
+                              <span class="todo-detail-val">{{ entry.value }}</span>
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                      </template>
+                    </tbody>
+                  </table>
+                </div>
+
                 <CompactPagination
                   :page="msTodoPager.getPage(grp.milestone.id, grp.todos.length)"
                   :page-size="10"
                   :total="grp.todos.length"
+                  :slider-label="grp.milestone.title + '待办页码'"
                   unit="条待办"
                   compact
+                  class="ms-todo-pagination"
                   @update:page="(p) => msTodoPager.setPage(grp.milestone.id, p, grp.todos.length)"
                 />
+              </template>
+
+              <div v-if="!isEnded && canCreateTodo" class="ms-ft">
+                <button type="button" class="btn btn-sm" @click="openAddTodo(grp.milestone.id)">
+                  + 在此里程碑下新增待办
+                </button>
               </div>
             </div>
           </div>
 
-          <div class="panel-pg-footer">
-            <CompactPagination
-              v-model:page="milestonePager.page.value"
-              v-model:page-size="milestonePager.pageSize.value"
-              :total="milestonePager.total.value"
-              :page-sizes="[6, 12, 20]"
-              unit="个里程碑"
-              compact
-            />
-          </div>
+          <CompactPagination
+            v-model:page="milestonePager.page.value"
+            v-model:page-size="milestonePager.pageSize.value"
+            :total="milestonePager.total.value"
+            :page-sizes="[8, 15, 30]"
+            slider-label="里程碑页码"
+            unit="个里程碑"
+            class="mt-3"
+          />
         </div>
       </div>
 
@@ -3564,6 +4248,217 @@ defineExpose({
   line-height: 1.25;
 }
 
+.sidebar-hide-btn {
+  padding: 2px 6px;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+}
+
+.sidebar-item-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.sidebar-ev-caret {
+  margin-left: auto;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--primary-active, var(--primary));
+  background: var(--primary-bg);
+  border: 1px solid var(--primary-border);
+  border-radius: 999px;
+  padding: 0 6px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.sidebar-event-dropdown {
+  margin-left: 8px;
+  padding: 6px 6px 6px 8px;
+  border-left: 2px solid var(--primary-border);
+  background: var(--bg-page);
+  border-radius: 0 var(--radius) var(--radius) 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.sidebar-ev-dd-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 0 2px;
+}
+
+.sidebar-ev-scope-btn {
+  border: 0;
+  background: transparent;
+  color: var(--primary-active, var(--primary));
+  font-size: 11px;
+  cursor: pointer;
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+.sidebar-ev-scope-btn:hover {
+  background: var(--primary-bg);
+}
+
+.sidebar-ev-empty {
+  padding: 4px 2px;
+}
+
+.sidebar-ev-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.sidebar-ev-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 5px 7px;
+  border: 1px solid var(--border-2);
+  border-radius: 6px;
+  background: var(--bg-card);
+  color: var(--text-1);
+  font-size: var(--fs-xs);
+  text-align: left;
+  cursor: pointer;
+  min-width: 0;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.sidebar-ev-row:hover {
+  border-color: var(--primary-border);
+  background: var(--bg-hover);
+}
+
+.sidebar-ev-row.active {
+  border-color: var(--primary);
+  background: var(--primary-bg);
+  box-shadow: inset 2px 0 0 var(--primary);
+}
+
+.sidebar-ev-idx {
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+
+.sidebar-ev-lv {
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 10.5px;
+  background: #fff5dc;
+  color: #955700;
+  flex-shrink: 0;
+}
+
+.sidebar-ev-lv.severe {
+  background: #fff0ee;
+  color: #b32824;
+}
+
+.sidebar-ev-title {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.35;
+}
+
+.sidebar-ev-no {
+  color: var(--primary-active, var(--primary));
+  font-weight: 600;
+  margin-right: 4px;
+}
+
+.sidebar-ev-late {
+  font-size: 10.5px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: #fff0ee;
+  color: #b32824;
+  flex-shrink: 0;
+}
+
+.sidebar-ev-cnt {
+  font-size: 10.5px;
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+
+.mew-collapsed-ev-select {
+  max-width: 360px;
+}
+
+.mr-bubble-host {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  outline: none;
+}
+
+.mr-hint-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  font-size: 12px;
+  color: var(--text-3);
+  cursor: help;
+}
+
+.mr-bubble-host:hover .mr-hint-icon,
+.mr-bubble-host:focus .mr-hint-icon {
+  color: var(--primary);
+  background: var(--primary-bg);
+}
+
+.mr-hover-bubble {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 6px);
+  z-index: 60;
+  width: 260px;
+  max-width: 80vw;
+  padding: 8px 10px;
+  border-radius: var(--radius-lg, var(--radius));
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  box-shadow: 0 10px 24px rgba(15, 23, 42, 0.14);
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateY(-4px);
+  transition: opacity 0.14s ease, transform 0.14s ease, visibility 0.14s ease;
+  white-space: normal;
+}
+
+.mr-hover-bubble.mr-hover-right {
+  left: auto;
+  right: 0;
+}
+
+.mr-bubble-host:hover .mr-hover-bubble,
+.mr-bubble-host:focus .mr-hover-bubble,
+.mr-bubble-host:focus-within .mr-hover-bubble {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+
 .ms-todo-pg {
   padding: 0 var(--sp-4) var(--sp-2);
   border-top: 1px solid var(--border-2);
@@ -3746,6 +4641,305 @@ defineExpose({
   }
 }
 
+/* ==================== 里程碑与待办卡片（与项目管理完全对齐） ==================== */
+.reporter-ms-wrap {
+  min-width: 0;
+}
+.ms-toolbar-surface {
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: var(--sp-3) var(--sp-4);
+  margin-bottom: var(--sp-4);
+  box-shadow: var(--shadow-1);
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+}
+.ms-toolbar-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--sp-2);
+}
+.todo-filters,
+.todo-scopes {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+}
+.todo-filters {
+  flex-wrap: wrap;
+}
+.todo-search {
+  width: 240px;
+}
+.todo-scopes {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-card);
+  gap: 0;
+  overflow: hidden;
+}
+.todo-scopes button,
+.op-actions button.link {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+}
+.todo-scopes button {
+  padding: 5px 12px;
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  white-space: nowrap;
+}
+.todo-scopes button + button {
+  border-left: 1px solid var(--border);
+}
+.todo-scopes button:not(:disabled):hover {
+  background: var(--bg-hover);
+}
+.todo-scopes button[aria-pressed='true'] {
+  background: var(--primary-bg);
+  color: var(--primary);
+  font-weight: 600;
+}
+.todo-filter-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  background: var(--primary-bg);
+  border: 1px solid var(--primary-border);
+  color: var(--primary-active, var(--primary));
+}
+.ms-card {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--primary-border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-1);
+  margin-bottom: var(--sp-4);
+  overflow: hidden;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+.ms-card.open {
+  border-left-color: var(--primary);
+}
+.ms-card.is-ms-done {
+  border-left-color: var(--success);
+}
+.ms-card.is-ms-overdue {
+  border-left-color: var(--error);
+}
+.ms-seq {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-page);
+  border: 1px solid var(--border-2);
+  color: var(--text-2);
+  font-weight: 600;
+}
+.ms-hd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-3);
+  padding: var(--sp-3) var(--sp-4);
+  min-height: clamp(50px, 3.2em, 64px);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+.ms-hd:hover {
+  background: var(--bg-hover);
+}
+.ms-hd-main {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+.ms-title-row {
+  flex-wrap: wrap;
+}
+.ms-desc {
+  max-width: clamp(220px, 24em, 520px);
+}
+.ms-hd .caret {
+  color: var(--text-3);
+  font-size: calc(var(--fs-xs) * 0.92);
+  width: 1.2em;
+  flex-shrink: 0;
+  transition: transform 0.15s;
+}
+.ms-card.open .ms-hd .caret {
+  transform: rotate(90deg);
+}
+.ms-title {
+  font-weight: 600;
+  font-size: var(--fs-body);
+  color: var(--text-1);
+  overflow-wrap: anywhere;
+}
+.ms-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--fs-xs);
+  color: var(--text-3);
+  margin-top: 2px;
+}
+.ms-right {
+  margin-left: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2) var(--sp-4);
+  font-size: var(--fs-xs);
+  color: var(--text-2);
+  flex-shrink: 0;
+}
+.ms-bd {
+  border-top: 1px solid var(--border-2);
+}
+.ms-ft {
+  padding: var(--sp-2) var(--sp-3);
+  border-top: 1px dashed var(--border-2);
+  background: var(--bg-card);
+}
+.ms-todo-pagination {
+  padding: 6px var(--sp-3);
+  border-top: 1px solid var(--border-2);
+  background: var(--bg-card);
+}
+.ms-todo-table th {
+  padding: 9px var(--sp-3);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  color: var(--text-2);
+}
+.ms-todo-table td {
+  padding: 10px var(--sp-3);
+  font-size: var(--fs-sm);
+  vertical-align: middle;
+}
+.ms-todo-table .col-check {
+  width: clamp(38px, 2.6em, 52px);
+}
+.ms-todo-table .col-todo {
+  min-width: 0;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+.ms-todo-table .col-assignee {
+  width: clamp(92px, 6.5em, 140px);
+}
+.ms-todo-table .col-priority {
+  width: clamp(72px, 5em, 104px);
+}
+.ms-todo-table .col-date {
+  width: clamp(142px, 9.8em, 200px);
+  white-space: nowrap;
+}
+.ms-todo-table .col-status {
+  width: clamp(82px, 5.8em, 120px);
+}
+.ms-todo-table .col-jira {
+  width: clamp(160px, 11.5em, 240px);
+}
+.ms-todo-table .col-op {
+  width: clamp(185px, 13em, 260px);
+}
+.todo-detail-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--border);
+  background: var(--bg-page);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  line-height: 1.5;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+.todo-detail-trigger:hover,
+.todo-detail-trigger.open {
+  border-color: var(--primary-border);
+  background: var(--primary-bg);
+  color: var(--primary-active, var(--primary));
+}
+.todo-detail-caret {
+  display: inline-block;
+  font-size: 10px;
+  transition: transform 0.15s ease;
+}
+.todo-detail-trigger.open .todo-detail-caret {
+  transform: rotate(90deg);
+}
+.ms-todo-table tr.has-detail-open > td {
+  border-bottom-color: transparent;
+}
+.ms-todo-table tr.todo-detail-row:hover > td {
+  background: transparent;
+}
+.ms-todo-table td.todo-detail-cell {
+  padding: 0 var(--sp-4) 12px var(--sp-4);
+  background: transparent;
+}
+.todo-detail-panel {
+  width: 100%;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  background: var(--bg-page);
+  border: 1px solid var(--border-2);
+  border-left: 3px solid var(--primary);
+  font-size: var(--fs-sm);
+  line-height: 1.55;
+}
+.todo-detail-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+.todo-detail-label {
+  flex-shrink: 0;
+  padding: 1px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.todo-detail-val {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-1);
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
 .ms-toolbar {
   display: flex;
   align-items: center;
@@ -3894,34 +5088,42 @@ defineExpose({
 }
 
 @container (max-width: 920px) {
+  .ms-todo-table th,
+  .ms-todo-table td,
   .reporter-todo-table th,
   .reporter-todo-table td {
     padding: 10px 8px;
   }
 
+  .ms-todo-table .col-compact-hide,
   .reporter-todo-table .col-compact-hide {
     display: none;
   }
 
+  .ms-todo-table .todo-compact-meta,
   .reporter-todo-table .todo-compact-meta {
     display: flex;
   }
 
+  .ms-todo-table .col-check,
   .reporter-todo-table .col-check {
     width: 32px;
     padding-left: 8px;
     padding-right: 4px;
   }
 
+  .ms-todo-table .col-jira,
   .reporter-todo-table .col-jira {
     width: 108px;
   }
 
+  .ms-todo-table .col-op,
   .reporter-todo-table .col-op {
     width: 116px;
     white-space: normal;
   }
 
+  .ms-todo-table .op-actions,
   .reporter-todo-table .op-actions {
     flex-wrap: wrap;
     gap: 4px 8px;
@@ -3936,6 +5138,54 @@ defineExpose({
 .mew-tabs button[aria-pressed=true] {color:var(--primary-active);font-weight:650;border-bottom-color:var(--primary);}
 .mew-tabs button:hover {color:var(--primary-active);}
 .mew-tabs .t-num {font-size:var(--fs-xs);margin-left:3px;}
+.mew-report-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 8px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+}
+.mew-report-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: transparent;
+  color: #1d4ed8;
+  padding: 4px 11px;
+  border-radius: 6px;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+.mew-report-mode-btn:hover:not(.active) {
+  background: rgba(255, 255, 255, 0.78);
+}
+.mew-report-mode-btn.active {
+  background: var(--primary);
+  color: #fff;
+  font-weight: 600;
+  box-shadow: 0 2px 6px rgba(22, 119, 255, 0.25);
+}
+.mew-archived-tag {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #475569;
+}
+.sidebar-ev-arch {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: #e2e8f0;
+  color: #475569;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.5;
+}
 .btn-inline-proj {
   border: 0;
   background: transparent;

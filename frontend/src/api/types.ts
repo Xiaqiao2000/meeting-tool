@@ -357,6 +357,8 @@ export interface IncidentPlanItemTaskResponse {
   detail: EventRemediationDetail
 }
 
+export type EventArchiveStatus = 'active' | 'archived'
+
 export interface EventRemediationListItem extends ProjectEvent {
   owner: string
   owner_name: string
@@ -372,6 +374,8 @@ export interface EventRemediationListItem extends ProjectEvent {
   quality_status?: 'pending' | 'passed' | 'failed'
   quality_passed?: boolean
   report_published_at?: string | null
+  archived_at?: string | null
+  event_status?: EventArchiveStatus
 }
 
 export interface EventRemediationProjectRef {
@@ -414,6 +418,8 @@ export interface EventRemediationDetail {
   quality_review?: IncidentQualityReview
   sre_group_review?: IncidentGroupReview
   report_published_at?: string | null
+  archived_at?: string | null
+  event_status?: EventArchiveStatus
   projects: EventRemediationProjectRef[]
   tasks: EventRemediationTask[]
 }
@@ -522,6 +528,8 @@ export interface MeetingEvent extends ProjectEvent {
   total: number
   done: number
   overdue: number
+  archived_at?: string | null
+  event_status?: EventArchiveStatus
   tasks: { id: number; plan: 'short' | 'long'; title: string; assignee_name: string; done: boolean; due_date: string | null; block_reason: string; system?: string }[]
 }
 
@@ -532,6 +540,9 @@ export interface MeetingProject extends Project {
   milestones: Milestone[]
   todos: Todo[]
   stats: StatsSummary
+  all_milestones?: Milestone[]
+  all_todos?: Todo[]
+  all_stats?: StatsSummary
   minutes: number
   report: MeetingReport
 }
@@ -624,6 +635,7 @@ export interface MeetingCreatePayload {
   title?: string
   summary_ids?: number[]
   initial_agenda?: MeetingAgenda
+  start_immediately?: boolean
 }
 
 export type ProjectTimelineEntry = Pick<Meeting, 'id' | 'kind' | 'title' | 'host' | 'start_date' | 'end_date' | 'scheduled_at'> & {

@@ -167,6 +167,43 @@ class MeetingHostPermissionsTests(TestCase):
         self.client.logout()
         self.assertEqual(self.client.get(url, HTTP_IF_NONE_MATCH="*").status_code, 401)
 
+    def test_start_meeting_directly_from_draft_and_create_immediately_live(self):
+        # 1. Direct start from draft without prior lock step freezes agenda and transitions to live
+        started = self.action("start")
+        self.assertEqual(started["status"], "live")
+        self.assertEqual(started["current_project_id"], self.project.pk)
+        self.assertEqual([p["id"] for p in started["projects"]], [self.project.pk])
+        # 2. Creating a meeting with start_immediately=True starts live in one atomic request
+        live_created = self.write("post", "meetings", {
+            "kind": "week", "start_date": "2026-12-04", "end_date": "2026-12-04",
+            "attendees": [self.owner.username],
+            "start_immediately": True,
+        }, 201)
+        self.assertEqual(live_created["status"], "live")
+        self.assertEqual(live_created["current_project_id"], self.project.pk)
+
+    def test_meeting_project_exposes_all_todos_including_out_of_period_done(self):
+        old_done = Todo.objects.create(
+            milestone=self.milestone,
+            title="往期已完成待办",
+            assignee=self.owner,
+            status="done",
+            completed_at=timezone.now() - timedelta(days=30),
+        )
+        detail = self.client.get(f"/api/{self.path}").json()
+        proj = next(p for p in detail["projects"] if p["id"] == self.project.pk)
+        # Period-filtered todos still exclude out-of-period done; all_todos includes every project todo
+        self.assertNotIn(old_done.pk, [t["id"] for t in proj["todos"]])
+        self.assertIn(old_done.pk, [t["id"] for t in proj["all_todos"]])
+        self.assertIn(self.task.pk, [t["id"] for t in proj["all_todos"]])
+        self.assertEqual(proj["all_stats"]["total"], 2)
+        self.assertEqual(proj["all_stats"]["done"], 1)
+        self.assertEqual(proj["all_milestones"][0]["stats"]["done"], 1)
+        self.action("start")
+        ended = self.action("end")
+        ended_proj = next(p for p in ended["projects"] if p["id"] == self.project.pk)
+        self.assertIn(old_done.pk, [t["id"] for t in ended_proj["all_todos"]])
+
     @with_local_jira
     def test_member_meeting_host_edits_only_live_agenda_then_rights_expire(self):
         self.assertEqual(self.meeting["host"], self.host.username)

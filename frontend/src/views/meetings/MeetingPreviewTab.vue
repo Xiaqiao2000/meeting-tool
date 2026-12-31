@@ -3,6 +3,7 @@ import ResponsiveTable from '@/components/ResponsiveTable.vue'
 import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import AppDrawer from '@/components/AppDrawer.vue'
+import ActionDropdown, { type DropdownMenuItem } from '@/components/ActionDropdown.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import MeetingEventList from './MeetingEventList.vue'
 import MeetingEventPickerModal from './MeetingEventPickerModal.vue'
@@ -351,6 +352,57 @@ function changeMinutes(projectId: number, rawMinutes: number) {
   emitAgendaItems(list, props.meeting.excluded_ids || [])
 }
 
+function agendaRowMenuItems(p: MeetingProject, realIdx: number): DropdownMenuItem[] {
+  const items: DropdownMenuItem[] = []
+  if (p.group_kind === 'events' && canEditAgenda.value) {
+    items.push({
+      key: 'pick_events',
+      label: isEventSelectionInvalid(p)
+        ? '重新选择事件'
+        : p.selected_event_ids?.length
+          ? '调整指定事件'
+          : '指定拉取事件',
+      primary: isEventSelectionInvalid(p),
+      disabled: props.savingAgenda
+    })
+  }
+  if (p.meeting_events?.length) {
+    items.push({
+      key: 'toggle_events',
+      label: expandedEventPreviewIds.value.has(p.id) ? '收起事件列表' : `展开事件列表 (${p.meeting_events.length})`
+    })
+  }
+  if (canEditAgenda.value) {
+    items.push({
+      key: 'move_up',
+      label: '上移顺序',
+      disabled: realIdx === 0 || props.savingAgenda,
+      dividerBefore: items.length > 0
+    })
+    items.push({
+      key: 'move_down',
+      label: '下移顺序',
+      disabled: realIdx === projects.value.length - 1 || props.savingAgenda
+    })
+    items.push({
+      key: 'exclude',
+      label: '移出本场议程',
+      danger: true,
+      disabled: props.savingAgenda,
+      dividerBefore: true
+    })
+  }
+  return items
+}
+
+function onAgendaRowMenuSelect(p: MeetingProject, realIdx: number, key: string) {
+  if (key === 'pick_events') openDraftEventPicker(p)
+  else if (key === 'toggle_events') toggleInlineEventPreview(p.id)
+  else if (key === 'move_up') moveItem(realIdx, -1)
+  else if (key === 'move_down') moveItem(realIdx, 1)
+  else if (key === 'exclude') excludeProject(p.id)
+}
+
 function excludeProject(projectId: number) {
   if (!canEditAgenda.value || props.savingAgenda) return
   const list = projects.value
@@ -668,12 +720,6 @@ watch(
                     >
                       {{ p.name }}
                     </span>
-                    <span
-                      v-if="meeting.current_project_id === p.id && (meeting.status === 'live' || meeting.status === 'locked')"
-                      class="tag tag-processing"
-                    >
-                      当前投屏
-                    </span>
                   </div>
                   <div class="t-xs t-3 mt-1 flex items-center gap-2 flex-wrap">
                     <span>{{ store.groupName(p.group_id) }}</span>
@@ -687,25 +733,9 @@ watch(
                       · 本场 {{ p.meeting_events.length }} 起事件
                     </span>
                     <button
-                      v-if="p.group_kind === 'events' && canEditAgenda"
-                      type="button"
-                      class="btn btn-sm"
-                      :class="{ 'btn-primary': isEventSelectionInvalid(p) }"
-                      :disabled="savingAgenda"
-                      @click="openDraftEventPicker(p)"
-                    >
-                      {{
-                        isEventSelectionInvalid(p)
-                          ? '重新选择事件'
-                          : p.selected_event_ids?.length
-                            ? '调整指定事件'
-                            : '指定拉取事件'
-                      }}
-                    </button>
-                    <button
                       v-if="p.meeting_events?.length"
                       type="button"
-                      class="btn btn-sm"
+                      class="btn-inline-proj"
                       @click="toggleInlineEventPreview(p.id)"
                     >
                       {{ expandedEventPreviewIds.has(p.id) ? '收起事件 ▴' : '展开事件 ▾' }}
@@ -750,26 +780,26 @@ watch(
                   </div>
                 </td>
                 <td class="t-2">{{ store.personName(p.reporter) }}</td>
-                <td class="t-num" style="text-align: right">{{ p.stats?.total ?? 0 }}</td>
+                <td class="t-num" style="text-align: right">{{ (p.all_stats ?? p.stats)?.total ?? 0 }}</td>
                 <td
                   class="t-num"
                   :style="{
                     textAlign: 'right',
-                    color: (p.stats?.overdue ?? 0) > 0 ? 'var(--error)' : 'inherit',
-                    fontWeight: (p.stats?.overdue ?? 0) > 0 ? '600' : '400'
+                    color: ((p.all_stats ?? p.stats)?.overdue ?? 0) > 0 ? 'var(--error)' : 'inherit',
+                    fontWeight: ((p.all_stats ?? p.stats)?.overdue ?? 0) > 0 ? '600' : '400'
                   }"
                 >
-                  {{ p.stats?.overdue ?? 0 }}
+                  {{ (p.all_stats ?? p.stats)?.overdue ?? 0 }}
                 </td>
                 <td
                   class="t-num"
                   :style="{
                     textAlign: 'right',
-                    color: (p.stats?.blocked ?? 0) > 0 ? 'var(--warning-text)' : 'inherit',
-                    fontWeight: (p.stats?.blocked ?? 0) > 0 ? '600' : '400'
+                    color: ((p.all_stats ?? p.stats)?.blocked ?? 0) > 0 ? 'var(--warning-text)' : 'inherit',
+                    fontWeight: ((p.all_stats ?? p.stats)?.blocked ?? 0) > 0 ? '600' : '400'
                   }"
                 >
-                  {{ p.stats?.blocked ?? 0 }}
+                  {{ (p.all_stats ?? p.stats)?.blocked ?? 0 }}
                 </td>
                 <td>
                   <span v-if="p.report?.submitted" class="tag tag-success">已就绪</span>
@@ -789,35 +819,6 @@ watch(
                 </td>
                 <td class="col-op">
                   <div class="agenda-op-group">
-                    <template v-if="canEditAgenda">
-                      <button
-                        type="button"
-                        class="btn btn-sm agenda-op-btn"
-                        title="上移讲解顺序"
-                        :disabled="realIdx === 0 || savingAgenda"
-                        @click="moveItem(realIdx, -1)"
-                      >
-                        上移
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-sm agenda-op-btn"
-                        title="下移讲解顺序"
-                        :disabled="realIdx === projects.length - 1 || savingAgenda"
-                        @click="moveItem(realIdx, 1)"
-                      >
-                        下移
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-sm agenda-op-btn agenda-op-danger"
-                        title="仅移出本场会议议程，不删除原项目"
-                        :disabled="savingAgenda"
-                        @click="excludeProject(p.id)"
-                      >
-                        移出
-                      </button>
-                    </template>
                     <button
                       type="button"
                       class="btn btn-sm agenda-report-btn"
@@ -826,6 +827,16 @@ watch(
                     >
                       {{ canEditProjectReport(p) ? '进入汇报' : '查看汇报' }}
                     </button>
+                    <ActionDropdown
+                      v-if="agendaRowMenuItems(p, realIdx).length > 0"
+                      label="···"
+                      :caret="false"
+                      :items="agendaRowMenuItems(p, realIdx)"
+                      align="right"
+                      button-class="btn btn-sm"
+                      title="议程顺序、事件拉取与移出"
+                      @select="(k) => onAgendaRowMenuSelect(p, realIdx, k)"
+                    />
                   </div>
                 </td>
               </tr>

@@ -9,7 +9,7 @@ import type { Project } from '@/api/types'
 import { useAppStore } from '@/stores/app'
 import { toDatetimeLocalInput, toIsoWithLocalOffset } from '@/utils/format'
 
-const props = defineProps<{ project: Project; filterStart: string; filterEnd: string }>()
+const props = defineProps<{ project: Project; filterStart: string; filterEnd: string; hideTrigger?: boolean }>()
 const emit = defineEmits<{ collected: [] }>()
 const store = useAppStore()
 const open = ref(false)
@@ -75,10 +75,12 @@ async function collect() {
     }
   }
 }
+
+defineExpose({ show })
 </script>
 
 <template>
-  <button type="button" class="btn" @click="show">手动采集</button>
+  <button v-if="!hideTrigger" type="button" class="btn" @click="show">手动采集</button>
   <AppModal :open="open" title="手动采集生产事件" width="580px" :dismissible="!busy" @close="open = false">
     <p v-if="!project.event_system_ids?.length">请先编辑此项目，填写采集系统 ID。</p>
     <template v-else>

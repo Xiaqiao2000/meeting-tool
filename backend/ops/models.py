@@ -111,6 +111,7 @@ class EventRemediation(Versioned):
     quality_review = models.JSONField(default=dict, blank=True, null=True)
     sre_group_review = models.JSONField(default=dict, blank=True, null=True)
     report_published_at = models.DateTimeField(null=True, blank=True)
+    archived_at = models.DateTimeField(null=True, blank=True, db_index=True)
 
     class Meta:
         constraints = [models.CheckConstraint(

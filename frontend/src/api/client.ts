@@ -1263,6 +1263,7 @@ export const api = {
       owner?: string
       short_plan?: string
       long_plan?: string
+      archived?: boolean
     }
   ) {
     const body: Record<string, unknown> = {
@@ -1271,6 +1272,7 @@ export const api = {
     if (patch.owner !== undefined) body.owner = patch.owner
     if (patch.short_plan !== undefined) body.short_plan = patch.short_plan
     if (patch.long_plan !== undefined) body.long_plan = patch.long_plan
+    if (patch.archived !== undefined) body.archived = Boolean(patch.archived)
     return apiRequest<EventRemediationDetail>(
       `/api/projects/${Number(projectId)}/events/${Number(eventId)}/remediation`,
       {

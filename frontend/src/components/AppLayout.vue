@@ -2,6 +2,7 @@
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { loadRouteLocation, RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import AccountAvatar from '@/components/AccountAvatar.vue'
+import ActionDropdown, { type DropdownMenuItem } from '@/components/ActionDropdown.vue'
 import AiMark from '@/components/AiMark.vue'
 import ToolAssistantDrawer from '@/components/ToolAssistantDrawer.vue'
 import { PRODUCT_NAME } from '@/content/product'
@@ -73,6 +74,49 @@ const visibleGroups = computed(() => {
 const currentCrumb = computed(() => (route.meta.title as string) || '工作台')
 const isScreen = computed(() => route.name === 'ops-screen')
 const presenting = ref(false)
+const sidebarCollapsed = ref(
+  typeof window !== 'undefined' && window.localStorage?.getItem('ops_sidebar_collapsed') === '1'
+)
+function toggleSidebar() {
+  sidebarCollapsed.value = !sidebarCollapsed.value
+  try {
+    window.localStorage?.setItem('ops_sidebar_collapsed', sidebarCollapsed.value ? '1' : '0')
+  } catch {
+    // ignore storage failures in private windows
+  }
+}
+
+const userMenuItems = computed<DropdownMenuItem[]>(() => {
+  const items: DropdownMenuItem[] = [
+    { key: 'models', label: '我的模型', active: route.path === '/models', title: '设置我的默认 AI 模型' },
+    { key: 'manual', label: '使用手册' }
+  ]
+  if (feedbackUrl.value) {
+    items.push({ key: 'feedback', label: '问题反馈', href: feedbackUrl.value, target: '_blank', title: '在新标签页打开问题反馈' })
+  } else {
+    items.push({ key: 'feedback', label: '问题反馈', title: '问题反馈链接暂未配置' })
+  }
+  items.push({
+    key: 'logout',
+    label: loggingOut.value ? '退出中…' : '退出登录',
+    danger: true,
+    disabled: loggingOut.value,
+    dividerBefore: true
+  })
+  return items
+})
+
+function onUserMenuSelect(key: string) {
+  if (key === 'models') {
+    void router.push('/models')
+  } else if (key === 'manual') {
+    openManual()
+  } else if (key === 'feedback') {
+    store.toast('问题反馈链接暂未配置', 'info')
+  } else if (key === 'logout') {
+    void handleLogout()
+  }
+}
 const manualOpen = ref(false)
 const manualTopic = ref('')
 const manualTriggerRef = ref<HTMLButtonElement | null>(null)
@@ -310,10 +354,23 @@ async function handleLogout() {
     </div>
   </div>
 
-  <div v-else-if="store.state.user" class="layout" :class="{ 'screen-layout': isScreen, 'is-presenting': presenting }">
-    <aside v-if="!presenting" class="sidebar">
-      <div class="logo">
+  <div
+    v-else-if="store.state.user"
+    class="layout"
+    :class="{ 'screen-layout': isScreen, 'is-presenting': presenting, 'is-sidebar-collapsed': sidebarCollapsed }"
+  >
+    <aside v-if="!presenting && !sidebarCollapsed" class="sidebar">
+      <div class="logo sidebar-logo-row">
         <span>{{ PRODUCT_NAME }}</span>
+        <button
+          type="button"
+          class="sidebar-collapse-btn"
+          title="收起左侧导航栏"
+          aria-label="收起左侧导航栏"
+          @click="toggleSidebar"
+        >
+          ‹
+        </button>
       </div>
       <nav class="menu" aria-label="主导航">
         <template v-for="sec in visibleGroups" :key="sec.group">
@@ -335,6 +392,16 @@ async function handleLogout() {
     <div class="main">
       <header class="topbar">
         <div class="crumbs">
+          <button
+            v-if="!presenting"
+            type="button"
+            class="btn btn-sm btn-ghost sidebar-toggle-topbar"
+            :aria-expanded="!sidebarCollapsed"
+            :title="sidebarCollapsed ? '展开左侧导航栏' : '收起左侧导航栏'"
+            @click="toggleSidebar"
+          >
+            <span aria-hidden="true">{{ sidebarCollapsed ? '☰' : '◧' }}</span>
+          </button>
           <span>{{ PRODUCT_NAME }}</span>
           <span>/</span>
           <b>{{ currentCrumb }}</b>
@@ -361,99 +428,26 @@ async function handleLogout() {
             <AiMark class="manual-trigger-icon" />
             <span class="manual-trigger-label">工具助手</span>
           </button>
-          <button
-            v-if="!presenting"
-            ref="manualTriggerRef"
-            type="button"
-            class="btn manual-trigger-btn"
-            :class="isScreen ? '' : 'btn-sm'"
-            aria-haspopup="dialog"
-            :aria-expanded="manualOpen"
-            @click="openManual()"
+          <ActionDropdown
+            v-if="store.state.user && !presenting"
+            :items="userMenuItems"
+            align="right"
+            button-class="btn btn-sm user-menu-trigger"
+            @select="onUserMenuSelect"
           >
-            <svg
-              class="manual-trigger-icon"
-              viewBox="0 0 20 20"
-              fill="none"
-              aria-hidden="true"
-              focusable="false"
-            >
-              <rect
-                x="4"
-                y="2.25"
-                width="12.25"
-                height="15.5"
-                rx="1.75"
-                fill="var(--bg-card)"
-                stroke="var(--primary)"
-                stroke-width="1.5"
-              />
-              <path
-                d="M4.75 3.6c0-.47.38-.85.85-.85H7v14.5H5.6a.85.85 0 0 1-.85-.85V3.6Z"
-                fill="var(--primary-border)"
-                opacity="0.55"
-              />
-              <path
-                d="M7 2.5v15"
-                stroke="var(--primary)"
-                stroke-width="1.35"
-                opacity="0.45"
-              />
-              <path
-                d="M10.4 2.25v6.4l1.95-1.45 1.95 1.45v-6.4Z"
-                fill="var(--primary)"
-              />
-              <path
-                d="M9.5 11.75h4.25M9.5 14.25h3"
-                stroke="var(--primary)"
-                stroke-width="1.35"
-                stroke-linecap="round"
-                opacity="0.72"
-              />
-            </svg>
-            <span class="manual-trigger-label">使用手册</span>
-          </button>
-          <component
-            v-if="!presenting"
-            :is="feedbackUrl ? 'a' : 'button'"
-            class="btn manual-trigger-btn"
-            :class="{ 'btn-sm': !isScreen }"
-            v-bind="feedbackUrl
-              ? { href: feedbackUrl, target: '_blank', rel: 'noopener noreferrer', title: '在新标签页打开问题反馈' }
-              : { type: 'button', title: '问题反馈链接暂未配置' }"
-            @click="!feedbackUrl && store.toast('问题反馈链接暂未配置', 'info')"
-          >
-            <svg
-              class="manual-trigger-icon"
-              viewBox="0 0 20 20"
-              fill="none"
-              stroke="var(--primary)"
-              stroke-width="1.5"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-              focusable="false"
-            >
-              <path d="M5 3h10a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H9l-4.5 3v-3A3 3 0 0 1 2 12V6a3 3 0 0 1 3-3Z" fill="var(--bg-card)" />
-              <path d="M6 7.5h8M6 11h5" />
-            </svg>
-            <span class="manual-trigger-label">问题反馈</span>
-          </component>
-          <div v-if="store.state.user && !presenting" class="userbox" style="cursor: default; gap: 10px">
-            <RouterLink
-              to="/models"
-              class="btn btn-sm btn-ghost model-pref-link"
-              :class="{ active: route.path === '/models' }"
-              title="设置我的默认 AI 模型"
-            >
-              我的模型
-            </RouterLink>
-            <span class="tag tag-processing">{{ roleLabel(store.state.user.role) }}</span>
-            <AccountAvatar :key="store.state.user.id" :user-id="store.state.user.id" />
-            <button type="button" class="btn btn-sm" :disabled="loggingOut" @click="handleLogout">
-              {{ loggingOut ? '退出中…' : '退出' }}
-            </button>
-          </div>
+            <template #trigger>
+              <AccountAvatar :key="store.state.user.id" :user-id="store.state.user.id" />
+              <span class="user-menu-name">{{ store.state.user.name || store.state.user.id }}</span>
+              <span class="ad-caret" aria-hidden="true">▾</span>
+            </template>
+            <template #header>
+              <div class="user-menu-hd">
+                <div class="user-menu-hd-name">{{ store.state.user.name || store.state.user.id }}</div>
+                <span class="tag tag-processing">{{ roleLabel(store.state.user.role) }}</span>
+              </div>
+              <div class="user-menu-divider" />
+            </template>
+          </ActionDropdown>
         </div>
       </header>
       <main class="content">
@@ -618,5 +612,76 @@ async function handleLogout() {
 }
 .manual-trigger-label {
   line-height: 1.2;
+}
+.sidebar-logo-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.sidebar-collapse-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.sidebar-collapse-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+}
+.sidebar-toggle-topbar {
+  padding: 2px 7px;
+  margin-right: 4px;
+  font-size: 14px;
+  color: var(--text-2);
+}
+.screen-layout.is-sidebar-collapsed {
+  --screen-vw: 1vw;
+}
+.crumbs {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.user-menu-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px 3px 5px;
+  border-radius: 999px;
+}
+.user-menu-name {
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  color: var(--text-1);
+  max-width: 100px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.user-menu-hd {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px 4px;
+}
+.user-menu-hd-name {
+  font-size: var(--fs-sm);
+  font-weight: 600;
+  color: var(--text-1);
+}
+.user-menu-divider {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--border-2);
 }
 </style>

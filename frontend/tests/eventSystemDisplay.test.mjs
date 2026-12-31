@@ -380,9 +380,9 @@ test('ProjectEventRemediationPanel 详情：区分所属系统与原始事实采
   await aiModal.props.onRefresh()
   assert.equal(ui.calls.detail, beforeDetailCalls + 1)
 
-  // 切换到「整改待办与 Jira 跟进」工作区并点击「转 Jira」按钮，验证 JiraSyncModal 透传
+  // 切换到「整改待办」工作区并点击「转 Jira」按钮，验证 JiraSyncModal 透传
   const tasksTab = collectVNodes(ui.tree).find(
-    (n) => n.type === 'button' && hasClass(n, 'rem-ws-tab') && vnodeText(n).includes('整改待办与 Jira 跟进')
+    (n) => n.type === 'button' && hasClass(n, 'rem-inline-seg-btn') && vnodeText(n).includes('整改待办')
   )
   assert.ok(tasksTab)
   tasksTab.props.onClick()
@@ -435,7 +435,7 @@ test('ProjectEventRemediationPanel 详情：区分所属系统与原始事实采
 
   // 无 system 时打开转 Jira 也不得回退使用 system_ids
   const noSysTasksTab = collectVNodes(noSysUi.tree).find(
-    (n) => n.type === 'button' && hasClass(n, 'rem-ws-tab') && vnodeText(n).includes('整改待办与 Jira 跟进')
+    (n) => n.type === 'button' && hasClass(n, 'rem-inline-seg-btn') && vnodeText(n).includes('整改待办')
   )
   noSysTasksTab.props.onClick()
   await vue.nextTick()

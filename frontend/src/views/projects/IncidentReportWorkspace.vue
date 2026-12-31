@@ -1,13 +1,16 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, reactive, ref, watch } from 'vue'
 import AiMark from '@/components/AiMark.vue'
+import ActionDropdown, { type DropdownMenuItem } from '@/components/ActionDropdown.vue'
 import AppModal from '@/components/AppModal.vue'
 import ConfirmedDateTime from '@/components/ConfirmedDateTime.vue'
+import JiraKeyBadge from '@/components/JiraKeyBadge.vue'
 import JiraSystemPicker from '@/components/JiraSystemPicker.vue'
 import IncidentAiTasksModal from './IncidentAiTasksModal.vue'
 import { api, ApiError } from '@/api/client'
 import type {
   EventRemediationDetail,
+  EventRemediationTask,
   IncidentPlanItem,
   IncidentQualityItem,
   IncidentReportStage,
@@ -17,7 +20,7 @@ import type {
 } from '@/api/types'
 import { useJiraGatewayOptions } from '@/composables/useJiraGatewayOptions'
 import { useAppStore } from '@/stores/app'
-import { formatDateTime, priorityLabel } from '@/utils/format'
+import { formatDateTime, jiraAssigneeText, priorityLabel } from '@/utils/format'
 import {
   normalizeEventSystemText,
   validateJiraGatewayRow,
@@ -31,12 +34,16 @@ const props = defineProps<{
   totalTasks: number
   doneTasks: number
   compactChrome?: boolean
+  viewMode?: 'edit' | 'preview'
+  hideToolbarModeSwitch?: boolean
+  hideToolbarMore?: boolean
 }>()
 
 const emit = defineEmits<{
   (e: 'updated', detail: EventRemediationDetail): void
   (e: 'go-tasks'): void
   (e: 'refresh'): void
+  (e: 'update:viewMode', mode: 'edit' | 'preview'): void
 }>()
 
 const store = useAppStore()
@@ -58,8 +65,15 @@ const canGroupReview = computed(() =>
   store.isManager.value && props.detail.can_group_review === true && !reviewDenied.value
 )
 
-const viewMode = ref<'edit' | 'preview'>('edit')
-const showEditor = computed(() => !props.compactChrome && viewMode.value === 'edit' && canEdit.value)
+const localViewMode = ref<'edit' | 'preview'>(props.viewMode || 'edit')
+const currentViewMode = computed<'edit' | 'preview'>({
+  get: () => props.viewMode ?? localViewMode.value,
+  set: (next) => {
+    localViewMode.value = next
+    emit('update:viewMode', next)
+  }
+})
+const showEditor = computed(() => currentViewMode.value === 'edit' && canEdit.value)
 const aiTasksOpen = ref(false)
 const qualityModalOpen = ref(false)
 const flowHostRef = ref<HTMLElement | null>(null)
@@ -650,7 +664,9 @@ function syncFromDetail(d: EventRemediationDetail, force = false, resetViewMode 
     reviewParticipantsText.value = savedReviewParticipants.value
     reviewComment.value = ''
     qualityModalOpen.value = false
-    viewMode.value = d.report_stage === 'published' ? 'preview' : 'edit'
+    if (props.viewMode === undefined) {
+      localViewMode.value = d.report_stage === 'published' ? 'preview' : 'edit'
+    }
     planJiraSession++
     planJiraModal.open = false
   }
@@ -1072,7 +1088,80 @@ function formatShortTime(iso: string | null | undefined): string {
   }).format(when)
 }
 
-defineExpose({ hasUnsavedDraft })
+function linkedTaskForPlanItem(item: IncidentPlanItem): EventRemediationTask | null {
+  const tasks = props.detail.tasks || []
+  if (item.task_id) {
+    const byId = tasks.find((t) => t.id === item.task_id)
+    if (byId) return byId
+  }
+  const key = (item.jira_key || '').trim().toUpperCase()
+  if (key) {
+    const byKey = tasks.find((t) => (t.jira_key || '').trim().toUpperCase() === key)
+    if (byKey) return byKey
+  }
+  return null
+}
+
+const reportMoreMenuItems = computed<DropdownMenuItem[]>(() => {
+  const items: DropdownMenuItem[] = []
+  if (canEdit.value) {
+    items.push({
+      key: 'ai_draft',
+      label: busyAction.value === 'draft' ? 'AI 填充中…' : 'AI 填充初稿',
+      disabled: reviewBlocked.value,
+      title: dirty.value ? '请先保存当前修改' : '重新生成后需重新复核'
+    })
+    if (currentViewMode.value === 'edit') {
+      items.push({
+        key: 'save',
+        label: busyAction.value === 'save' ? '保存中…' : '保存草稿',
+        disabled: reportWriteBlocked.value || !dirty.value
+      })
+    }
+    if (stage.value === 'published') {
+      items.push({
+        key: 'ai_tasks',
+        label: 'AI 拆解改进计划 → 创建待办 & Jira',
+        primary: true,
+        disabled: Boolean(busyAction.value),
+        dividerBefore: true
+      })
+    }
+  }
+  const canExport = !dirty.value && (stage.value === 'published' || currentViewMode.value === 'preview')
+  if (canExport) {
+    items.push({
+      key: 'export_docx',
+      label: '导出 Word',
+      href: api.incidentReportExportUrl(props.projectId, props.detail.event.id, 'docx'),
+      download: true,
+      dividerBefore: items.length > 0
+    })
+    items.push({
+      key: 'export_md',
+      label: '导出 MD',
+      href: api.incidentReportExportUrl(props.projectId, props.detail.event.id, 'md'),
+      download: true
+    })
+  }
+  return items
+})
+
+function onReportMoreSelect(key: string) {
+  if (key === 'ai_draft') void handleAiDraft()
+  else if (key === 'save') void handleSaveReport(false)
+  else if (key === 'ai_tasks') void openAiTasks()
+}
+
+defineExpose({
+  hasUnsavedDraft,
+  triggerAiDraft: () => handleAiDraft(),
+  triggerSaveDraft: () => handleSaveReport(false),
+  triggerAiTasks: () => openAiTasks(),
+  openQualityModal: () => { qualityModalOpen.value = true },
+  isDirty: dirty,
+  isBusy: writing
+})
 </script>
 
 <template>
@@ -1169,50 +1258,72 @@ defineExpose({ hasUnsavedDraft })
           </div>
         </div>
 
+        <!-- 评审已通过状态气泡（常态仅显示紧凑徽章，悬浮或聚焦弹出完整评审意见与记录） -->
+        <div v-if="stage === 'published'" class="ir-bubble-host" tabindex="0">
+          <span class="tag tag-success ir-review-pill-trigger">
+            ✓ 评审通过
+          </span>
+          <div class="ir-hover-bubble ir-review-bubble" role="tooltip">
+            <div class="ir-bubble-row">
+              <span class="tag tag-success">已通过 · 报告已输出</span>
+              <span v-if="groupReview.reviewed_at" class="t-xs t-3 t-num">{{ formatShortTime(groupReview.reviewed_at) }}</span>
+            </div>
+            <div class="ir-bubble-desc">
+              <b>评审通过：</b>{{ groupReview.comment || '同意输出正式事件报告' }}
+            </div>
+            <div class="ir-bubble-row t-xs t-2">
+              评审人：{{ groupReview.reviewer_name || '—' }} · 参与评审：{{ (groupReview.participants || []).join('、') || '—' }}
+            </div>
+            <div v-if="groupReview.history && groupReview.history.length" class="ir-bubble-history">
+              <div class="t-xs t-3 mb-1">评审记录（{{ groupReview.history.length }} 次）</div>
+              <div v-for="(h, i) in groupReview.history" :key="i" class="t-xs ir-bubble-hist-row">
+                <span class="tag" :class="h.decision === 'approve' ? 'tag-success' : 'tag-warning'">
+                  {{ h.decision === 'approve' ? '通过' : '退回' }}
+                </span>
+                <span class="t-num t-3">{{ formatShortTime(h.reviewed_at) }}</span>
+                <b>{{ h.reviewer_name }}</b>：{{ h.comment }}
+              </div>
+            </div>
+          </div>
+        </div>
+
         <span v-if="dirty" class="tag tag-warning">有未保存修改</span>
       </div>
 
       <div class="ir-toolbar-right">
-        <div class="ir-mode-switch" role="tablist" aria-label="报告视图模式">
+        <div
+          v-if="!hideToolbarModeSwitch"
+          class="ir-mode-switch"
+          role="tablist"
+          aria-label="报告视图模式"
+        >
           <button
             type="button"
             role="tab"
             class="ir-mode-btn"
-            :class="{ active: viewMode === 'edit' }"
-            :aria-selected="viewMode === 'edit'"
-            @click="viewMode = 'edit'"
+            :class="{ active: currentViewMode === 'edit' }"
+            :aria-selected="currentViewMode === 'edit'"
+            @click="currentViewMode = 'edit'"
           >
-            编辑与复核
+            <span aria-hidden="true">✎</span> 编辑报告
           </button>
           <button
             type="button"
             role="tab"
             class="ir-mode-btn"
-            :class="{ active: viewMode === 'preview' }"
-            :aria-selected="viewMode === 'preview'"
-            @click="viewMode = 'preview'"
+            :class="{ active: currentViewMode === 'preview' }"
+            :aria-selected="currentViewMode === 'preview'"
+            @click="currentViewMode = 'preview'"
           >
-            正式报告预览
+            <span aria-hidden="true">📄</span> 正式预览
           </button>
         </div>
 
         <button
-          v-if="canEdit"
-          type="button"
-          class="btn btn-sm ir-ai-btn"
-          :disabled="reviewBlocked"
-          :title="dirty ? '请先保存当前修改' : '重新生成后需重新复核'"
-          @click="handleAiDraft"
-        >
-          <AiMark class="ir-ai-ico" />
-          {{ busyAction === 'draft' ? 'AI 填充中…' : 'AI 填充初稿' }}
-        </button>
-
-        <button
-          v-if="canEdit && viewMode === 'edit'"
+          v-if="canEdit && currentViewMode === 'edit' && dirty"
           type="button"
           class="btn btn-sm"
-          :disabled="reportWriteBlocked || !dirty"
+          :disabled="reportWriteBlocked"
           @click="handleSaveReport(false)"
         >
           {{ busyAction === 'save' ? '保存中…' : '保存草稿' }}
@@ -1248,25 +1359,54 @@ defineExpose({ hasUnsavedDraft })
           进入 SRE 群体评审
         </button>
 
-        <span v-if="dirty && viewMode === 'preview'" class="t-xs t-3">保存修改后可导出</span>
-        <template v-if="!dirty && (stage === 'published' || viewMode === 'preview')">
-          <a
-            class="btn btn-sm"
-            :href="api.incidentReportExportUrl(projectId, detail.event.id, 'docx')"
-            download
-          >
-            导出 Word
-          </a>
-          <a
-            class="btn btn-sm"
-            :href="api.incidentReportExportUrl(projectId, detail.event.id, 'md')"
-            download
-          >
-            导出 MD
-          </a>
-        </template>
+        <ActionDropdown
+          v-if="!hideToolbarMore && reportMoreMenuItems.length > 0"
+          label="更多报告操作"
+          :items="reportMoreMenuItems"
+          align="right"
+          stealth
+          title="AI 填充、保存草稿或导出报告"
+          @select="onReportMoreSelect"
+        />
       </div>
     </section>
+
+    <!-- 会中精简模式切换为编辑态时，展示轻量保存/复核快捷条，无需再展开额外工具栏 -->
+    <div v-if="compactChrome && showEditor" class="ir-compact-edit-bar">
+      <span class="t-xs t-2">
+        <span class="tag tag-processing" style="margin-right: 6px">编辑模式</span>
+        <span v-if="dirty" class="tag tag-warning">有未保存修改</span>
+        <span v-else>可直接修改 7 步报告正文与改进计划</span>
+      </span>
+      <div class="flex items-center gap-2 flex-wrap">
+        <button
+          type="button"
+          class="btn btn-sm"
+          :disabled="reportWriteBlocked || !dirty"
+          @click="handleSaveReport(false)"
+        >
+          {{ busyAction === 'save' ? '保存中…' : '保存草稿' }}
+        </button>
+        <button
+          v-if="stage === 'draft' || dirty"
+          type="button"
+          class="btn btn-sm btn-primary"
+          :disabled="reportWriteBlocked"
+          @click="handleSreApproveAndAiCheck"
+        >
+          {{ busyAction === 'sre_approve' ? '复核与 AI 质检中…' : '复核通过 → AI 质检' }}
+        </button>
+        <button
+          v-else-if="stage === 'sre_approved'"
+          type="button"
+          class="btn btn-sm btn-primary"
+          :disabled="reviewBlocked"
+          @click="handleAiQualityReview"
+        >
+          {{ busyAction === 'ai_review' ? 'AI 质检中…' : 'AI 质检复核' }}
+        </button>
+      </div>
+    </div>
 
     <div v-if="qualityModalDirty && !qualityModalOpen" class="ir-alert ir-alert-warn ir-alert-conflict" role="alert">
       <span>质检选项尚未保存。请先保存或放弃质检修改，再编辑报告或提交评审。</span>
@@ -1283,45 +1423,24 @@ defineExpose({ hasUnsavedDraft })
       {{ detail.report_data.notice }}
     </div>
 
-    <!-- SRE 群体评审卡片（会中精简模式默认隐藏，状态文字做成悬浮气泡） -->
+    <!-- SRE 群体评审卡片（仅待评审或退回修改时展开表单；已通过状态已折叠为顶部悬浮气泡） -->
     <section
-      v-if="!compactChrome && (reviewDirty || stage === 'ai_checked' || stage === 'published' || groupReview.status)"
+      v-if="!compactChrome && (reviewDirty || stage === 'ai_checked' || (stage !== 'published' && groupReview.status === 'rejected'))"
       class="panel ir-card ir-review-card"
-      :class="{ 'is-published': stage === 'published', 'is-ready': stage === 'ai_checked' }"
+      :class="{ 'is-ready': stage === 'ai_checked' }"
     >
       <div class="ir-card-hd">
         <div class="ir-card-title-group ir-bubble-host" tabindex="0">
           <span class="ir-badge-num">评审</span>
           <h3>SRE 群体评审与报告输出</h3>
           <div
-            v-if="stage === 'published' || stage === 'ai_checked' || groupReview.status === 'rejected'"
+            v-if="stage === 'ai_checked' || groupReview.status === 'rejected'"
             class="ir-hover-bubble"
             role="tooltip"
           >
-            <span v-if="stage === 'published'" class="tag tag-success">已通过 · 报告已输出</span>
-            <span v-else-if="stage === 'ai_checked'" class="tag tag-processing">待 SRE 群体评审</span>
+            <span v-if="stage === 'ai_checked'" class="tag tag-processing">待 SRE 群体评审</span>
             <span v-else-if="groupReview.status === 'rejected'" class="tag tag-warning">上次评审退回修改</span>
           </div>
-        </div>
-        <button
-          v-if="canEdit && stage === 'published'"
-          type="button"
-          class="btn btn-sm btn-primary"
-          @click="openAiTasks"
-        >
-          <AiMark class="ir-ai-ico" />
-          AI 拆解改进计划 → 创建待办 & Jira
-        </button>
-      </div>
-
-      <div v-if="stage === 'published'" class="ir-published-banner">
-        <div>
-          <b>评审通过：</b>{{ groupReview.comment || '同意输出正式事件报告' }}
-          <span class="t-xs t-2 ml-2">
-            评审人：{{ groupReview.reviewer_name || '—' }} ·
-            参与评审：{{ (groupReview.participants || []).join('、') || '—' }} ·
-            {{ formatShortTime(groupReview.reviewed_at) }}
-          </span>
         </div>
       </div>
 
@@ -1400,9 +1519,9 @@ defineExpose({ hasUnsavedDraft })
       :inert="writing"
       aria-label="事件报告正文"
       class="panel ir-card ir-doc-card"
-      :class="{ 'is-preview': viewMode === 'preview' }"
+      :class="{ 'is-preview': currentViewMode === 'preview' }"
     >
-      <div class="ir-doc-header" v-if="viewMode === 'preview'">
+      <div class="ir-doc-header" v-if="currentViewMode === 'preview'">
         <h2 class="ir-doc-title t-num" :title="detail.event.title">
           {{ detail.event.jira_key || `INC-${detail.event.id}` }}
         </h2>
@@ -1418,7 +1537,10 @@ defineExpose({ hasUnsavedDraft })
         <div class="ir-sec-hd">
           <span class="ir-sec-idx">一</span>
           <h4>场景描述</h4>
-          <span class="t-xs t-3">对应拉取的故障现象描述与通报信息</span>
+          <span class="ir-bubble-host ir-hint-host" tabindex="0" aria-label="填写说明">
+            <span class="ir-hint-icon" aria-hidden="true">ⓘ</span>
+            <span class="ir-hover-bubble ir-hint-bubble" role="tooltip">对应拉取的故障现象描述与通报信息</span>
+          </span>
         </div>
         <textarea
           v-if="showEditor"
@@ -1437,7 +1559,10 @@ defineExpose({ hasUnsavedDraft })
         <div class="ir-sec-hd">
           <span class="ir-sec-idx">二</span>
           <h4>结论</h4>
-          <span class="t-xs t-3">描述告警 / 事件的根本原因</span>
+          <span class="ir-bubble-host ir-hint-host" tabindex="0" aria-label="填写说明">
+            <span class="ir-hint-icon" aria-hidden="true">ⓘ</span>
+            <span class="ir-hover-bubble ir-hint-bubble" role="tooltip">描述告警 / 事件的根本原因</span>
+          </span>
         </div>
         <textarea
           v-if="showEditor"
@@ -1456,7 +1581,10 @@ defineExpose({ hasUnsavedDraft })
         <div class="ir-sec-hd">
           <span class="ir-sec-idx">三</span>
           <h4>处置方式</h4>
-          <span class="t-xs t-3">对应拉取的现场应急处置步骤（建议按序编号）</span>
+          <span class="ir-bubble-host ir-hint-host" tabindex="0" aria-label="填写说明">
+            <span class="ir-hint-icon" aria-hidden="true">ⓘ</span>
+            <span class="ir-hover-bubble ir-hint-bubble" role="tooltip">对应拉取的现场应急处置步骤（建议按序编号）</span>
+          </span>
         </div>
         <textarea
           v-if="showEditor"
@@ -1470,13 +1598,16 @@ defineExpose({ hasUnsavedDraft })
         <div v-else class="ir-prose">{{ form.handling || '（暂未填写）' }}</div>
       </div>
 
-      <!-- 四、改进计划（短期解决方案 + 长期解决方案，支持仅填想法保存、选填 Jira 与逐条确定生成待办 & Jira） -->
+      <!-- 四、改进计划（短期解决方案 + 长期解决方案，正式预览模式不显示批量转待办与查看跟进待办按钮） -->
       <div class="ir-section ir-section-plans">
         <div class="ir-sec-hd">
           <span class="ir-sec-idx">四</span>
           <h4>改进计划</h4>
-          <span class="t-xs t-3">可先仅填写整改事项保存想法；确定跟进人与起止时间后可逐条点击「确定」生成待办与 Jira</span>
-          <div class="ir-sec-ops">
+          <span class="ir-bubble-host ir-hint-host" tabindex="0" aria-label="填写说明">
+            <span class="ir-hint-icon" aria-hidden="true">ⓘ</span>
+            <span class="ir-hover-bubble ir-hint-bubble" role="tooltip">可先仅填写整改事项保存想法；确定跟进人与起止时间后可逐条点击「确定」生成待办与 Jira</span>
+          </span>
+          <div v-if="showEditor" class="ir-sec-ops">
             <button
               v-if="canEdit"
               type="button"
@@ -1593,16 +1724,34 @@ defineExpose({ hasUnsavedDraft })
                     <option value="medium">中</option>
                     <option value="low">低</option>
                   </select>
-                  <input
-                    v-model="item.jira_key"
-                    type="text"
-                    maxlength="100"
-                    class="input input-sm t-num"
-                    placeholder="选填，如 OPS-123"
-                    aria-label="Jira 任务（选填）"
-                    :disabled="Boolean(item.task_id)"
-                    @input="markDirty"
-                  />
+                  <div class="ir-pi-jira-cell">
+                    <JiraKeyBadge
+                      v-if="item.task_id && item.jira_key"
+                      :jira-key="item.jira_key"
+                      :jira-status="linkedTaskForPlanItem(item)?.jira_status || item.jira_status"
+                      :title="linkedTaskForPlanItem(item)?.title || item.title"
+                      :assignee="linkedTaskForPlanItem(item)?.assignee_name || planAssigneeLabel(item)"
+                      :jira-assignee="linkedTaskForPlanItem(item) ? jiraAssigneeText(linkedTaskForPlanItem(item)!) : ''"
+                      :start-date="item.start_date"
+                      :end-date="item.end_date"
+                      :due-date="linkedTaskForPlanItem(item)?.due_date"
+                      :local-done="linkedTaskForPlanItem(item)?.done"
+                      :sync-state="linkedTaskForPlanItem(item)?.sync_state || item.sync_state"
+                      :sync-error="linkedTaskForPlanItem(item)?.sync_error"
+                      align="right"
+                    />
+                    <input
+                      v-else
+                      v-model="item.jira_key"
+                      type="text"
+                      maxlength="100"
+                      class="input input-sm t-num"
+                      placeholder="选填，如 OPS-123"
+                      aria-label="Jira 任务（选填）"
+                      :disabled="Boolean(item.task_id)"
+                      @input="markDirty"
+                    />
+                  </div>
                   <div class="ir-pi-ops">
                     <button
                       v-if="item.task_id"
@@ -1666,7 +1815,21 @@ defineExpose({ hasUnsavedDraft })
                     <td class="t-num">{{ item.end_date || '—' }}</td>
                     <td>{{ priorityLabel(item.priority) }}</td>
                     <td class="t-num">
-                      <span v-if="item.jira_key" class="tag tag-processing">{{ item.jira_key }}</span>
+                      <JiraKeyBadge
+                        v-if="item.jira_key"
+                        :jira-key="item.jira_key"
+                        :jira-status="linkedTaskForPlanItem(item)?.jira_status || item.jira_status"
+                        :title="linkedTaskForPlanItem(item)?.title || item.title"
+                        :assignee="linkedTaskForPlanItem(item)?.assignee_name || planAssigneeLabel(item)"
+                        :jira-assignee="linkedTaskForPlanItem(item) ? jiraAssigneeText(linkedTaskForPlanItem(item)!) : ''"
+                        :start-date="item.start_date"
+                        :end-date="item.end_date"
+                        :due-date="linkedTaskForPlanItem(item)?.due_date"
+                        :local-done="linkedTaskForPlanItem(item)?.done"
+                        :sync-state="linkedTaskForPlanItem(item)?.sync_state || item.sync_state"
+                        :sync-error="linkedTaskForPlanItem(item)?.sync_error"
+                        align="right"
+                      />
                       <span v-else-if="item.task_id && item.sync_state === 'queued'" class="tag tag-default">同步中…</span>
                       <span v-else class="t-3">—</span>
                     </td>
@@ -1684,7 +1847,10 @@ defineExpose({ hasUnsavedDraft })
         <div class="ir-sec-hd">
           <span class="ir-sec-idx">五</span>
           <h4>影响范围</h4>
-          <span class="t-xs t-3">明确是否影响业务、批次/交易延迟与持续时长</span>
+          <span class="ir-bubble-host ir-hint-host" tabindex="0" aria-label="填写说明">
+            <span class="ir-hint-icon" aria-hidden="true">ⓘ</span>
+            <span class="ir-hover-bubble ir-hint-bubble" role="tooltip">明确是否影响业务、批次/交易延迟与持续时长</span>
+          </span>
         </div>
         <textarea
           v-if="showEditor"
@@ -1774,7 +1940,10 @@ defineExpose({ hasUnsavedDraft })
         <div class="ir-sec-hd">
           <span class="ir-sec-idx">七</span>
           <h4>事件分析过程（排查路径）</h4>
-          <span class="t-xs t-3">从开始到发现有用线索花了多少时间，及排查定位链路</span>
+          <span class="ir-bubble-host ir-hint-host" tabindex="0" aria-label="填写说明">
+            <span class="ir-hint-icon" aria-hidden="true">ⓘ</span>
+            <span class="ir-hover-bubble ir-hint-bubble" role="tooltip">从开始到发现有用线索花了多少时间，及排查定位链路</span>
+          </span>
         </div>
         <textarea
           v-if="showEditor"
@@ -2331,26 +2500,47 @@ defineExpose({ hasUnsavedDraft })
 }
 .ir-mode-switch {
   display: inline-flex;
-  padding: 2px;
-  border-radius: var(--radius);
-  background: var(--bg-page);
-  border: 1px solid var(--border);
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 8px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
 }
 .ir-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   border: 0;
   background: transparent;
-  padding: 4px 10px;
+  padding: 4px 11px;
   font-size: var(--fs-xs);
-  color: var(--text-2);
-  border-radius: var(--radius-sm);
+  font-weight: 500;
+  color: #1d4ed8;
+  border-radius: 6px;
   cursor: pointer;
-  transition: all 0.15s ease;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+.ir-mode-btn:hover:not(.active) {
+  background: rgba(255, 255, 255, 0.72);
 }
 .ir-mode-btn.active {
-  background: var(--bg-card);
-  color: var(--primary);
+  background: var(--primary);
+  color: #fff;
   font-weight: 600;
-  box-shadow: var(--shadow-1);
+  box-shadow: 0 2px 6px rgba(22, 119, 255, 0.25);
+}
+.ir-compact-edit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-radius: var(--radius);
+  border: 1px solid #bfdbfe;
+  background: #f8fbff;
 }
 .ir-ai-btn {
   display: inline-flex;
@@ -2886,11 +3076,78 @@ defineExpose({ hasUnsavedDraft })
   gap: 6px;
 }
 .ir-bubble-host:hover .ir-hover-bubble,
+.ir-bubble-host:focus .ir-hover-bubble,
 .ir-bubble-host:focus-within .ir-hover-bubble {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
   transform: translateY(0);
+}
+.ir-review-pill-trigger {
+  cursor: default;
+  font-weight: 600;
+}
+.ir-review-bubble {
+  min-width: 300px;
+  max-width: 440px;
+  white-space: normal;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ir-bubble-desc {
+  font-size: var(--fs-sm);
+  line-height: 1.5;
+  color: var(--text-1);
+  word-break: break-word;
+}
+.ir-bubble-history {
+  border-top: 1px dashed var(--border-2);
+  padding-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ir-bubble-hist-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  line-height: 1.45;
+}
+.ir-hint-host {
+  outline: none;
+}
+.ir-hint-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  font-size: 12px;
+  color: var(--text-3);
+  cursor: help;
+}
+.ir-hint-host:hover .ir-hint-icon,
+.ir-hint-host:focus .ir-hint-icon {
+  color: var(--primary);
+  background: var(--primary-bg);
+}
+.ir-hint-bubble {
+  max-width: 340px;
+  white-space: normal;
+  font-size: var(--fs-xs);
+  line-height: 1.5;
+  color: var(--text-2);
+}
+.ir-pi-jira-cell {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+.ir-pi-jira-cell > input {
+  width: 100%;
 }
 
 @media (max-width: 1080px) {

@@ -237,3 +237,35 @@ class EventRemediationTests(TestCase):
         self.assertNotIn("会后方案", str(self.client.get(url+"/minutes", {"edition":"km"}).content.decode()))
         minutes = self.client.get(url+"/minutes", {"edition":"execution"}).json()
         self.assertEqual(str(minutes["sections"]).count("老待办"), 1)
+
+    def test_event_archive_status_and_meeting_autopull_exclusion(self):
+        self.client.force_login(self.admin)
+        start = self.today - timedelta(days=6)
+        end = self.today
+        params = {"start_date": str(start), "end_date": str(end), "kind": "week"}
+        ev = ProjectEvent.objects.create(project=self.a, recorder=self.admin, occurred_at=self.now, title="可归档事件")
+        path = f"/api/projects/{self.a.pk}/events/{ev.pk}/remediation"
+        # Default status is active (进行中) and included in meeting preview
+        detail = self.client.get(path).json()
+        self.assertEqual(detail["event_status"], "active")
+        self.assertIsNone(detail["archived_at"])
+        preview_ids = [e["id"] for p in self.client.get("/api/meetings/preview", params).json()["projects"] for e in p.get("meeting_events", [])]
+        self.assertIn(ev.pk, preview_ids)
+        # Non-manager reader cannot archive
+        self.client.force_login(self.reader)
+        self.send("patch", path, {"version": detail["version"], "archived": True}, 403)
+        # Manager can archive -> excluded from auto-pulled meetings, listed as archived
+        self.client.force_login(self.admin)
+        archived = self.send("patch", path, {"version": detail["version"], "archived": True})
+        self.assertEqual(archived["event_status"], "archived")
+        self.assertTrue(bool(archived["archived_at"]))
+        listed = next(row for row in self.client.get(f"/api/projects/{self.a.pk}/remediations").json() if row["id"] == ev.pk)
+        self.assertEqual(listed["event_status"], "archived")
+        preview_ids_after = [e["id"] for p in self.client.get("/api/meetings/preview", params).json()["projects"] for e in p.get("meeting_events", [])]
+        self.assertNotIn(ev.pk, preview_ids_after)
+        # Unarchive restores active status and auto-pull visibility
+        restored = self.send("patch", path, {"version": archived["version"], "archived": False})
+        self.assertEqual(restored["event_status"], "active")
+        self.assertIsNone(restored["archived_at"])
+        preview_ids_restored = [e["id"] for p in self.client.get("/api/meetings/preview", params).json()["projects"] for e in p.get("meeting_events", [])]
+        self.assertIn(ev.pk, preview_ids_restored)

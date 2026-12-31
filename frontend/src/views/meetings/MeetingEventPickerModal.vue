@@ -220,6 +220,7 @@ function restoreAutoPull() {
           <div class="flex items-center gap-2 flex-wrap">
             <span v-if="ev.level" class="tag tag-warning">{{ ev.level }}</span>
             <span v-if="ev.jira_key" class="tag tag-processing t-num">{{ ev.jira_key }}</span>
+            <span v-if="ev.event_status === 'archived' || ev.archived_at" class="tag tag-default">已归档</span>
             <b class="t-sm t-1">{{ ev.title }}</b>
           </div>
           <div class="t-xs t-3 mt-1">

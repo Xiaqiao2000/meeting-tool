@@ -169,6 +169,11 @@ def meetings(request, data, pk=None):
         require(not pk and isinstance(agenda, dict), "初始议程仅在建会时可填写，请检查议程格式")
         edit_agenda(m, agenda)
         m.save(update_fields=["agenda", "excluded_ids"])
+    if not pk and data.get("start_immediately"):
+        require(boolean(data["start_immediately"], "start_immediately"), "start_immediately 无效")
+        _freeze_agenda(m)
+        m.status = "live"
+        m.save(update_fields=["agenda", "current_project_id", "status"])
     audit(request.user, "update" if pk else "create", m, before=before, after=meeting_json(m))
     detail = meeting_detail(m)
     if "initial_agenda" in data:
@@ -299,6 +304,35 @@ def save_report(user, meeting, data):
                   after={"project_id": project.pk, "conclusion": conclusion})
 
 
+def _freeze_agenda(m):
+    """Validate and freeze the meeting agenda in-place before locking or direct starting."""
+    locked_at = stamp(timezone.now())
+    rows = meeting_projects(m)
+    ids = [p["id"] for p in rows]
+    locked_projects = {
+        p.pk: p
+        for p in Project.objects.select_for_update().select_related("group").filter(pk__in=ids)
+    }
+    require(len(locked_projects) == len(ids), "项目状态已变化，请刷新", 409)
+    require(rows, "议程为空，请先加入项目")
+    surviving_events = valid_agenda_events({
+        pid: ev_ids for pid, ev_ids in agenda_event_ids(m).items()
+        if (proj := locked_projects.get(pid)) and proj.group_id and proj.group.kind == "events"
+    })
+    for pid, remaining in surviving_events.items():
+        require(remaining, f"「{locked_projects[pid].name}」指定事件已全部失效，请重新指定或确认按周期自动拉取", 409)
+    m.agenda = [
+        {
+            "project_id": p["id"],
+            "minutes": p["minutes"],
+            "locked_at": locked_at,
+            **({"event_ids": surviving_events[p["id"]]} if p["id"] in surviving_events else {}),
+        }
+        for p in rows
+    ]
+    m.current_project_id = rows[0]["id"]
+
+
 @endpoint("POST")
 @transaction.atomic
 def action(request, data, pk, op):
@@ -325,40 +359,19 @@ def action(request, data, pk, op):
     require(m.status != "ended", "会议已结束", 409)
     initial_status = m.status
     if op == "agenda":
-        require(m.status == "draft", "议程已锁定", 409)
+        require(m.status == "draft", "会议已开始，议程顺序已固定", 409)
         edit_agenda(m, data)
     elif op == "lock":
         require(m.status == "draft", "会议状态不支持锁定", 409)
-        locked_at = stamp(timezone.now())
-        rows = meeting_projects(m)
-        ids = [p["id"] for p in rows]
-        locked_projects = {
-            p.pk: p
-            for p in Project.objects.select_for_update().select_related("group").filter(pk__in=ids)
-        }
-        require(len(locked_projects) == len(ids), "项目状态已变化，请刷新", 409)
-        require(rows, "议程为空，请先加入项目")
-        surviving_events = valid_agenda_events({
-            pid: ids for pid, ids in agenda_event_ids(m).items()
-            if (proj := locked_projects.get(pid)) and proj.group_id and proj.group.kind == "events"
-        })
-        for pid, remaining in surviving_events.items():
-            require(remaining, f"「{locked_projects[pid].name}」指定事件已全部失效，请重新指定或确认按周期自动拉取", 409)
-        m.agenda = [
-            {
-                "project_id": p["id"],
-                "minutes": p["minutes"],
-                "locked_at": locked_at,
-                **({"event_ids": surviving_events[p["id"]]} if p["id"] in surviving_events else {}),
-            }
-            for p in rows
-        ]
-        m.status, m.current_project_id = "locked", rows[0]["id"]
+        _freeze_agenda(m)
+        m.status = "locked"
     elif op == "start":
-        require(m.status == "locked", "请先锁定议程", 409)
+        require(m.status in ("draft", "locked"), "当前会议状态不支持开始会议", 409)
+        if m.status == "draft":
+            _freeze_agenda(m)
         m.status = "live"
     elif op == "present":
-        require(m.status in ("locked", "live"), "请先锁定议程", 409)
+        require(m.status in ("locked", "live"), "请先开始会议", 409)
         pid = integer(data.get("project_id"), "project_id")
         require(any(r["project_id"] == pid for r in m.agenda), "请选择议程内项目")
         m.current_project_id = pid
@@ -377,7 +390,7 @@ def action(request, data, pk, op):
     save_change(m)
     if op in ("lock", "start", "end"):
         snapshot = {"status": m.status}
-        if op == "lock":
+        if op == "lock" or (op == "start" and initial_status == "draft"):
             snapshot["agenda"] = m.agenda
         audit(request.user, op, m, before={"status": initial_status}, after=snapshot)
     return meeting_detail(m)

@@ -1,19 +1,57 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import JiraKeyBadge from '@/components/JiraKeyBadge.vue'
 import { jiraAssigneeText, jiraReadFailed, jiraStatusClass, jiraStatusText, syncStateMeta, type JiraFields } from '@/utils/format'
+import { classifyJiraFourState } from '@/utils/jiraDisplay'
 
-const props = defineProps<{ item: JiraFields; issueOnly?: boolean }>()
+const props = defineProps<{
+  item: JiraFields & {
+    title?: string | null
+    assignee_name?: string | null
+    start_date?: string | null
+    end_date?: string | null
+    due_date?: string | null
+    done?: boolean
+    status?: string | null
+  }
+  issueOnly?: boolean
+}>()
 const sync = computed(() => syncStateMeta(props.item))
 const assignee = computed(() => jiraAssigneeText(props.item))
 const lastKnown = computed(() => jiraReadFailed(props.item) && props.item.jira_status?.trim())
+const fourState = computed(() =>
+  classifyJiraFourState(props.item.jira_status, {
+    localDone: props.item.done,
+    localStatus: props.item.status
+  })
+)
 </script>
 
 <template>
-  <span class="jira-info" :title="assignee ? `Jira 经办人：${assignee}` : undefined">
-    <span v-if="item.jira_key" class="t-num t-xs t-2">{{ item.jira_key }}</span>
-    <span v-if="item.jira_key || item.jira_status" class="jira-workflow">
+  <span class="jira-info">
+    <JiraKeyBadge
+      v-if="item.jira_key"
+      :jira-key="item.jira_key"
+      :jira-status="item.jira_status"
+      :title="item.title"
+      :assignee="item.assignee_name"
+      :jira-assignee="assignee"
+      :start-date="item.start_date"
+      :end-date="item.end_date"
+      :due-date="item.due_date"
+      :local-done="item.done"
+      :local-status="item.status"
+      :sync-state="item.sync_state"
+      :sync-error="item.sync_error"
+      align="left"
+      compact
+    />
+    <span v-else-if="item.jira_status" class="jira-workflow">
       <span class="t-xs t-2">{{ lastKnown ? '上次读取' : 'Jira 状态' }}</span>
-      <strong class="tag" :class="jiraStatusClass(item.jira_status)">{{ jiraStatusText(item) }}</strong>
+      <strong class="tag" :class="[jiraStatusClass(item.jira_status), fourState.pillClass]">{{ jiraStatusText(item) }}</strong>
+    </span>
+    <span v-if="item.jira_key && lastKnown" class="t-xs t-2">
+      上次读取：{{ jiraStatusText(item) }}
     </span>
     <template v-if="!issueOnly && sync.label">
       <span class="tag" :class="sync.cls" :title="sync.tip">{{ sync.label }}</span>

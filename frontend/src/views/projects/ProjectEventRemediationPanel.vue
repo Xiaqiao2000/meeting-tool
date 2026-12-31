@@ -9,6 +9,7 @@ import ProjectEventRecordModals from './ProjectEventRecordModals.vue'
 import IncidentReportWorkspace from './IncidentReportWorkspace.vue'
 import IncidentAiTasksModal from './IncidentAiTasksModal.vue'
 import AiMark from '@/components/AiMark.vue'
+import ActionDropdown, { type DropdownMenuItem } from '@/components/ActionDropdown.vue'
 import AiWritingPanel from '@/components/AiWritingPanel.vue'
 import { bringToProjectBoard, canPublishNote, focusDraftField } from '@/utils/personalDrafts'
 import AppModal from '@/components/AppModal.vue'
@@ -62,6 +63,8 @@ const props = defineProps<{
   embedded?: boolean
   compactChrome?: boolean
   workspaceTab?: 'report' | 'tasks'
+  reportMode?: 'edit' | 'preview'
+  hideDetailActionMenu?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -70,6 +73,7 @@ const emit = defineEmits<{
   (e: 'open-summaries'): void
   (e: 'detail-loaded', detail: EventRemediationDetail): void
   (e: 'update:workspaceTab', tab: 'report' | 'tasks'): void
+  (e: 'update:reportMode', mode: 'edit' | 'preview'): void
 }>()
 
 const store = useAppStore()
@@ -77,6 +81,210 @@ const route = useRoute()
 const router = useRouter()
 const recordModalsRef = ref<InstanceType<typeof ProjectEventRecordModals> | null>(null)
 const reportWorkspaceRef = ref<InstanceType<typeof IncidentReportWorkspace> | null>(null)
+const collectEventsRef = ref<InstanceType<typeof CollectProjectEvents> | null>(null)
+
+const listMoreMenuItems = computed<DropdownMenuItem[]>(() => {
+  const items: DropdownMenuItem[] = []
+  if (canEditCollectedOccurredAt.value) {
+    items.push({ key: 'collect', label: '手动采集事件' })
+  }
+  items.push({ key: 'export', label: '导出事件列表' })
+  items.push({ key: 'refresh', label: listLoading.value ? '刷新中…' : '刷新列表', disabled: listLoading.value, dividerBefore: true })
+  return items
+})
+
+function onListMoreSelect(key: string) {
+  if (key === 'collect') collectEventsRef.value?.show()
+  else if (key === 'export') recordModalsRef.value?.openExport()
+  else if (key === 'refresh') refreshListAndProject(false)
+}
+
+function isEventArchived(
+  item: { event_status?: string; archived_at?: string | null } | null | undefined
+): boolean {
+  return Boolean(item && (item.event_status === 'archived' || item.archived_at))
+}
+
+const detailArchived = computed(() => isEventArchived(detail.value))
+const togglingArchive = ref(false)
+const archivingListItemId = ref<number | null>(null)
+
+const localReportMode = ref<'edit' | 'preview'>(props.reportMode || 'edit')
+const activeReportMode = computed<'edit' | 'preview'>({
+  get: () => props.reportMode ?? localReportMode.value,
+  set: (next) => {
+    localReportMode.value = next
+    emit('update:reportMode', next)
+  }
+})
+
+async function handleToggleDetailArchive() {
+  const cur = detail.value
+  if (!cur || !cur.can_manage || togglingArchive.value) return
+  const nextArchived = !detailArchived.value
+  const targetProjectId = props.project.id
+  const targetEventId = cur.event.id
+  togglingArchive.value = true
+  try {
+    const updated = await api.updateEventRemediation(targetProjectId, targetEventId, {
+      version: cur.version,
+      archived: nextArchived
+    })
+    if (unmounted || props.project.id !== targetProjectId || props.selectedEventId !== targetEventId) return
+    detail.value = updated
+    store.toast(
+      nextArchived ? '事件已归档（后续会议不再自动拉取）' : '事件已恢复为进行中',
+      'success'
+    )
+    await refreshAfterMutation()
+  } catch (err) {
+    if (unmounted) return
+    store.notifyError(err, nextArchived ? '归档事件失败' : '取消归档失败')
+    if (err instanceof ApiError && err.status === 409) {
+      await loadDetail(true)
+    }
+  } finally {
+    togglingArchive.value = false
+  }
+}
+
+function canQuickToggleListArchive(item: EventRemediationListItem): boolean {
+  if (typeof store.canManageProject === 'function' && store.canManageProject(props.project)) return true
+  const uid = store.state.user?.id || ''
+  return Boolean(uid && item.owner === uid)
+}
+
+function listRowActionItems(item: EventRemediationListItem): DropdownMenuItem[] {
+  if (!canQuickToggleListArchive(item)) return []
+  const archived = isEventArchived(item)
+  return [
+    {
+      key: 'toggle_archive',
+      label: archivingListItemId.value === item.id
+        ? '处理中…'
+        : archived
+          ? '恢复进行中'
+          : '归档事件',
+      disabled: archivingListItemId.value === item.id
+    }
+  ]
+}
+
+async function handleQuickToggleListArchive(item: EventRemediationListItem) {
+  if (archivingListItemId.value === item.id) return
+  const targetProjectId = props.project.id
+  archivingListItemId.value = item.id
+  try {
+    const latest = await api.getEventRemediation(targetProjectId, item.id)
+    if (unmounted || props.project.id !== targetProjectId) return
+    if (!latest.can_manage) {
+      store.toast('当前账号暂无权修改该事件归档状态', 'error')
+      return
+    }
+    const nextArchived = !isEventArchived(latest)
+    await api.updateEventRemediation(targetProjectId, item.id, {
+      version: latest.version,
+      archived: nextArchived
+    })
+    if (unmounted || props.project.id !== targetProjectId) return
+    store.toast(
+      nextArchived ? '事件已归档（后续会议不再自动拉取）' : '事件已恢复为进行中',
+      'success'
+    )
+    await Promise.all([loadList(true), props.refreshProject?.()])
+    store.emitLiveSync('event', { projectId: targetProjectId })
+  } catch (err) {
+    if (!unmounted) {
+      store.notifyError(err, '更新事件归档状态失败')
+    }
+  } finally {
+    if (archivingListItemId.value === item.id) {
+      archivingListItemId.value = null
+    }
+  }
+}
+
+const detailMoreMenuItems = computed<DropdownMenuItem[]>(() => {
+  const cur = detail.value
+  if (!cur) return []
+  const items: DropdownMenuItem[] = [
+    { key: 'toggle_header', label: detailHeaderExpanded.value ? '收起事件概览与进度' : '展开事件概览与进度' }
+  ]
+  if (canBackfillOccurredAt(cur.event)) {
+    items.push({ key: 'backfill', label: '补录故障时间', primary: true })
+  }
+  if (canEditEventRecord(cur.event)) {
+    items.push({ key: 'edit_event', label: '编辑事件信息' })
+  }
+  if (detailWorkspaceTab.value === 'report') {
+    if (cur.can_manage) {
+      items.push({
+        key: 'ai_draft',
+        label: 'AI 填充报告初稿',
+        dividerBefore: true
+      })
+      if (cur.report_stage === 'published') {
+        items.push({
+          key: 'ai_tasks',
+          label: 'AI 拆解改进计划 → 待办 & Jira',
+          primary: true
+        })
+      }
+    }
+    if (typeof api.incidentReportExportUrl === 'function') {
+      items.push({
+        key: 'export_docx',
+        label: '导出报告 Word',
+        href: api.incidentReportExportUrl(props.project.id, cur.event.id, 'docx'),
+        download: true,
+        dividerBefore: true
+      })
+      items.push({
+        key: 'export_md',
+        label: '导出报告 MD',
+        href: api.incidentReportExportUrl(props.project.id, cur.event.id, 'md'),
+        download: true
+      })
+    }
+  } else if (detailWorkspaceTab.value === 'tasks' && cur.can_manage) {
+    items.push({ key: 'ai_tasks', label: 'AI 拆解改进计划 → 待办 & Jira', primary: true, dividerBefore: true })
+  }
+  if (cur.can_manage) {
+    items.push({
+      key: 'toggle_archive',
+      label: togglingArchive.value
+        ? '处理中…'
+        : detailArchived.value
+          ? '取消归档（恢复进行中）'
+          : '归档该事件',
+      disabled: togglingArchive.value,
+      dividerBefore: true
+    })
+  }
+  items.push({
+    key: 'refresh',
+    label: detailReloading.value ? '刷新中…' : '刷新当前事件',
+    disabled: detailReloading.value,
+    dividerBefore: true
+  })
+  if (canEditEventRecord(cur.event) && (cur.version === 0 || cur.can_manage)) {
+    items.push({ key: 'delete_event', label: '删除事件', danger: true, dividerBefore: true })
+  }
+  return items
+})
+
+function onDetailMoreSelect(key: string) {
+  const cur = detail.value
+  if (!cur) return
+  if (key === 'toggle_header') detailHeaderExpanded.value = !detailHeaderExpanded.value
+  else if (key === 'backfill') recordModalsRef.value?.openOccurredAt(cur.event)
+  else if (key === 'edit_event') recordModalsRef.value?.openEdit(cur.event)
+  else if (key === 'ai_draft') void reportWorkspaceRef.value?.triggerAiDraft?.()
+  else if (key === 'ai_tasks') quickAiTasksOpen.value = true
+  else if (key === 'toggle_archive') void handleToggleDetailArchive()
+  else if (key === 'refresh') refreshDetail()
+  else if (key === 'delete_event') recordModalsRef.value?.openDelete(cur.event)
+}
 
 const canCreateEvent = computed(() => store.canCreateEvent(props.project))
 const canEditCollectedOccurredAt = computed(() =>
@@ -99,8 +307,11 @@ let listReqSeq = 0
 let detailReqSeq = 0
 
 // ==================== 2. 列表视图状态 ====================
+type ArchiveScope = 'active' | 'archived' | 'all'
 type FilterMode = 'all' | 'report_pending' | 'pending_review' | 'open_remediation' | 'closed' | 'shared'
 type DetailWorkspaceTab = 'report' | 'tasks'
+
+const archiveScope = ref<ArchiveScope>('active')
 
 const detailWorkspaceTab = ref<DetailWorkspaceTab>(props.workspaceTab || 'report')
 watch(
@@ -344,8 +555,28 @@ const dateMatchedListItems = computed(() => {
   return listItems.value.filter((item) => remHitEventCountMap.value!.has(item.id))
 })
 
-const listKpi = computed(() => {
+const archiveCounts = computed(() => {
   const all = dateMatchedListItems.value
+  const archived = all.filter((item) => isEventArchived(item)).length
+  return {
+    active: all.length - archived,
+    archived,
+    all: all.length
+  }
+})
+
+const archiveScopedListItems = computed(() => {
+  if (archiveScope.value === 'active') {
+    return dateMatchedListItems.value.filter((item) => !isEventArchived(item))
+  }
+  if (archiveScope.value === 'archived') {
+    return dateMatchedListItems.value.filter((item) => isEventArchived(item))
+  }
+  return dateMatchedListItems.value
+})
+
+const listKpi = computed(() => {
+  const all = archiveScopedListItems.value
   const total = all.length
   const reportPending = all.filter((item) => (item.report_stage || 'draft') !== 'published').length
   const pendingReview = all.filter((item) => item.report_stage === 'ai_checked').length
@@ -360,7 +591,7 @@ const filteredListItems = computed(() => {
   const curUid = store.state.user?.id || ''
   const hasDateFilter = Boolean((startDateFilter.value || endDateFilter.value) && !dateRangeInvalid.value)
 
-  return dateMatchedListItems.value.filter((item) => {
+  return archiveScopedListItems.value.filter((item) => {
     const isClosed = item.total > 0 && item.done === item.total
     const st = item.report_stage || 'draft'
     if (filterMode.value === 'report_pending' && st === 'published') return false
@@ -408,7 +639,7 @@ const filteredListItems = computed(() => {
 
 const listPager = useClientPagination(filteredListItems, 10)
 
-watch([filterMode, searchKeyword, sourceFilter, startDateFilter, endDateFilter, mineOnly], () => {
+watch([archiveScope, filterMode, searchKeyword, sourceFilter, startDateFilter, endDateFilter, mineOnly], () => {
   listPager.resetPage()
 })
 
@@ -613,7 +844,11 @@ async function loadDetail(silent = false) {
       return null
     }
     if (detail.value?.event.id === eventId && data.version < detail.value.version) return detail.value
+    const isInitialEventLoad = !detail.value || detail.value.event.id !== eventId
     detail.value = data
+    if (isInitialEventLoad && props.reportMode === undefined) {
+      localReportMode.value = data.report_stage === 'published' ? 'preview' : 'edit'
+    }
     detailError.value = ''
     return data
   } catch (err) {
@@ -1596,7 +1831,17 @@ onBeforeUnmount(() => {
 })
 
 defineExpose({
-  hasUnsavedDraft: () => Boolean(reportWorkspaceRef.value?.hasUnsavedDraft?.() || hasAnyOpenPlanEditor.value)
+  hasUnsavedDraft: () => Boolean(reportWorkspaceRef.value?.hasUnsavedDraft?.() || hasAnyOpenPlanEditor.value),
+  toggleArchive: handleToggleDetailArchive,
+  togglingArchive,
+  toggleHeader: () => { detailHeaderExpanded.value = !detailHeaderExpanded.value },
+  headerExpanded: detailHeaderExpanded,
+  refreshDetail,
+  openAiDraft: () => reportWorkspaceRef.value?.triggerAiDraft?.(),
+  openAiTasks: () => { quickAiTasksOpen.value = true },
+  openQualityModal: () => reportWorkspaceRef.value?.openQualityModal?.(),
+  openEditEvent: () => { if (detail.value) recordModalsRef.value?.openEdit(detail.value.event) },
+  openBackfillOccurredAt: () => { if (detail.value) recordModalsRef.value?.openOccurredAt(detail.value.event) }
 })
 </script>
 
@@ -1642,6 +1887,23 @@ defineExpose({
           </button>
         </div>
 
+        <!-- 已归档事件提示条 -->
+        <div v-if="detailArchived" class="rem-banner rem-banner-archived">
+          <div class="rem-banner-main">
+            <b>已归档事件：</b>
+            <span>当前事件状态为「已归档」，后续新建会议将不再自动拉取该事件。</span>
+          </div>
+          <button
+            v-if="detail.can_manage"
+            type="button"
+            class="btn btn-sm btn-primary"
+            :disabled="togglingArchive"
+            @click="handleToggleDetailArchive"
+          >
+            {{ togglingArchive ? '处理中…' : '恢复进行中' }}
+          </button>
+        </div>
+
         <!-- 事件头部、双状态轴与上游事实（默认收起成单行顶条，点击展开概览与进度，主工作区直接上顶；会中精简模式默认隐藏） -->
         <section
           v-show="!compactChrome"
@@ -1663,6 +1925,13 @@ defineExpose({
                   {{ detail.event.jira_key }}
                 </span>
                 <span v-else class="tag tag-default">人工登记 · 无 Jira Key</span>
+
+                <span
+                  class="tag"
+                  :class="detailArchived ? 'tag-default rem-archived-tag' : 'tag-success'"
+                >
+                  {{ detailArchived ? '已归档' : '进行中' }}
+                </span>
 
                 <span
                   v-if="!detailHeaderExpanded"
@@ -1819,16 +2088,72 @@ defineExpose({
               </div>
             </div>
 
-            <div class="rem-detail-head-ops">
-              <button
-                type="button"
-                class="btn btn-sm rem-head-toggle-btn"
-                :class="{ active: detailHeaderExpanded }"
-                :aria-expanded="detailHeaderExpanded"
-                @click="detailHeaderExpanded = !detailHeaderExpanded"
+            <div v-if="!hideDetailActionMenu" class="rem-detail-head-ops">
+              <div
+                v-if="!embedded"
+                class="rem-inline-seg"
+                role="tablist"
+                aria-label="事件维护工作区切换"
               >
-                <span>{{ detailHeaderExpanded ? '收起事件概览' : '事件概览与进度' }}</span>
-                <span aria-hidden="true">{{ detailHeaderExpanded ? '▴' : '▾' }}</span>
+                <button
+                  type="button"
+                  role="tab"
+                  class="rem-inline-seg-btn"
+                  :class="{ active: detailWorkspaceTab === 'report' }"
+                  :aria-selected="detailWorkspaceTab === 'report'"
+                  @click="detailWorkspaceTab = 'report'"
+                >
+                  事件报告
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  class="rem-inline-seg-btn"
+                  :class="{ active: detailWorkspaceTab === 'tasks' }"
+                  :aria-selected="detailWorkspaceTab === 'tasks'"
+                  @click="detailWorkspaceTab = 'tasks'"
+                >
+                  整改待办 <span class="t-num">{{ detailOverallSummary.done }}/{{ detailOverallSummary.total }}</span>
+                </button>
+              </div>
+              <div
+                v-if="!embedded && detailWorkspaceTab === 'report'"
+                class="rem-report-mode-switch"
+                role="tablist"
+                aria-label="事件报告编辑与正式预览切换"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  class="rem-report-mode-btn"
+                  :class="{ active: activeReportMode === 'edit' }"
+                  :aria-selected="activeReportMode === 'edit'"
+                  :disabled="!detail.can_manage"
+                  :title="!detail.can_manage ? '当前账号对该事件报告只读' : '切换到编辑报告模式'"
+                  @click="activeReportMode = 'edit'"
+                >
+                  <span aria-hidden="true">✎</span> 编辑报告
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  class="rem-report-mode-btn"
+                  :class="{ active: activeReportMode === 'preview' }"
+                  :aria-selected="activeReportMode === 'preview'"
+                  @click="activeReportMode = 'preview'"
+                >
+                  <span aria-hidden="true">📄</span> 正式预览
+                </button>
+              </div>
+              <button
+                v-if="!embedded && detail.can_manage"
+                type="button"
+                class="btn btn-sm"
+                :disabled="togglingArchive"
+                :title="detailArchived ? '取消归档并恢复为进行中' : '归档该事件（后续会议不再自动拉取）'"
+                @click="handleToggleDetailArchive"
+              >
+                {{ togglingArchive ? '处理中…' : detailArchived ? '恢复进行中' : '事件归档' }}
               </button>
               <button
                 v-if="canBackfillOccurredAt(detail.event)"
@@ -1838,30 +2163,14 @@ defineExpose({
               >
                 补录时间
               </button>
-              <button
-                v-if="detailHeaderExpanded && canEditEventRecord(detail.event)"
-                type="button"
-                class="btn btn-sm"
-                @click="recordModalsRef?.openEdit(detail.event)"
-              >
-                编辑事件
-              </button>
-              <button
-                v-if="detailHeaderExpanded && canEditEventRecord(detail.event) && (detail.version === 0 || detail.can_manage)"
-                type="button"
-                class="btn btn-sm btn-danger"
-                @click="recordModalsRef?.openDelete(detail.event)"
-              >
-                删除
-              </button>
-              <button
-                type="button"
-                class="btn btn-sm"
-                :disabled="detailReloading"
-                @click="refreshDetail"
-              >
-                {{ detailReloading ? '刷新中…' : '刷新' }}
-              </button>
+              <ActionDropdown
+                label="事件操作"
+                :items="detailMoreMenuItems"
+                align="right"
+                stealth
+                title="查看事件概览、AI 初稿、导出、归档或删除"
+                @select="onDetailMoreSelect"
+              />
             </div>
           </div>
 
@@ -1947,51 +2256,15 @@ defineExpose({
           </details>
         </section>
 
-        <!-- 详情工作区主导航：事件报告与评审 / 改进待办与 Jira 跟进（会中精简模式由顶部折叠条统一托管） -->
+        <!-- 嵌入式会议整改待办快捷入口（非嵌入式已合并至顶行分段切换） -->
         <div
-          v-show="!compactChrome && (!embedded || (detailWorkspaceTab === 'tasks' && detail.can_manage))"
+          v-show="!compactChrome && embedded && detailWorkspaceTab === 'tasks' && detail.can_manage"
           class="rem-workspace-tabs"
-          :role="embedded ? 'group' : 'tablist'"
-          :aria-label="embedded ? '整改待办工具' : '事件维护工作区切换'"
+          role="group"
+          aria-label="整改待办工具"
         >
-          <div v-if="!embedded" class="rem-bubble-host">
-            <button
-              type="button"
-              role="tab"
-              class="rem-ws-tab"
-              :class="{ active: detailWorkspaceTab === 'report' }"
-              :aria-selected="detailWorkspaceTab === 'report'"
-              @click="detailWorkspaceTab = 'report'"
-            >
-              <span class="rem-ws-num">1</span>
-              <span>事件报告与评审</span>
-            </button>
-            <div class="rem-hover-bubble" role="tooltip">
-              <span
-                class="tag"
-                :class="reportStageBadge(detail.report_stage, detail.quality_review?.status).cls"
-              >
-                {{ reportStageBadge(detail.report_stage, detail.quality_review?.status).label }}
-              </span>
-            </div>
-          </div>
-          <button v-if="!embedded"
-            type="button"
-            role="tab"
-            class="rem-ws-tab"
-            :class="{ active: detailWorkspaceTab === 'tasks' }"
-            :aria-selected="detailWorkspaceTab === 'tasks'"
-            @click="detailWorkspaceTab = 'tasks'"
-          >
-            <span class="rem-ws-num">2</span>
-            <span>整改待办与 Jira 跟进</span>
-            <span class="tag t-num" :class="detailOverallSummary.cls">
-              {{ detailOverallSummary.done }}/{{ detailOverallSummary.total }}
-            </span>
-          </button>
           <div class="rem-ws-right">
             <button
-              v-if="detailWorkspaceTab === 'tasks' && detail.can_manage"
               type="button"
               class="btn btn-sm btn-primary"
               @click="quickAiTasksOpen = true"
@@ -2012,6 +2285,10 @@ defineExpose({
           :total-tasks="detailOverallSummary.total"
           :done-tasks="detailOverallSummary.done"
           :compact-chrome="compactChrome"
+          :view-mode="activeReportMode"
+          :hide-toolbar-mode-switch="true"
+          :hide-toolbar-more="true"
+          @update:view-mode="(m) => { activeReportMode = m }"
           @updated="onReportDetailUpdated"
           @go-tasks="detailWorkspaceTab = 'tasks'"
           @refresh="refreshDetail"
@@ -2398,6 +2675,45 @@ defineExpose({
     <template v-else>
       <p v-if="initialMessage" role="status" class="t-sm t-2">{{ initialMessage }}</p>
 
+      <!-- 事件状态分段切换（进行中 / 已归档 / 全部） -->
+      <div class="rem-archive-bar" role="tablist" aria-label="事件生命周期状态筛选">
+        <div class="rem-archive-seg">
+          <button
+            type="button"
+            role="tab"
+            class="rem-archive-btn"
+            :class="{ active: archiveScope === 'active' }"
+            :aria-selected="archiveScope === 'active'"
+            @click="archiveScope = 'active'"
+          >
+            进行中 <span class="t-num">({{ archiveCounts.active }})</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="rem-archive-btn"
+            :class="{ active: archiveScope === 'archived' }"
+            :aria-selected="archiveScope === 'archived'"
+            @click="archiveScope = 'archived'"
+          >
+            已归档 <span class="t-num">({{ archiveCounts.archived }})</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="rem-archive-btn"
+            :class="{ active: archiveScope === 'all' }"
+            :aria-selected="archiveScope === 'all'"
+            @click="archiveScope = 'all'"
+          >
+            全部 <span class="t-num">({{ archiveCounts.all }})</span>
+          </button>
+        </div>
+        <span class="t-xs t-3">
+          {{ archiveScope === 'archived' ? '已归档事件不参与会议自动拉取，可随时恢复为进行中' : '归档后事件将移入「已归档」且不再自动拉入后续会议' }}
+        </span>
+      </div>
+
       <!-- 简洁 KPI 总览卡片条（点击快速筛选） -->
       <div class="rem-kpi-grid" role="group" aria-label="事件状态概览">
         <button
@@ -2530,18 +2846,16 @@ defineExpose({
           </div>
 
           <div class="rem-filter-right">
-            <div v-if="canEditCollectedOccurredAt" class="rem-collect-wrap">
-              <CollectProjectEvents
-                :key="project.id"
-                :project="project"
-                :filter-start="startDateFilter"
-                :filter-end="endDateFilter"
-                @collected="handleRecordSaved"
-              />
-            </div>
-            <button type="button" class="btn btn-sm" @click="recordModalsRef?.openExport()">
-              导出
-            </button>
+            <CollectProjectEvents
+              v-if="canEditCollectedOccurredAt"
+              ref="collectEventsRef"
+              :key="project.id"
+              :project="project"
+              :filter-start="startDateFilter"
+              :filter-end="endDateFilter"
+              hide-trigger
+              @collected="handleRecordSaved"
+            />
             <button
               v-if="canCreateEvent"
               type="button"
@@ -2550,14 +2864,14 @@ defineExpose({
             >
               + 新增事件
             </button>
-            <button
-              type="button"
-              class="btn btn-sm"
-              :disabled="listLoading"
-              @click="refreshListAndProject(false)"
-            >
-              {{ listLoading ? '刷新中…' : '刷新' }}
-            </button>
+            <ActionDropdown
+              label="更多"
+              :items="listMoreMenuItems"
+              align="right"
+              stealth
+              title="手动采集、导出或刷新"
+              @select="onListMoreSelect"
+            />
           </div>
         </div>
 
@@ -2709,6 +3023,12 @@ defineExpose({
                         {{ item.jira_key }}
                       </span>
                       <span v-else class="t-xs t-3">—</span>
+                      <span
+                        class="tag"
+                        :class="isEventArchived(item) ? 'tag-default rem-archived-tag' : 'tag-success'"
+                      >
+                        {{ isEventArchived(item) ? '已归档' : '进行中' }}
+                      </span>
                       <span v-if="(item.project_count || 0) > 1" class="tag tag-processing">
                         共享 · {{ item.project_count }} 项目
                       </span>
@@ -2801,13 +3121,24 @@ defineExpose({
                   </td>
 
                   <td class="cell-nowrap" @click.stop>
-                    <button
-                      type="button"
-                      class="btn btn-sm rem-enter-btn"
-                      @click="openEventDetail(item.id)"
-                    >
-                      详情 ›
-                    </button>
+                    <div class="flex items-center gap-1">
+                      <button
+                        type="button"
+                        class="btn btn-sm rem-enter-btn"
+                        @click="openEventDetail(item.id)"
+                      >
+                        详情 ›
+                      </button>
+                      <ActionDropdown
+                        v-if="canQuickToggleListArchive(item)"
+                        label="事件快捷操作"
+                        :items="listRowActionItems(item)"
+                        align="right"
+                        stealth
+                        title="归档事件或恢复进行中"
+                        @select="() => handleQuickToggleListArchive(item)"
+                      />
+                    </div>
                   </td>
                 </tr>
 
@@ -2815,6 +3146,15 @@ defineExpose({
                   <td colspan="8" class="t-3 text-center" style="padding: 28px">
                     <template v-if="listItems.length === 0">
                       暂无事件
+                    </template>
+                    <template v-else-if="archiveScope === 'active' && archiveCounts.active === 0 && archiveCounts.archived > 0">
+                      当前暂无进行中事件
+                      <button type="button" class="link-action ml-1" @click="archiveScope = 'archived'">
+                        查看 {{ archiveCounts.archived }} 条已归档事件
+                      </button>
+                    </template>
+                    <template v-else-if="archiveScope === 'archived' && archiveCounts.archived === 0">
+                      暂无已归档事件
                     </template>
                     <template v-else>
                       没有符合条件的事件
@@ -3256,6 +3596,97 @@ defineExpose({
   color: var(--primary);
   font-weight: 600;
   box-shadow: var(--shadow-1);
+}
+
+.rem-archive-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.rem-archive-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+}
+
+.rem-archive-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  padding: 5px 12px;
+  border-radius: 6px;
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.rem-archive-btn:hover:not(.active) {
+  color: var(--text-1);
+  background: var(--bg-page);
+}
+
+.rem-archive-btn.active {
+  background: var(--primary);
+  color: #fff;
+  font-weight: 600;
+}
+
+.rem-archived-tag {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #475569;
+}
+
+.rem-banner-archived {
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  color: #334155;
+}
+
+.rem-report-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 8px;
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+}
+
+.rem-report-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 0;
+  background: transparent;
+  color: #1d4ed8;
+  padding: 4px 11px;
+  border-radius: 6px;
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.rem-report-mode-btn:hover:not(.active) {
+  background: rgba(255, 255, 255, 0.75);
+}
+
+.rem-report-mode-btn.active {
+  background: var(--primary);
+  color: #fff;
+  font-weight: 600;
+  box-shadow: 0 2px 6px rgba(22, 119, 255, 0.25);
 }
 
 .rem-search-input {
@@ -3896,6 +4327,38 @@ defineExpose({
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+.rem-inline-seg {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--fill-muted, #f1f5f9);
+  border: 1px solid var(--border-2);
+  gap: 2px;
+}
+.rem-inline-seg-btn {
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: var(--fs-xs);
+  font-weight: 500;
+  padding: 4px 10px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.rem-inline-seg-btn:hover {
+  color: var(--text-1);
+}
+.rem-inline-seg-btn.active {
+  background: var(--bg-card);
+  color: var(--primary-active, var(--primary));
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
 .rem-shared-popover-host {
   position: relative;

@@ -666,7 +666,9 @@ const hasAgendaCustomization = computed(() => {
   return effectiveRows.value.some((r) => customMinutes[r.id] !== undefined && customMinutes[r.id] !== 5)
 })
 
-async function handleSubmit() {
+const submitAction = ref<'draft' | 'start'>('start')
+
+async function handleSubmit(startImmediately = false) {
   if (submitting.value || previewLoading.value || summariesLoading.value) return
   if (!store.canCreateMeeting.value) {
     store.toast('当前账号暂无创建会议权限', 'error')
@@ -690,6 +692,11 @@ async function handleSubmit() {
     return
   }
 
+  if (startImmediately && effectiveRows.value.length === 0) {
+    store.toast('当前议程为空，请先加入至少 1 个项目后再直接开始会议，或先保存草稿', 'error')
+    return
+  }
+
   const invalidRow = effectiveRows.value.find((r) => invalidEventSelectionByProject[r.id])
   if (invalidRow) {
     store.toast(
@@ -710,6 +717,7 @@ async function handleSubmit() {
         ...(row.selectedEventIds.length ? { event_ids: [...row.selectedEventIds] } : {})
       })), manualExcludedIds.value)
     : undefined
+  submitAction.value = startImmediately ? 'start' : 'draft'
   submitting.value = true
   try {
     const created = await api.createMeeting({
@@ -721,11 +729,12 @@ async function handleSubmit() {
       attendees: dedupAttendees,
       title: finalTitle,
       ...(agenda ? { initial_agenda: agenda } : {}),
-      ...(summaryIds.length > 0 ? { summary_ids: summaryIds } : {})
+      ...(summaryIds.length > 0 ? { summary_ids: summaryIds } : {}),
+      ...(startImmediately ? { start_immediately: true } : {})
     })
 
     // Older servers do not accept an initial agenda and still need a separate write.
-    if (agenda && !created.initial_agenda_saved) {
+    if (agenda && !created.initial_agenda_saved && created.status === 'draft') {
       try {
         await api.updateAgenda(created.id, { version: created.version, ...agenda })
       } catch (agendaErr) {
@@ -737,8 +746,13 @@ async function handleSubmit() {
     }
 
     store.emitLiveSync('meeting', { meetingId: created.id })
-    store.toast(`已创建会议，共 ${effectiveRows.value.length} 个议程项目`, 'success')
-    await router.push(`/meetings/${created.id}`)
+    if (created.status === 'live') {
+      store.toast(`会议已创建并开始，共 ${effectiveRows.value.length} 个议程项目`, 'success')
+      await router.push(`/meetings/${created.id}?view=reporter`)
+    } else {
+      store.toast(`已创建会议，共 ${effectiveRows.value.length} 个议程项目，可直接点击「开始会议」开会`, 'success')
+      await router.push(`/meetings/${created.id}`)
+    }
   } catch (err) {
     store.notifyError(err, '创建会议失败')
   } finally {
@@ -762,7 +776,7 @@ async function handleSubmit() {
 
     <div class="create-wrap">
       <!-- 左侧表单栏 -->
-      <form class="form-col panel" @submit.prevent="handleSubmit">
+      <form class="form-col panel" @submit.prevent="handleSubmit(true)">
         <div class="form-item">
           <label class="form-label">会议类型<span class="req">*</span></label>
           <div class="kind-choice">
@@ -1038,11 +1052,25 @@ async function handleSubmit() {
         <div class="footer-line">
           <button type="button" class="btn" @click="router.push('/meetings')">取消</button>
           <button
+            type="button"
+            class="btn"
+            :disabled="submitting || previewLoading || summariesLoading || !store.canCreateMeeting.value"
+            @click="handleSubmit(false)"
+          >
+            {{ submitting && submitAction === 'draft' ? '创建中…' : '保存为筹备草稿' }}
+          </button>
+          <button
             type="submit"
             class="btn btn-primary"
             :disabled="submitting || previewLoading || summariesLoading || !store.canCreateMeeting.value"
           >
-            {{ submitting ? '创建中…' : previewLoading || summariesLoading ? '加载预览中…' : '创建并生成议程' }}
+            {{
+              submitting && submitAction === 'start'
+                ? '启动中…'
+                : previewLoading || summariesLoading
+                  ? '加载预览中…'
+                  : '创建并开始会议'
+            }}
           </button>
         </div>
       </form>

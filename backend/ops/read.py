@@ -204,10 +204,14 @@ def stats(todos):
 
 def project_detail(p, period=None, *, locked_at=None):
     tasks, milestones = [], []
+    all_tasks, all_milestones = [], []
     meeting_milestones = [] if period and p.group_id and p.group.kind == "events" else p.ordered_milestones
     for m in meeting_milestones:
         rows = m.visible_todos
+        all_rows = [todo_json(t) for t in rows]
         if period:
+            all_milestones.append({**milestone_json(m), "stats": stats(all_rows)})
+            all_tasks.extend(all_rows)
             rows = [
                 t
                 for t in rows
@@ -220,16 +224,23 @@ def project_detail(p, period=None, *, locked_at=None):
                     )
                 )
             ]
-        selected = [todo_json(t) for t in rows]
+            selected = [todo_json(t) for t in rows]
+        else:
+            selected = all_rows
         milestones.append({**milestone_json(m), "stats": stats(selected)})
         tasks.extend(selected)
-    return {
+    out = {
         **project_json(p),
         "reporter_name": p.reporter.first_name,
         "milestones": milestones,
         "todos": tasks,
         "stats": stats(tasks),
     }
+    if period:
+        out["all_milestones"] = all_milestones
+        out["all_todos"] = all_tasks
+        out["all_stats"] = stats(all_tasks)
+    return out
 
 
 def meeting_json(m):

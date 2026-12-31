@@ -3,6 +3,7 @@ import ConfirmedDateTime from '@/components/ConfirmedDateTime.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import DeleteMeetingModal from './DeleteMeetingModal.vue'
+import ActionDropdown, { type DropdownMenuItem } from '@/components/ActionDropdown.vue'
 import AppModal from '@/components/AppModal.vue'
 import CompactPagination from '@/components/CompactPagination.vue'
 import { api, ApiError } from '@/api/client'
@@ -220,6 +221,25 @@ function goDetail(id: number) {
 
 function goMinutes(id: number) {
   router.push(`/meetings/${id}/minutes`)
+}
+
+function rowActionItems(m: Meeting): DropdownMenuItem[] {
+  const items: DropdownMenuItem[] = [
+    { key: 'minutes', label: '查看纪要' }
+  ]
+  if (m.status === 'draft' && store.canControlMeeting(m)) {
+    items.push({ key: 'edit', label: '编辑会议资料' })
+  }
+  if (store.canDeleteMeeting(m)) {
+    items.push({ key: 'delete', label: '删除会议', danger: true, dividerBefore: true })
+  }
+  return items
+}
+
+function onRowActionSelect(m: Meeting, key: string) {
+  if (key === 'minutes') goMinutes(m.id)
+  else if (key === 'edit') openEditModal(m)
+  else if (key === 'delete') deleteTarget.value = m
 }
 
 // ============================================================
@@ -478,34 +498,6 @@ async function handleRestoreMeeting(m: Meeting) {
     <div class="page-hd">
       <h1 class="t-h1">会议中心</h1>
       <div class="flex items-center gap-3" style="flex-wrap: wrap">
-        <div
-          v-if="store.canCreateMeeting.value"
-          class="chip-group"
-          role="tablist"
-          aria-label="会议记录状态视图"
-        >
-          <button
-            type="button"
-            role="tab"
-            class="chip"
-            :class="{ active: !showVoided }"
-            :aria-selected="!showVoided"
-            @click="switchVoidedTab(false)"
-          >
-            有效会议
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="chip"
-            :class="{ active: showVoided }"
-            :aria-selected="showVoided"
-            @click="switchVoidedTab(true)"
-          >
-            已作废
-          </button>
-        </div>
-
         <button
           v-if="store.canCreateMeeting.value"
           type="button"
@@ -559,7 +551,6 @@ async function handleRestoreMeeting(m: Meeting) {
           <select v-model="statusFilter" class="select list-filter-select" aria-label="会议状态筛选">
             <option value="">{{ showVoided ? '全部原阶段' : '全部状态' }}</option>
             <option value="draft">筹备中</option>
-            <option value="locked">议程已锁定</option>
             <option value="live">进行中</option>
             <option value="ended">已结束</option>
           </select>
@@ -671,36 +662,15 @@ async function handleRestoreMeeting(m: Meeting) {
                 <td class="t-2 meeting-host" data-label="主持人">{{ store.personName(m.host) }}</td>
                 <td class="col-op" @click.stop>
                   <div class="op-links">
-                  <template v-if="showVoided">
-                    <button
-                      v-if="store.canRestoreMeeting(m)"
-                      type="button"
-                      class="btn btn-sm"
-                      :disabled="restoringId === m.id"
-                      @click="handleRestoreMeeting(m)"
-                    >
-                      {{ restoringId === m.id ? '恢复中…' : '恢复' }}
-                    </button>
-                  </template>
-                  <template v-else>
-                    <a class="link" @click.prevent="goDetail(m.id)">进入</a>
-                    <a class="link" @click.prevent="goMinutes(m.id)">纪要</a>
-                    <a
-                      v-if="m.status === 'draft' && store.canControlMeeting(m)"
-                      class="link"
-                      @click.prevent="openEditModal(m)"
-                    >
-                      编辑
-                    </a>
-                    <a
-                      v-if="store.canVoidMeeting(m)"
-                      class="link link-danger"
-                      @click.prevent="openVoidModal(m)"
-                    >
-                      作废
-                    </a>
-                  </template>
-                  <button v-if="store.canDeleteMeeting(m)" type="button" class="link-btn link-danger" @click="deleteTarget = m">删除</button>
+                    <button type="button" class="btn btn-sm btn-primary" @click="goDetail(m.id)">进入</button>
+                    <ActionDropdown
+                      label="更多"
+                      :items="rowActionItems(m)"
+                      align="right"
+                      stealth
+                      title="纪要、编辑资料或删除会议"
+                      @select="(k) => onRowActionSelect(m, k)"
+                    />
                   </div>
                 </td>
               </tr>
